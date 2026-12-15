@@ -147,7 +147,7 @@ struct Runner : Compute {
         if (!pipeline) {
             std::fprintf(stderr, "kernel %s %u %u %u\n", name.c_str(), op, mode, columns);
             auto path = fs::path(SHADER_DIR) / (name + ".spv");
-            pipeline = make_pipeline(path.c_str(), op, mode, name == "routed" ? 32 : 64, columns);
+            pipeline = make_pipeline(path.c_str(), op, mode, (name=="routed" || (name=="dense" && mode==32)) ? 32 : 64, columns);
         }
         return pipeline;
     }
@@ -378,7 +378,7 @@ struct Slice : Runner {
         }
         u32 dest = alloc(rows);
         dispatch(type==14?"projection":"dense",type==14?0:type,{dest,x,t.offset,0,width},rows,
-                 width >= 4096 && rows <= 4096 ? 256 : 64,sync);
+                 width >= 4096 && rows <= 4096 ? 256 : type==8 && width==256 ? 32 : 64,sync);
         return dest;
     }
 
@@ -438,8 +438,7 @@ struct Slice : Runner {
         std::string prefix = ffn ? "hc_ffn_" : "hc_attn_";
         u32 normalized = norm(residual,weight(prefix+"norm.weight"),2048,4,2048,2048);
         note("hc_norm",normalized,8192,ffn);
-        u32 low = matrix(prefix+"down_inject",8,normalized,8192,260);
-        u32 activated = element(0,260,low);
+        u32 activated = matrix(prefix+"down_inject",8,normalized,8192,260);
         u32 gate = matrix(prefix+"up",8,activated,256,8192);
         note("hc_gate",gate,8192,ffn);
         u32 mixed = element(1,2048,normalized,gate);
@@ -452,13 +451,14 @@ struct Slice : Runner {
         u32 ba = matrix("ssm_beta_alpha",30,x,2048,64,false);
         u32 qkv = matrix("attn_qkv_gate",layer==1?23:12,x,2048,12288);
         note("linear_attn_qkvz",qkv,12288);
+        u32 decay = alloc(64);
+        dispatch("block",4,{decay,ba,weight("ssm_dt.bias"),weight("ssm_a")},1,0,false);
         u32 conv = element(3,8192,qkv,history_at[layer],weight("ssm_conv1d.weight"));
         note("conv_output_silu",conv,8192);
         u32 qk = norm(conv,0,128,32,128,0,1);
         note("q_conv_predelta",qk,2048);
         note("k_conv_predelta",qk+2048,2048);
         note("beta_alpha",ba,64);
-        u32 decay = element(4,64,ba,weight("ssm_dt.bias"),weight("ssm_a"));
         note("beta_sigmoid",decay,32);
         note("gate",decay+32,32);
         u32 attn = alloc(4096);
@@ -480,7 +480,9 @@ struct Slice : Runner {
             args[10] = back;
             args[7] = base;
             args[8] = capacity();
-            dispatch("qsa",op,args,groups);
+            // Score and selection write disjoint outputs in the short decode.
+            bool sync = op!=2 && op!=3 && !(op==9 && args[2]==1);
+            dispatch("qsa",op,args,groups,0,sync);
         };
         auto apply = [&](u32 op, u32 n, u32 src, u32 width, u32 other = 0) {
             u32 out = alloc(n);
@@ -492,6 +494,10 @@ struct Slice : Runner {
             u32 y = norm(src,weight(field+"_norm.weight"),width,rows,stride,0);
             return apply(0,width*rows,y,width);
         };
+        u32 iq = matrix("indexer.q_proj",30,x,2048,512,false);
+        u32 full = matrix("attn_q",23,x,2048,8192,false);
+        u32 k = matrix("attn_k",30,x,2048,512,false);
+        u32 val = matrix("attn_v",30,x,2048,512,false);
         u32 raw = matrix("indexer.k_proj",30,x,2048,128);
         note("indexer_k_raw",raw,128);
         u32 tail = raw_keys[layer];
@@ -505,7 +511,6 @@ struct Slice : Runner {
                       std::bit_cast<u32>(std::pow(1e7f,-2.0f/64))},2,3);
             launch(9,{pools[layer],rotated,3},2);
         }
-        u32 iq = matrix("indexer.q_proj",30,x,2048,512);
         iq = rope(iq,"indexer.q",128,4,128);
         note("indexer_q",iq,512);
         u32 scores = alloc(capacity()/4);
@@ -513,15 +518,12 @@ struct Slice : Runner {
         note("indexer_score",scores,count);
         selected[layer] = alloc(capacity());
         launch(3,{selected[layer],scores},1);
-        u32 full = matrix("attn_q",23,x,2048,8192);
         note("Qcur_full",full,8192);
         u32 q = rope(full,"attn_q",256,16,512);
         note("Qcur",q,4096);
-        u32 k = matrix("attn_k",30,x,2048,512);
         note("Kcur",k,512);
         k = rope(k,"attn_k",256,2,256);
         note("Kcur",k,512,true);
-        u32 val = matrix("attn_v",30,x,2048,512);
         note("Vcur",val,512);
         q = apply(1,4096,q,256);
         note("q_qsa",q,4096);
@@ -530,7 +532,7 @@ struct Slice : Runner {
         launch(4,{0,k,val},1);
         u32 gathered = apply(5,capacity()*1024,selected[layer],0);
         u32 out = alloc(4096);
-        launch(6,{out,q,gathered},16);
+        dispatch("qsa",6,{out,q,gathered,0,0,0,0,base,capacity(),position},16*8,8);
         note("kqv_out",out,4096);
         u32 pre = apply(1,4096,out,64);
         note("attn_pregate",pre,4096);
@@ -638,7 +640,7 @@ struct Slice : Runner {
             auto normalized = norm(residual,weight("output_hc_norm.weight"),2048,4,2048,2048);
             note("hc_norm",normalized,8192);
             auto low = matrix("output_hc_down",30,normalized,8192,256);
-            auto gate = matrix("output_hc_up",30,element(0,256,low),256,8192);
+            auto gate = matrix("output_hc_up",30,low,256,8192);
             note("hc_gate",gate,8192);
             auto mixed = element(16,2048,normalized,gate);
             note("result_norm",mixed,2048);

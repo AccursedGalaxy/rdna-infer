@@ -21,11 +21,7 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint row = gl_WorkGroupID.x;
     float outval = 0;
-    if (op == 0) { // mixer bottleneck
-        if (i < 256) outval = silu(v[p.x+i]*0.25);
-        else if (i < 260) outval = v[p.x+i]*0.25;
-        else return;
-    } else if (op == 1) {
+    if (op == 1) {
         for (uint j = i; j < 8192; j += 2048)
             outval = fma(v[p.x+j], sigmoid(v[p.y+j]), outval);
         outval *= 0.25;

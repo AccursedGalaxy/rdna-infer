@@ -53,6 +53,11 @@ void store_sum(uint row, float acc) {
         if (gl_LocalInvocationID.x == 0) {
             precise float total = 0;
             for (uint j = 0; j < 4; ++j) total += partials[j];
+            // The 8192-column mixer keeps four unactivated injection weights.
+            if (columns==8192) {
+                total *= 0.25;
+                if (row<256) total = silu(total);
+            }
             v[p.dst+row] = total;
         }
     } else if (gl_LocalInvocationID.x == 0) v[p.dst+row] = sum;
