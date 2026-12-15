@@ -8,9 +8,10 @@ vec4 values(uint at) {
 }
 
 uint scale6(uint base, uint group, uint kind) {
-    uint a = byte_at(base + 4 + 4*kind + group%4);
+    uint at = base/4+1;
+    uint a = w[at+kind] >> (8*(group%4));
     if (group < 4) return a & 63;
-    return ((a >> 6) << 4) | ((byte_at(base+8+group) >> (4*kind)) & 15);
+    return (((a >> 6)&3) << 4) | ((w[at+2] >> (8*(group%4)+4*kind)) & 15);
 }
 
 float q4k(uint row, uint lane) {
@@ -23,8 +24,9 @@ float q4k(uint row, uint lane) {
         for (int i = 3; i >= 0; --i) {
             uint g = side*2 + uint(i%2) + 4*uint(i/2);
             float part = 0;
+            uint word = w[(base+16+32*(g/2)+start)/4];
             for (int k = 3; k >= 0; --k) {
-                uint q = (byte_at(base+16+32*(g/2)+start+k) >> (4*(g%2))) & 15;
+                uint q = (word >> (8*k+4*(g%2))) & 15;
                 part = fma(v[p.x+256*b+32*g+start+k], float(q), part);
             }
             sum = fma(part, float(scale6(base,g,0)), sum);
@@ -43,19 +45,24 @@ float q4k(uint row, uint lane) {
 float q5_float(uint row, uint lane) {
     uint start = 4*(lane%4)+2*((lane/4)%2);
     float acc = 0;
-    for (uint b=lane/16; b<columns/256; b+=gl_WorkGroupSize.x/16) {
+    for (uint chunk=0; chunk<columns/1024; ++chunk) {
+        uint b = lane/16+chunk*4;
         uint base = p.y+176*(row*(columns/256)+b);
         float sum = 0, offset = 0;
         for (int i=3; i>=0; --i) {
             uint g = 2*((lane/8)%2)+uint(i%2)+4*uint(i/2);
             float part = 0;
+            uint at = (base+48+32*(g/2)+start)/4;
+            uint h = (base+16+start)/4;
+            uint shift = (start%4)*8;
+            uint lo4 = ((w[at]>>shift)&65535) | ((w[at+4]>>shift)<<16);
+            uint hi4 = ((w[h]>>shift)&65535) | ((w[h+4]>>shift)<<16);
+            uint qs = ((lo4>>(4*(g%2)))&0x0f0f0f0fu) | (((hi4>>g)&0x01010101u)<<4);
             vec4 x;
             for (int k=3; k>=0; --k) {
                 uint j = start+16*(k/2)+k%2;
-                uint lo = byte_at(base+48+32*(g/2)+j) >> (4*(g%2));
-                uint hi = byte_at(base+16+j) >> g;
                 x[k] = v[p.x+256*b+32*g+j];
-                part = fma(x[k],float((lo&15)+16*(hi&1)),part);
+                part = fma(x[k],float(bitfieldExtract(qs,8*k,8)),part);
             }
             sum = fma(part,float(scale6(base,g,0)),sum);
             offset = fma(x.x+x.y+x.z+x.w,float(scale6(base,g,1)),offset);

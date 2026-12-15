@@ -102,7 +102,14 @@ void main() {
             v[p.z+2048*j+i] = term;
             sum += term;
         }
-        outval = sum;
+        v[p.dst+i] = sum;
+        precise float result = sum+v[p.a+i];
+        v[p.b+i] = result;
+        for (uint j=0; j<4; ++j) {
+            uint at = 2048*j+i;
+            v[p.c+at] = fma(result,2.0*sigmoid(v[p.e+j]),v[p.d+at]);
+        }
+        return;
     } else if (op == 17) {
         float best = -1.0/0.0;
         uint id = 0xffffffffu, invalid = 0;
@@ -129,8 +136,7 @@ void main() {
         for (uint j=i; j<8192; j+=2048)
             sum += v[p.x+j]*sigmoid(v[p.y+j]);
         outval = sum*0.25;
-    } else if (op == 13) outval = v[p.x+i]+v[p.y+i];
-    else if (op == 15) outval = silu(v[p.x+i]);
+    } else if (op == 15) outval = silu(v[p.x+i]);
     else if (op == 14) { // Q8_1, 8 lanes per block
         uint block = i/8;
         uint at = p.x+4*i;

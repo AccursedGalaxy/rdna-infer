@@ -365,7 +365,7 @@ struct Slice : Runner {
         checks.push_back({layer,at,n,file});
     }
 
-    u32 matrix(const std::string& key, u32 type, u32 x, u32 width, u32 rows) {
+    u32 matrix(const std::string& key, u32 type, u32 x, u32 width, u32 rows, bool sync = true) {
         const auto& t = index.at(name(key+".weight"));
         if (layers==40) type = t.type;
         u32 block = type == 0 ? 1024 : type == 30 ? 512 : type == 8 ? 272 :
@@ -378,14 +378,14 @@ struct Slice : Runner {
         }
         u32 dest = alloc(rows);
         dispatch(type==14?"projection":"dense",type==14?0:type,{dest,x,t.offset,0,width},rows,
-                 width >= 4096 && rows <= 4096 ? 256 : 64);
+                 width >= 4096 && rows <= 4096 ? 256 : 64,sync);
         return dest;
     }
 
     u32 norm(u32 x, u32 gamma, u32 n, u32 rows, u32 stride, u32 scale_stride,
              u32 op = 0, u32 gate = 0) {
         u32 out = alloc(n*rows);
-        dispatch("norm",op,{out,x,gamma,gate,n,stride,scale_stride},rows);
+        dispatch("norm",op,{out,x,gamma,gate,n,stride,scale_stride},rows,std::min(n,512u));
         return out;
     }
 
@@ -418,7 +418,7 @@ struct Slice : Runner {
     u32 ple(u32 residual) {
         u32 emb = element(6,2048,dense_size);
         note("ple_embd",emb,2048);
-        u32 key = matrix("ple_key",30,emb,2048,8192);
+        u32 key = matrix("ple_key",30,emb,2048,8192,false);
         u32 val = matrix("ple_value",30,emb,2048,2048);
         key = norm(key,weight("ple_norm_key.weight"),2048,4,2048,2048);
         u32 query = norm(residual,weight("ple_norm_query.weight"),2048,4,2048,2048);
@@ -449,6 +449,7 @@ struct Slice : Runner {
     }
 
     u32 gdn(u32 x) {
+        u32 ba = matrix("ssm_beta_alpha",30,x,2048,64,false);
         u32 qkv = matrix("attn_qkv_gate",layer==1?23:12,x,2048,12288);
         note("linear_attn_qkvz",qkv,12288);
         u32 conv = element(3,8192,qkv,history_at[layer],weight("ssm_conv1d.weight"));
@@ -456,7 +457,6 @@ struct Slice : Runner {
         u32 qk = norm(conv,0,128,32,128,0,1);
         note("q_conv_predelta",qk,2048);
         note("k_conv_predelta",qk+2048,2048);
-        u32 ba = matrix("ssm_beta_alpha",30,x,2048,64);
         note("beta_alpha",ba,64);
         u32 decay = element(4,64,ba,weight("ssm_dt.bias"),weight("ssm_a"));
         note("beta_sigmoid",decay,32);
@@ -541,7 +541,7 @@ struct Slice : Runner {
         return result;
     }
 
-    u32 ffn(u32 x) {
+    u32 ffn(u32 x, u32 residual, u32 scatter) {
         u32 logits = matrix("ffn_gate_inp",0,x,2048,256);
         note("ffn_moe_logits",logits,256);
         u32 ids = routes[layer] = alloc(24);
@@ -554,14 +554,14 @@ struct Slice : Runner {
         Args args{};
         args[7] = ids+16;
         args[8] = slot_size;
-        u32 gate = matrix("ffn_gate_shexp",8,x,2048,512);
+        u32 scale = matrix("ffn_gate_inp_shexp",0,x,2048,1,false);
+        u32 gate = matrix("ffn_gate_shexp",8,x,2048,512,false);
         u32 up = matrix("ffn_up_shexp",8,x,2048,512);
         note("ffn_gate",gate,512);
         note("ffn_up",up,512);
         u32 hidden = element(10,512,gate,up);
         u32 shared = matrix("ffn_down_shexp",8,hidden,512,2048);
         note("ffn_shexp",shared,2048);
-        u32 scale = matrix("ffn_gate_inp_shexp",0,x,2048,1);
         shared = element(11,2048,shared,scale);
         note("ffn_shexp_gated",shared,2048);
         mark(Shared);
@@ -604,12 +604,12 @@ struct Slice : Runner {
         note("ffn_moe_swiglu",h,4096);
         u32 down = expert("down",resident ? h : quantize(h,16),true);
         u32 terms = alloc(16384);
-        u32 sum = element(12,2048,down,ids+8,terms);
+        u32 sum = alloc(2048), result = alloc(2048), combined = alloc(8192);
+        dispatch("block",12,{sum,down,ids+8,terms,shared,result,combined,residual,scatter},32);
         note("ffn_moe_weighted",terms,16384);
         note("ffn_moe_out",sum,2048);
-        u32 result = element(13,2048,sum,shared);
         note("ffn_out",result,2048);
-        return result;
+        return combined;
     }
 
     void record() {
@@ -630,8 +630,7 @@ struct Slice : Runner {
             note("hc_combine",residual,8192);
             auto [y,scatter] = mixer(residual,true);
             mark(Dense);
-            u32 result = ffn(y);
-            residual = element(2,8192,residual,result,scatter);
+            residual = ffn(y,residual,scatter);
             mark(Routed);
             note("l_last",residual,8192);
         }
