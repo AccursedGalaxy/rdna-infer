@@ -1,5 +1,8 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
+#ifdef PREFILL
+#include "dot2.glsl"
+#endif
 #include "slice.glsl"
 #define ROUTED
 #include "q8k.glsl"
@@ -163,6 +166,72 @@ float fold(float sum) {
     return a;
 }
 
+#ifdef PREFILL
+// Four rows per wave. Eight lanes unpack each row once for the whole expert.
+const uint pitch = op==21 ? 64*9+1 : 1024+1;
+shared uint decoded[mode>=4 ? 4*pitch : mode<2 && op>1 ? 8*129 : 1];
+void prompt_expert(uint base, uint blocks, uint row, uint list, uint count) {
+    uint lane = gl_SubgroupInvocationID%8;
+    uint start = (gl_SubgroupInvocationID/8)*pitch;
+    for (uint b=0; b<blocks; ++b) {
+        uint q = base+b*p.c;
+        float d = scale16(q);
+        for (uint j=0; j<8; ++j) {
+            uint level;
+            bool neg;
+            uint i = 8*j+lane;
+            uint weight = unpack_weight(q,i,level,neg);
+            float scale = d*float(2*level+1);
+            if (op==21) {
+                uint at = start+9*(8*b+j);
+                decoded[at+lane] = weight;
+                if (lane==0) decoded[at+8] = half_rne(scale);
+            } else {
+                scale *= op==18 ? 0.25 : 0.125;
+                if (op!=18) scale = float(float16_t(scale));
+                for (uint k=0; k<2; ++k) {
+                    vec2 a = vec2(bitfieldExtract(int(weight),int(16*k),8),
+                                  bitfieldExtract(int(weight),int(16*k+8),8));
+                    decoded[start+128*b+2*i+k] = packHalf2x16(vec2(f16vec2(a*scale)));
+                }
+            }
+        }
+    }
+    barrier();
+    for (uint t=lane; t<count; t+=8) {
+        uint route = floatBitsToUint(v[list+t]);
+        uint off = (route/8)*tokenStride;
+        uint x = p.x+off+(mode==4 ? 0 : (route%8)*(op==21 ? 144 : 512));
+        precise float sum = 0;
+        if (op==21) {
+            for (uint j=0; j<blocks*8; ++j) {
+                uint at = start+9*j;
+                int dot = 0;
+                for (uint k=0; k<8; ++k)
+                    dot += dotPacked4x8EXT(int(decoded[at+k]),floatBitsToInt(v[x+9*j+1+k]));
+                float a = unpackHalf2x16(floatBitsToUint(v[x+9*j])).x;
+                sum = fma(a*unpackHalf2x16(decoded[at+8]).x,float(dot),sum);
+            }
+        } else {
+            for (uint j=0; j<blocks*128; ++j) {
+                f16vec2 a = f16vec2(unpackHalf2x16(decoded[start+j]));
+                sum = float(float16_t(dot2(a,f16vec2(v[x+2*j],v[x+2*j+1]),sum)));
+            }
+        }
+        v[p.dst+off+(route%8)*(mode==4 ? 512 : 2048)+row] = sum;
+    }
+}
+#endif
+
+float block_scale(uint q) {
+    if (op!=29) return scale16(q);
+    uint bits = 0;
+    for (uint j=0; j<4; ++j) bits |= (read8(q+49+2*j)>>4) << (4*j);
+    return unpackHalf2x16(bits).x;
+}
+
+void run_row(uint base, uint blocks, uint lane);
+
 void main() {
     uint row = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
     uint off = tokenIndex*tokenStride;
@@ -180,14 +249,39 @@ void main() {
     uint rows = (mode&1)==0 ? 512 : 2048;
     uint blocks = (mode&1)==0 ? 8 : 2;
 #ifdef PREFILL
-    uint job = p.d+6*gl_WorkGroupID.y;
+    uint job = p.d+3*gl_WorkGroupID.y;
     uint slot = floatBitsToUint(v[job]);
-    uint n = floatBitsToUint(v[job+1]);
-    for (uint t=0; t<batch; ++t) {
-        uint route = floatBitsToUint(v[job+2+min(t,n-1)]);
-        uint base = (route/8)*tokenStride;
-        outputs[t] = t<n ? p.dst+base+(route%8)*rows+row : 0;
-        sources[t] = p.x+base+((mode&1)==0 ? 0 : (route%8)*(mode==1 ? 130 : 512));
+    uint list = floatBitsToUint(v[job+1]);
+    uint n = floatBitsToUint(v[job+2]);
+    bank = slot%8;
+    if (mode>=4) {
+        row = 4*row+lane/8;
+        prompt_expert((slot/8)*p.e+p.y+row*blocks*p.c,blocks,row,list,n);
+        return;
+    }
+    uint base = (slot/8)*p.e+p.y+row*blocks*p.c;
+    if (mode<2) {
+        // The Q8_K path keeps both signed quads per lane across route tiles.
+        for (uint b=0; b<blocks; ++b) {
+            uint q = base+b*p.c;
+            if (lane==0) decoded[128*8+b] = floatBitsToUint(block_scale(q));
+            for (uint i=lane; i<64; i+=32) {
+                uint level;
+                bool neg;
+                decoded[128*b+i] = unpack_weight(q,i,level,neg);
+                decoded[128*b+64+i] = level|(uint(neg)<<8);
+            }
+        }
+        barrier();
+    }
+    for (uint first=0; first<n; first+=batch) {
+        for (uint t=0; t<batch; ++t) {
+            uint route = floatBitsToUint(v[list+min(first+t,n-1)]);
+            uint src = (route/8)*tokenStride;
+            outputs[t] = first+t<n ? p.dst+src+(route%8)*rows+row : 0;
+            sources[t] = p.x+src+((mode&1)==0 ? 0 : (route%8)*(mode==1 ? 130 : 512));
+        }
+        run_row(base,blocks,lane);
     }
 #else
     uint rank = row / rows;
@@ -199,30 +293,40 @@ void main() {
         sources[t] = p.x+t*tokenStride+((mode&1)==0 ? 0 : (r-1)*(mode==1 ? 130 : 512));
     }
     uint slot = floatBitsToUint(v[p.d+off+rank]) & 0x7fffffffu;
-#endif
     bank = slot%8;
     uint base = (slot/8)*p.e+p.y+(row%rows)*blocks*p.c;
+    run_row(base,blocks,lane);
+#endif
+}
+
+void run_row(uint base, uint blocks, uint lane) {
     if (mode >= 2) {
-        if (op==21) iq3s(base,paired ? lane%16 : lane);
+        if (op==21) iq3s(base,mode==3 ? lane%16 : lane);
         else resident(base,blocks,lane);
         return;
     }
     precise float sum[batch], adjust[batch];
     for (uint t=0; t<batch; ++t) { sum[t]=0; adjust[t]=0; }
     for (uint b = 0; b < blocks; ++b) {
+#ifdef PREFILL
+        float d = uintBitsToFloat(decoded[128*8+b]);
+#else
         uint q = base+b*p.c;
-        float d;
-        if (op == 29) {
-            uint bits = 0;
-            for (uint j = 0; j < 4; ++j) bits |= (read8(q+49+2*j)>>4) << (4*j);
-            d = unpackHalf2x16(bits).x;
-        } else d = scale16(q);
+        float d = block_scale(q);
+#endif
         int part[batch], bias[batch];
         for (uint t=0; t<batch; ++t) { part[t]=0; bias[t]=0; }
         for (uint i = lane; i < 64; i += 32) {
+#ifdef PREFILL
+            uint meta = decoded[128*b+64+i];
+            uint level = meta&255;
+            bool neg = meta>255;
+            int word = int(decoded[128*b+i]);
+#else
             uint level;
             bool neg;
             int word = int(unpack_weight(q,i,level,neg));
+#endif
             for (uint t=0; t<batch; ++t) if (used(t)) {
                 int act = floatBitsToInt(v[sources[t]+65*b+1+i]);
                 part[t] += dotPacked4x8EXT(word,act)*int(2*level+1);

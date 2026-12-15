@@ -8,7 +8,7 @@ uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }
 #include "lru.glsl"
 
-shared uint counts[256], offsets[256], slots[256];
+shared uint counts[256], offsets[256];
 shared uint invalid;
 
 void command(uint at, uint x, uint y) {
@@ -18,7 +18,7 @@ void command(uint at, uint x, uint y) {
 }
 
 void main() {
-    // Three indirect dispatches, then (expert, slot) misses and four-route tiles.
+    // Three indirect dispatches, then misses, job headers and route indices.
     uint fills = p.dst+9;
     if (op==1) {
         uint at = fills+2*gl_WorkGroupID.y;
@@ -42,38 +42,34 @@ void main() {
     memoryBarrierBuffer();
     barrier();
 
-    uint jobs = 0;
-    for (uint i=lane; i<256; i+=64) {
-        uint n = (counts[i]+3)/4;
-        offsets[i] = jobs+subgroupExclusiveAdd(n);
-        jobs += subgroupAdd(n);
-    }
+    uint headers = fills+512;
+    uint list = headers+3*256;
     if (lane==0) {
-        uint head = get(p.z), misses = 0;
+        uint head = get(p.z), misses = 0, jobs = 0, routes = list;
         for (uint i=0; i<256; ++i) if (counts[i]!=0) {
             uint slot = touch(p.a*256+i,head);
-            slots[i] = slot&0x7fffffffu;
+            uint at = headers+3*jobs++;
+            put(at,slot&0x7fffffffu);
+            put(at+1,routes);
+            put(at+2,counts[i]);
+            offsets[i] = routes;
+            routes += counts[i];
             if ((slot>>31)!=0) {
                 put(fills+2*misses,i);
-                put(fills+2*misses+1,slots[i]);
+                put(fills+2*misses+1,slot&0x7fffffffu);
                 ++misses;
             }
         }
         put(p.z,head);
         put(p.b+p.a,invalid!=0 ? 0xffffffffu : misses);
         command(p.dst,64,misses);
-        command(p.dst+3,512,jobs);
-        command(p.dst+6,p.d,jobs);
+        command(p.dst+3,p.e!=0 ? 128 : 512,jobs);
+        command(p.dst+6,p.e!=0 ? 512 : p.d,jobs);
     }
     barrier();
     for (uint i=lane; i<8*p.c; i+=64) {
         uint at = p.x+(i/8)*tokenStride+i%8;
         uint id = get(at)%256, index = get(at+16);
-        uint job = fills+512+6*(offsets[id]+index/4);
-        if (index%4==0) {
-            put(job,slots[id]);
-            put(job+1,min(4u,counts[id]-index));
-        }
-        put(job+2+index%4,i);
+        put(offsets[id]+index,i);
     }
 }

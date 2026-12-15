@@ -1,6 +1,7 @@
 #include "vk_compute.hpp"
 #include "prefill.hpp"
 #include <chrono>
+#include <future>
 #include <map>
 #include <numeric>
 #include <string>
@@ -107,7 +108,7 @@ struct Runner : Compute {
     Runner(const fs::path& dir, const fs::path& slab, u32 extra = 0, void* kv = nullptr,
            bool full = false, bool timed = false, bool evict = false, bool mtp = false,
            u32 rows = short_depth, u32 width = 0)
-        : Compute(timed), fixtures(dir), chunk(width), timing(timed), depth(rows), slot_bytes(mtp ? 432*4096 : slot_size),
+        : Compute(timed,width!=0), fixtures(dir), chunk(width), timing(timed), depth(rows), slot_bytes(mtp ? 432*4096 : slot_size),
           speculative(mtp) {
         std::printf("validation=%s\n",timed?"off":"on");
         const auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | coherent;
@@ -200,7 +201,8 @@ struct Runner : Compute {
                                      VK_ACCESS_SHADER_WRITE_BIT);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
         }
-        u32 columns = (name=="dense" || name=="projection") ? args[4] : 0;
+        bool matrix = name=="dense" || name=="projection" || name=="mmq";
+        u32 columns = matrix ? args[4] : 0;
         const u32 groups = rows > 262140 ? 32 : rows > 65535 ? 4 : 1;
         require(rows && rows % groups == 0 && rows/groups <= 65535, "Invalid dispatch");
         bool tiled = name=="dense" || name=="projection" || (name=="router" && op==0) ||
@@ -212,14 +214,14 @@ struct Runner : Compute {
         u32 z = tiled ? 1 : batch;
         if (chunk) {
             tile = 1;
-            if (name=="dense" || name=="projection") {
+            if (matrix) {
                 tile = batch==1 ? 1 : 4;
                 z = (batch+tile-1)/tile;
                 args[11] = batch;
             } else if (name=="block" && (op==3 || op==5)) args[11] = batch;
             else if (name=="router") z = batch;
             else if (name=="group" || (name=="qsa" && op==5)) z = 1;
-            else if (name=="routed" && op>1) tile = 4;
+            else if (name=="routed" && op>1) tile = mode>=4 ? 1 : mode<2 ? 4 : 8;
         }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,kernel(name,op,mode,columns,tile));
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, args.data());
@@ -294,8 +296,8 @@ struct Slice : Runner {
     std::map<std::string, Entry> index;
     std::vector<Record> checks;
     u32 table, links, counts, position, state_start, recorded_size;
-    std::array<uint64_t,3> multipliers;
-    std::array<uint64_t,16> head_sizes, head_offsets;
+    Lookup heads;
+    std::unique_ptr<PromptInputs> inputs;
     u32 strides[41]{};
     u32 layer = 0, cursor = 0, misses = 0, bytes = 0, requested = 0, stalled = 0;
     u32 dense_size, initial, ple_history, scratch, logits_at = 0, winner_at = 0;
@@ -304,6 +306,7 @@ struct Slice : Runner {
     u32 prompt_rows = 13, gather_at = 0, tiles_at = 0;
     u32 group_at = 0, expand_rows = 0;
     bool sparse = false;
+    Prefill::Math math = Prefill::Decode;
     bool checkpoint = false;
     u32 cpu_layers = 12;
     fs::path draft_dir;
@@ -385,16 +388,17 @@ struct Slice : Runner {
         links = alloc(1+3*slots);
         counts = alloc(layers+(speculative?4:chunk?1:0));
         position = alloc(chunk ? chunk : speculative?9:1);
-        if (chunk) group_at = alloc(9+512+6*8*chunk);
+        if (chunk) group_at = alloc(9+512+3*256+8*chunk);
         state_start = cursor;
         auto params = [&](const char* key, auto& values) {
             auto t = index.at(key);
             require(t.size>=sizeof values,"Missing lookup parameter");
             std::memcpy(values.data(),dense+t.offset,sizeof values);
         };
-        params("layer_multipliers",multipliers);
-        params("head_vocab_sizes",head_sizes);
-        params("head_offsets",head_offsets);
+        params("layer_multipliers",heads.multipliers);
+        params("head_vocab_sizes",heads.head_sizes);
+        params("head_offsets",heads.head_offsets);
+        if (chunk) inputs = std::make_unique<PromptInputs>(root,chunk);
         std::fill_n(data+table,256*bank_count,std::bit_cast<float>(UINT32_MAX));
         data[links] = 0;
         for (u32 slot=0; slot<slots; ++slot) {
@@ -442,6 +446,7 @@ struct Slice : Runner {
 
     void init_prefill() {
         prompt_rows = 0;
+        cursor = (cursor+3)&~3u;
         ple_history = alloc(9*8192);
         for (u32 l=0; l<40; ++l) if (l%4!=3) {
             history_at[l] = alloc(3*8192);
@@ -522,6 +527,22 @@ struct Slice : Runner {
         u32 block = type == 0 ? 1024 : type == 30 ? 512 : type == 8 ? 272 :
                     type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : 136;
         require(t.size == width/256*rows*block,"Wrong matrix shape");
+        if (math==Prefill::Wide && (type==30 || (type==0 && rows>1))) {
+            u32 dest = alloc(rows);
+            dispatch("mmq",type,{dest,x,t.offset,0,width,rows},(rows+63)/64,64,sync);
+            return dest;
+        }
+        if (math!=Prefill::Decode && (type==8 || type==12 || type==13 || type==23 ||
+                                     (type==14 && math==Prefill::Wide))) {
+            u32 packed = alloc(width/32*9);
+            dispatch("block",14,{packed,x},width/256);
+            u32 dest = alloc(rows);
+            bool narrow = math==Prefill::Narrow;
+            u32 group = narrow && width>=4096 && rows<=4096 ? 256 : 64;
+            dispatch("mmq",type+(narrow?200:0),{dest,packed,t.offset,0,width,rows},
+                     narrow ? rows : (rows+63)/64,group,sync);
+            return dest;
+        }
         if ((type == 13 || type == 23) && width>=4096) {
             u32 packed = alloc(width/32*9);
             dispatch("block",14,{packed,x},width/256);
@@ -554,21 +575,11 @@ struct Slice : Runner {
 
     void lookup_token(u32 b=0) {
         auto start = Clock::now();
-        uint64_t hash = tokens.back()*multipliers[0];
-        bool cut = false;
-        for (u32 j = 1; j <= 2; ++j) {
-            auto token = tokens.size()>j ? tokens[tokens.size()-1-j] : 248044u;
-            cut |= token == 248044;
-            hash ^= (cut ? 248044u : token)*multipliers[j];
-            for (u32 h = 8*(j-1); h < 8*j; ++h) {
-                auto count = head_sizes[h];
-                require(count,"Empty lookup head");
-                uint64_t row = head_offsets[h]+hash%count;
-                lookup.seekg(row*136);
-                require(bool(lookup.read(reinterpret_cast<char*>(dense+dense_size+2176*b+136*h),136)),
-                        "Missing lookup row");
-            }
-        }
+        heads.rows(tokens,tokens.size()-1,[&](u32 h, uint64_t row) {
+            lookup.seekg(row*136);
+            require(bool(lookup.read(reinterpret_cast<char*>(dense+dense_size+2176*b+136*h),136)),
+                    "Missing lookup row");
+        });
         lookup_ms = elapsed(start);
     }
 
@@ -766,9 +777,10 @@ struct Slice : Runner {
         dispatch("router",0,{ids,logits,table,links,layer,counts},1);
         note("ffn_moe_weights_norm",ids+8,8);
         bool resident = layer>=cpu_layers;
+        bool wide = resident && math==Prefill::Wide;
         if (chunk) {
             bool paired = resident && index.at(name("ffn_down_exps.weight")).type==21;
-            dispatch("group",0,{group_at,ids,table,links,layer,counts,batch,paired ? 1024u : 2048u},1);
+            dispatch("group",0,{group_at,ids,table,links,layer,counts,batch,paired ? 1024u : 2048u,wide},1);
         }
         mark(Router);
         // Profiling isolates the fill. Normal execution overlaps shared projections.
@@ -818,18 +830,25 @@ struct Slice : Runner {
             if (drafting) {
                 args[5] = rows;
                 dispatch("dense",112,args,rows*8,64,plane!="gate");
-            } else dispatch("routed",fmt.type,args,rows*(paired ? 4 : 8),2*resident+down,plane!="gate",
+            } else dispatch("routed",fmt.type,args,rows*(paired ? 4 : 8),(wide ? 4 : 2*resident)+down,plane!="gate",
                             chunk ? group_at+(down?6:3) : 0);
             note("ffn_moe_"+plane,args[0],rows*8);
             return args[0];
         };
-        u32 packed = resident ? x : quantize(x,8);
+        auto prepare = [&](const char* plane, u32 src, u32 width) {
+            if (!resident) return quantize(src,width/256);
+            if (!wide || index.at(name(std::string("ffn_")+plane+"_exps.weight")).type!=21) return src;
+            u32 at = alloc(width/32*9);
+            dispatch("block",14,{at,src},width/256);
+            return at;
+        };
+        u32 packed = prepare("gate",x,2048);
         u32 g = expert("gate",packed,false);
         u32 u = expert("up",packed,false);
         u32 h = alloc(4096);
         dispatch("routed",1,{h,g,u},128,resident);
         note("ffn_moe_swiglu",h,4096);
-        u32 down = expert("down",resident ? h : quantize(h,16),true);
+        u32 down = expert("down",prepare("down",h,4096),true);
         u32 terms = alloc(16384);
         u32 sum = alloc(2048), result = alloc(2048), combined = chunk ? initial : alloc(8192);
         dispatch("block",12,{sum,down,ids+8,terms,shared,result,combined,residual,scatter,scale,gated,counts+40},32);
@@ -1142,7 +1161,21 @@ struct Slice : Runner {
         exact &= state.finish();
     }
 
-    Pass record_prefill(u32 count, bool select, bool restore_prefix, bool last) {
+    struct PromptPass {
+        std::vector<VkCommandBuffer> buffers;
+        std::vector<Stage> marks;
+    };
+
+    PromptPass record_prefill(u32 count, bool select, bool restore_prefix, bool last, Prefill::Math arithmetic) {
+        PromptPass pass;
+        auto flush = [&] {
+            finish();
+            pass.buffers.push_back(cmd);
+            cmd = {};
+        };
+        // Bound each submission to at most 1024 token-layers, including short tails.
+        const u32 layers_per_submit = count<=128 ? 8 : count<=256 ? 4 : count<=512 ? 2 : 1;
+        math = arithmetic;
         batch = count;
         sparse = select;
         expand_rows = restore_prefix || expanded_layers()==1 ? 0 : count;
@@ -1153,21 +1186,39 @@ struct Slice : Runner {
             u32 residual = layer==1 ? ple(initial) : initial;
             auto [x,inject] = mixer(residual);
             mark(Dense);
+            // Layer 39 has no recurrent successor. Only the output row needs its FFN.
+            if (layer==39 && !last) {
+                qsa(x,true);
+                mark(Qsa);
+                require(cursor-initial<=prefill_stride,"KV exceeds prefill stride");
+                continue;
+            }
+            if (layer==39) expand_rows = 0;
             u32 attn = layer%4==3 ? qsa(x) : gdn(x);
             mark(layer%4==3 ? Qsa : Gdn);
+            if (layer==39) {
+                u32 offset = (count-1)*prefill_stride;
+                residual += offset;
+                attn += offset;
+                inject += offset;
+                math = Prefill::Decode;
+                batch = 1;
+            }
             auto [y,scatter] = mixer(residual,attn,inject);
             mark(Dense);
             ffn(y,residual,scatter);
             mark(Routed);
             require(cursor-initial<=prefill_stride,"Layer exceeds prefill stride");
+            if ((layer+1)%layers_per_submit==0 && layer!=39) flush();
         }
         if (last) {
             cursor = scratch;
-            batch = 1;
-            std::tie(logits_at,winner_at) = head(initial+(count-1)*prefill_stride);
+            std::tie(logits_at,winner_at) = head(initial);
         }
-        finish();
-        return capture_pass();
+        flush();
+        pass.marks.assign(stages.begin(),stages.begin()+stamps);
+        stamps = 0;
+        return pass;
     }
 
     void prefill(const Prefill& options) {
@@ -1176,7 +1227,7 @@ struct Slice : Runner {
         double load_ms = 0, save_ms = 0, ms = 0;
         if (!options.load.empty()) {
             auto start = Clock::now();
-            PromptState state(options.load,PromptState::Load,options.ids,0,false);
+            PromptState state(options.load,PromptState::Load,options,0,false);
             require(state.n<total,"Checkpoint needs a nonempty prompt suffix");
             transfer_state(state);
             prompt_rows = state.n;
@@ -1184,14 +1235,14 @@ struct Slice : Runner {
         }
         const u32 prefix = prompt_rows;
         require(!options.split || options.split>prefix,"Save position must follow the restored prefix");
-        tokens.reserve(total);
-        tokens.assign(options.ids.begin(),options.ids.begin()+prefix);
-        using Shape = std::tuple<u32,bool,bool,bool>;
-        std::map<Shape,Pass> passes;
-        std::vector<std::pair<u32,Pass*>> plan;
+        using Shape = std::tuple<u32,bool,bool,bool,Prefill::Math>;
+        std::map<Shape,PromptPass> passes;
+        std::vector<std::pair<u32,PromptPass*>> plan;
         for (u32 first=prefix; first<total;) {
             u32 end = std::min(first+chunk,first<options.split ? options.split : total);
-            Shape key{end-first,end>2048,prefix && first==prefix,end==total};
+            for (u32 i=first+1; i<end; ++i)
+                if (options.math[i]!=options.math[first]) { end=i; break; }
+            Shape key{end-first,end>2048,prefix && first==prefix,end==total,options.math[first]};
             auto [it,inserted] = passes.try_emplace(key);
             if (inserted) it->second = std::apply([&](auto... args) { return record_prefill(args...); },key);
             plan.emplace_back(end,&it->second);
@@ -1201,23 +1252,31 @@ struct Slice : Runner {
 
         uint64_t fills = 0, dma = 0;
         u32 winner = 0, invalid = 0;
-        for (auto [end,pass] : plan) {
+        auto gather = [&](u32 first, u32 end) {
             auto start = Clock::now();
-            u32 first = tokens.size();
+            inputs->gather(heads,options.ids,first,end);
+            return elapsed(start);
+        };
+        std::future<double> pending;
+        for (size_t step=0; step<plan.size(); ++step) {
+            auto [end,pass] = plan[step];
+            auto start = Clock::now();
+            u32 first = step ? plan[step-1].first : prefix;
+            double read_ms = pending.valid() ? pending.get() : gather(first,end);
+            put(counts+39,0);
             put(counts+40,0);
-            for (u32 i=first; i<end; ++i) {
-                u32 id = options.ids[i], b = i-first;
-                put(position+b,i+1);
-                tokens.push_back(id);
-                embedding.seekg(id*4096ull);
-                auto* dst = dense+dense_size+chunk*2176+b*4096;
-                require(bool(embedding.read(reinterpret_cast<char*>(dst),4096)),"Missing embedding");
-                lookup_token(b);
-            }
+            for (u32 i=first; i<end; ++i) put(position+i-first,i+1);
+            auto* src = inputs->staging.data();
+            std::memcpy(dense+dense_size,src,(end-first)*2176);
+            std::memcpy(dense+dense_size+chunk*2176,src+(end-first)*2176,(end-first)*4096);
             lookup_ms = elapsed(start);
+            if (step+1<plan.size())
+                pending = std::async(std::launch::async,gather,end,plan[step+1].first);
             submit_ms = wait_ms = 0;
-            cmd = pass->buffer;
-            submit();
+            for (auto buffer : pass->buffers) {
+                cmd = buffer;
+                submit();
+            }
             u32 missed[41];
             std::memcpy(missed,data+counts,sizeof missed);
             if (missed[40]) {
@@ -1238,20 +1297,21 @@ struct Slice : Runner {
             double wall = elapsed(start);
             ms += wall;
             if (queries) {
+                std::printf("chunk_start=%u slab_read_ms=%.6f submits=%zu\n",first,read_ms,pass->buffers.size());
                 stamps = pass->marks.size();
                 std::copy(pass->marks.begin(),pass->marks.end(),stages.begin());
                 profile(0,first,wall);
             }
             if (end==options.split && exact) {
                 auto save_start = Clock::now();
-                PromptState state(options.save,PromptState::Save,tokens,end,end==total);
+                PromptState state(options.save,PromptState::Save,options,end,end==total);
                 transfer_state(state);
                 save_ms = elapsed(save_start);
             }
         }
         if (!options.logits.empty()) write_binary(options.logits,data+logits_at,vocab*4);
         if (!options.compare.empty()) {
-            PromptState state(options.compare,PromptState::Compare,tokens,total,true);
+            PromptState state(options.compare,PromptState::Compare,options,total,true);
             transfer_state(state);
         }
         std::printf("chunk=%u prompt_tokens=%u restored_tokens=%u saved_tokens=%u prefill_tokens=%u "

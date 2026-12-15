@@ -61,7 +61,7 @@ target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 foreach(kernel projection dense block norm router routed qsa nextn
                prefill_projection prefill_dense prefill_block prefill_norm prefill_router
-               prefill_routed prefill_qsa prefill_select prefill_group)
+               prefill_routed prefill_qsa prefill_select prefill_group prefill_mmq)
     string(REGEX REPLACE "^prefill_" "" source "${kernel}")
     set(flags)
     if(kernel MATCHES "^prefill_")
@@ -71,7 +71,7 @@ foreach(kernel projection dense block norm router routed qsa nextn
     add_custom_command(OUTPUT ${spv}
         COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${flags} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}.comp -o ${spv}
         COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${spv}
-        DEPENDS shaders/${source}.comp shaders/slice.glsl shaders/q8k.glsl shaders/lru.glsl VERBATIM)
+        DEPENDS shaders/${source}.comp shaders/slice.glsl shaders/q8k.glsl shaders/lru.glsl shaders/dot2.glsl VERBATIM)
     target_sources(vk_slice PRIVATE ${spv})
 endforeach()
 
