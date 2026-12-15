@@ -62,8 +62,14 @@ def validate(directory):
         if weights.min() < 0 or abs(weights.sum(dtype="f8") - 1) > 1e-6:
             raise ValueError(f"Bad normalized weights at layer {layer}")
         if layer < 3:
-            read(directory, f"conv_state_at-{layer}", 8192 * 3)
-            read(directory, f"conv_input-{layer}", 8192 * 4)
+            key = f"conv_state_at-{layer}"
+            if layer == 1:
+                read(directory, key, 8192 * 9)  # Dilated lookup convolution
+                key += ".2"
+            history = read(directory, key, 8192 * 3)
+            window = read(directory, f"conv_input-{layer}", 8192 * 4)
+            if window.reshape(-1, 4)[:, :3].tobytes() != history.tobytes():
+                raise ValueError(f"GDN history disagrees with convolution input at layer {layer}")
             for key in ("state_predelta", "new_state"):
                 read(directory, f"{key}-{layer}", 128 * 128 * 32)
     for kind in ("k", "v"):

@@ -34,6 +34,7 @@ struct Capture {
     std::map<std::string, int> counts;
     int positions = 0;
     bool got_kv = false;
+    ggml_tensor* routes = nullptr;
 
     Capture(fs::path path, std::string kind) : dir(path), mode(kind) {
         check(fs::create_directory(dir), "Need a new capture directory");
@@ -79,6 +80,29 @@ struct Capture {
         const bool boundary = name == "hc_init" || name == "l_last-36" ||
             name == "l_last-37" || name == "h_nextn" || name == "result_norm" ||
             name == "result_output" || (group && name.starts_with("l_last-"));
+        // Keep fused chains intact. Read both router outputs after normalization.
+        if (c.routes && t->op == GGML_OP_RESHAPE && t->src[0] &&
+            std::string_view(t->src[0]->name).starts_with("ffn_moe_weights_norm-")) {
+            if (!ask) {
+                c.save(c.routes->name, c.routes);
+                c.save(t->src[0]->name, t->src[0]);
+                c.routes = nullptr;
+            }
+            return true;
+        }
+        if (ask && c.mode == "full" && (group || name.ends_with("-37"))) {
+            if (name.starts_with("conv_output_raw-") || name.starts_with("norm-") ||
+                name.starts_with("shared_expert_gate_sigmoid-") ||
+                name.starts_with("Qcur_normed-") || name.starts_with("Kcur_normed-") ||
+                name.starts_with("a_softplus-") || name.starts_with("gate_sigmoid-"))
+                return false;
+            if (name.starts_with("ffn_moe_topk-"))
+                c.routes = t;
+            if (name.starts_with("ffn_moe_probs-") || name.starts_with("ffn_moe_argsort-") ||
+                name.starts_with("ffn_moe_topk-") || name.starts_with("ffn_moe_weights-") ||
+                name.starts_with("ffn_moe_weights_"))
+                return false;
+        }
         if (ask)
             return boundary || (c.mode == "full" && (group || flash || name.ends_with("-37") ||
                    name == "ple_embd" || name == "model.input_embed"));
@@ -88,8 +112,10 @@ struct Capture {
             c.save("cache_v-3", t->src[2], c.positions);
         }
         // The last three columns of the four-tap window are the new cache state.
-        if (t->op == GGML_OP_SSM_CONV)
-            c.save("conv_input" + name.substr(name.rfind('-')), t->src[0]);
+        if (name.starts_with("conv_output_silu-")) {
+            check(t->src[0]->op == GGML_OP_SSM_CONV, "Expected GDN convolution");
+            c.save("conv_input" + name.substr(name.rfind('-')), t->src[0]->src[0]);
+        }
         c.save(name, t);
         return true;
     }
