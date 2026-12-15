@@ -1,0 +1,32 @@
+#version 460
+#include "slice.glsl"
+layout(local_size_x=64) in;
+
+// Each group of 16 lanes decodes one Q6_K block, four quads per lane.
+void main() {
+    uint row = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    uint side = (lane / 8) & 1;
+    uint first = 4*(lane % 8);
+    uint blocks = p.a/256;
+    precise float acc = 0.0;
+    for (uint b = lane/16; b < blocks; b += 4) {
+        uint base = p.y + 210*(row*blocks+b);
+        precise float partial = 0.0;
+        for (int j = 3; j >= 0; --j) {
+            uint shift = uint(j);
+            precise float dot4 = 0.0;
+            for (uint k = first; k < first+4; ++k) {
+                uint lo = byte_at(base + 64*side + 32*(shift&1) + k);
+                uint hi = byte_at(base + 128 + 32*side + k);
+                uint q = ((lo >> (4*(shift/2))) & 15) | (((hi >> (2*shift)) & 3) << 4);
+                dot4 = fma(float(int(q)-32), v[p.x+256*b+128*side+32*shift+k], dot4);
+            }
+            int s = signed_byte(base + 192 + 8*side + first/16 + shift*2);
+            partial = fma(float(s), dot4, partial);
+        }
+        acc = fma(partial, fp16(base+208), acc);
+    }
+    float result = subgroupAdd(acc);
+    if (lane == 0) v[p.dst+row] = result;
+}

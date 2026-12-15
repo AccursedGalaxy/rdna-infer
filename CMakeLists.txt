@@ -51,3 +51,15 @@ foreach(probe vk_expert_parity vk_async_overlap_probe vk_expert_bridge)
     endif()
     target_link_libraries(${probe} PRIVATE Vulkan::Vulkan)
 endforeach()
+
+add_executable(vk_slice probes/vk_slice.cpp)
+target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
+target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+foreach(kernel projection)
+    set(spv ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv)
+    add_custom_command(OUTPUT ${spv}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${kernel}.comp -o ${spv}
+        COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${spv}
+        DEPENDS shaders/${kernel}.comp shaders/slice.glsl VERBATIM)
+    target_sources(vk_slice PRIVATE ${spv})
+endforeach()
