@@ -7,6 +7,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Vulkan REQUIRED)
 
+add_compile_options(-Wall -Wextra -Wpedantic -ffp-contract=off)
+add_executable(expert_reference probes/expert_reference.cpp)
+
 add_executable(vk_dma_probe probes/vk_dma_probe.cpp)
 target_link_libraries(vk_dma_probe PRIVATE Vulkan::Vulkan)
-target_compile_options(vk_dma_probe PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+target_compile_options(vk_dma_probe PRIVATE -Wno-missing-field-initializers)
