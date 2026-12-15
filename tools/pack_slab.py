@@ -6,7 +6,7 @@ from pathlib import Path
 
 import gguf
 import numpy as np
-from gguf.quants import IQ2_XXS, IQ3_S, IQ3_XXS
+from gguf.quants import IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS
 
 HEADER = 8192
 EXPERTS = 256
@@ -92,14 +92,95 @@ def reference(path, planes):
                 values.tofile(out)
 
 
+def slice_pack(reader, lookup, directory, verify_only):
+    tensors = {t.name: t for t in reader.tensors}
+    table, = (t for t in lookup.tensors if t.name == "per_layer_token_embd.weight")
+    output = tensors["output.weight"]
+    if tuple(output.shape) != (2048, 248320) or output.tensor_type.name != "Q6_K":
+        raise ValueError("Unexpected projection")
+    if table.shape[0] != 128 or table.tensor_type.name != "Q8_0":
+        raise ValueError("Unexpected lookup")
+    entries = []
+
+    def slab(name, parts):
+        path = directory / (name + ".slab")
+        # Parts have equal record counts. Interleave gate, up and down by expert.
+        count = len(parts[0][1])
+        sizes = [data.nbytes // count for _, data in parts]
+        stride = sum(sizes)
+        if not verify_only:
+            with path.open("xb") as dst:
+                for i in range(count):
+                    for _, data in parts:
+                        dst.write(memoryview(data[i]).cast("B"))
+                dst.truncate((dst.tell() + 4095) & ~4095)
+        if path.stat().st_size != (stride * count + 4095) & ~4095:
+            raise ValueError(f"{path}: wrong length")
+        offset = 0
+        with path.open("rb") as src:
+            for (key, data), size in zip(parts, sizes):
+                digest = hashlib.sha256()
+                for i in range(count):
+                    src.seek(offset + i * stride)
+                    original = memoryview(data[i]).cast("B")
+                    for j in range(0, size, 4 << 20):
+                        chunk = original[j:j+(4 << 20)]
+                        raw = src.read(len(chunk))
+                        if not np.array_equal(np.frombuffer(raw, 'u1'), np.frombuffer(chunk, 'u1')):
+                            raise ValueError(f"{key}: inverse mismatch in record {i} at chunk {j}")
+                        digest.update(raw)
+                if digest.digest() != hashlib.sha256(data).digest():
+                    raise ValueError(f"{key}: SHA-256 mismatch")
+                line = f"{key} {name} {offset} {size} {count} {stride} {digest.hexdigest()}"
+                print(line, flush=True)
+                entries.append(line)
+                offset += size
+            if any(src.read()):
+                raise ValueError(f"{path}: nonzero padding")
+
+    def part(t, count=1):
+        return t.name, t.data.view('u1').reshape(count, -1)
+
+    dense = []
+    for layer in range(4):
+        prefix = f"blk.{layer}."
+        routed = [part(tensors[prefix + f"ffn_{p}_exps.weight"], EXPERTS)
+                  for p in ("gate", "up", "down")]
+        slab(f"bank{layer}", routed)
+        dense.extend(part(t) for k, t in tensors.items()
+                     if k.startswith(prefix) and "_exps.weight" not in k)
+    for quant in (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S):
+        quant.init_grid()
+        dense.append((quant.__name__, quant.grid.astype("i1").reshape(1, -1)))
+    fields = ("layer_multipliers", "head_offsets", "head_vocab_sizes")
+    for key in fields:
+        values = reader.fields["qwen4exp.ple." + key].contents()
+        dense.append((key, np.asarray(values, dtype="<u8").view('u1').reshape(1, -1)))
+    slab("dense", dense)
+    slab("output", [part(output)])
+    slab("lookup", [part(table)])
+    index = directory / "slice.tsv"
+    content = "\n".join(entries) + "\n"
+    if verify_only:
+        if index.read_text() != content:
+            raise ValueError("Slice index differs")
+    else:
+        with index.open("x") as dst:
+            dst.write(content)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gguf", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--slice-lookup", type=Path, help="Pack layers 0–3, lookup and projection")
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     reader = gguf.GGUFReader(args.gguf)
+    if args.slice_lookup:
+        slice_pack(reader, gguf.GGUFReader(args.slice_lookup), args.directory, args.verify_only)
+        raise SystemExit(0)
     for layer in (0, 37):
         path = args.directory / f"layer{layer}.slab"
         header, planes, stride = layout(reader, layer)
