@@ -68,6 +68,7 @@ foreach(kernel projection dense block norm router routed qsa nextn)
 endforeach()
 
 set(selection ${CMAKE_CURRENT_BINARY_DIR}/select.spv)
+target_sources(vk_slice PRIVATE ${selection})
 add_custom_command(OUTPUT ${selection}
     COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/select.comp -o ${selection}
     COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${selection}
