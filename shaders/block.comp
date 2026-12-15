@@ -1,8 +1,25 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #define POSITIONAL
 #include "slice.glsl"
 layout(local_size_x=64) in;
 layout(binding=1, std430) buffer PackedState { vec4 quads[]; };
+#ifdef PREFILL
+layout(binding=1,std430) buffer Counters { uint counters[]; };
+layout(binding=1,std430) buffer State4 { vec4 state4[]; };
+
+// Transpose four lanes by four rows. Applying it twice restores checkpoint order.
+vec4 transpose4(vec4 a, uint lane) {
+    bool odd = (lane&1)!=0, high = (lane&2)!=0;
+    vec2 pair = subgroupShuffleXor(odd ? a.xz : a.yw,1);
+    if (odd) a.xz = pair;
+    else a.yw = pair;
+    pair = subgroupShuffleXor(high ? a.xy : a.zw,2);
+    if (high) a.xy = pair;
+    else a.zw = pair;
+    return a;
+}
+#endif
 
 float weight(uint base, uint i) { return uintBitsToFloat(w[base/4+i]); }
 
@@ -32,9 +49,14 @@ vec4 load_terms(uint base, uint group) {
 
 void main() {
     p = baseArgs;
+#ifdef PREFILL
+    uint steps = p.h;
+#else
+    const uint steps = batch;
+#endif
     uint off = tokenIndex*tokenStride;
     p.dst += off;
-    p.x += op==6 ? tokenIndex*2176 : off;
+    p.x += op==6 ? tokenIndex*2176 : op==18 ? tokenIndex*4096 : off;
     if (op==1 || op==7 || op==8 || op==9 || op==10 || op==12 || op==16) p.y += off;
     if (op==9 || op==12) p.z += off;
     if (op==12) {
@@ -62,14 +84,18 @@ void main() {
         vec4 coeff;
         for (uint j=0; j<4; ++j)
             coeff[j] = (mode&1)==0 ? weight(p.z,4*i+j) : bf16(p.z+2*(4*i+j));
-        for (uint b=0; b<batch; ++b) {
+#ifdef PREFILL
+        [[dont_unroll]]
+#endif
+        for (uint b=0; b<steps; ++b) {
             float x = v[p.x+b*tokenStride+i];
             precise float conv = fma(history[0],coeff.x,fma(history[hist/3],coeff.y,
                                  fma(history[2*hist/3],coeff.z,x*coeff.w)));
             uint dst = base+stateOffset(slot,b+1);
             for (uint j=1; j<hist; ++j) history[j-1] = history[j];
             history[hist-1] = x;
-            for (uint j=0; j<hist; ++j) v[dst+j] = history[j];
+            if (mode>=2 || b+1==steps)
+                for (uint j=0; j<hist; ++j) v[dst+j] = history[j];
             v[p.dst+b*tokenStride+i] = (mode&1)==0 ? silu(conv) : conv;
         }
         return;
@@ -82,6 +108,40 @@ void main() {
     } else if (op == 5) { // eight columns per wave, 16 rows per lane
         uint col = 8*row + lane/8;
         uint head = col/128;
+#ifdef PREFILL
+        uint j = lane%8;
+        float s[16], k[16];
+        uint at4 = p.z/4+col*32+2*(j%4)+j/4;
+        [[unroll]] for (uint t=0; t<4; ++t) {
+            vec4 a = transpose4(state4[at4+8*t],j);
+            for (uint r=0; r<4; ++r) s[4*t+r] = a[r];
+        }
+        [[dont_unroll]]
+        for (uint b=0; b<steps; ++b) {
+            uint at = b*tokenStride;
+            uint q = p.x+at+(head%16)*128+j;
+            float decay = exp(v[p.a+at+32+head]);
+            float pred = 0;
+            [[unroll]] for (uint t=0; t<16; ++t) {
+                s[t] *= decay;
+                k[t] = v[q+2048+8*t];
+                pred = fma(s[t],k[t],pred);
+            }
+            for (uint step=1; step<=4; step*=2) pred += subgroupShuffleXor(pred,step);
+            float delta = (v[p.y+at+col]-pred)*v[p.a+at+head];
+            float value = 0;
+            [[unroll]] for (uint t=0; t<16; ++t) {
+                s[t] = fma(k[t],delta,s[t]);
+                value = fma(s[t],v[q+8*t],value);
+            }
+            for (uint step=1; step<=4; step*=2) value += subgroupShuffleXor(value,step);
+            if (lane%8==0) v[p.dst+at+col] = value*inversesqrt(128.0);
+        }
+        [[unroll]] for (uint t=0; t<4; ++t) {
+            vec4 a = vec4(s[4*t],s[4*t+1],s[4*t+2],s[4*t+3]);
+            state4[at4+8*t] = transpose4(a,j);
+        }
+#else
         uint j = (lane%8)*(mode<2 ? 4 : 1);
         uint state = p.z + col*128+j;
         uint slot = mode<2 ? 0 : floatBitsToUint(v[p.g])-14;
@@ -112,7 +172,10 @@ void main() {
             for (uint step=1; step<=4; step*=2) value += subgroupShuffleXor(value,step);
             if (lane%8==0) v[p.dst+at+col] = value*inversesqrt(128.0);
         }
+#endif
         return;
+    } else if (op == 18) {
+        outval = bf16(p.x+2*(i%2048));
     } else if (op == 6) { // lookup Q8_0
         uint base = p.x + (i/32)*34;
         outval = fp16(base)*float(signed_byte(base+2+i%32));
@@ -135,17 +198,25 @@ void main() {
         precise float sum = 0;
         for (uint j = 0; j < 8; ++j) {
             precise float term = v[p.x+2048*j+i]*v[p.y+j];
+#ifndef PREFILL
             v[p.z+2048*j+i] = term;
+#endif
             sum += term;
         }
-        v[p.dst+i] = sum;
         precise float shared_value = v[p.a+i]*sigmoid(v[p.f]);
-        v[p.g+i] = shared_value;
         precise float result = sum+shared_value;
+#ifndef PREFILL
+        v[p.dst+i] = sum;
+        v[p.g+i] = shared_value;
         v[p.b+i] = result;
+#endif
         for (uint j=0; j<4; ++j) {
             uint at = 2048*j+i;
-            v[p.c+at] = fma(result,2.0*sigmoid(v[p.e+j]),v[p.d+at]);
+            float value = fma(result,2.0*sigmoid(v[p.e+j]),v[p.d+at]);
+            v[p.c+at] = value;
+#ifdef PREFILL
+            if (isnan(value) || isinf(value)) atomicAdd(counters[p.h],1);
+#endif
         }
         return;
     } else if (op == 17) {

@@ -11,6 +11,9 @@ uint quad(uint at) {
 
 // Each group of 16 lanes decodes one Q6_K block, four quads per lane.
 void main() {
+#ifdef PREFILL
+    matrix_tile();
+#endif
     uint row = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
     uint lane = gl_LocalInvocationID.x;
     uint side = (lane / 8) & 1;

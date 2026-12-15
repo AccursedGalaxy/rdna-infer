@@ -36,7 +36,7 @@ struct Compute {
         return VK_FALSE;
     }
 
-    explicit Compute(bool timed = false) {
+    explicit Compute(bool timed = false, bool prompt = false) {
         require(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -130,15 +130,20 @@ struct Compute {
         VkPhysicalDeviceFeatures features{};
         features.shaderFloat64 = VK_TRUE;
         features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
-        const char* ext = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+        const char* ext[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+                             VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME};
+        VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE dot{};
+        dot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE;
+        dot.shaderMixedFloatDotProductFloat16AccFloat32 = VK_TRUE;
+        if (prompt) features13.pNext = &dot;
         VkDeviceCreateInfo dc{};
         dc.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dc.pNext = &features12;
         dc.pEnabledFeatures = &features;
         dc.queueCreateInfoCount = 1;
         dc.pQueueCreateInfos = &queues;
-        dc.enabledExtensionCount = 1;
-        dc.ppEnabledExtensionNames = &ext;
+        dc.enabledExtensionCount = prompt ? 2 : 1;
+        dc.ppEnabledExtensionNames = ext;
         VK_CHECK(vkCreateDevice(physical, &dc, nullptr, &device));
         vkGetDeviceQueue(device, 1, 0, &compute);
         vkGetDeviceQueue(device, 1, 1, &transfer);

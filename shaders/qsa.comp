@@ -50,8 +50,16 @@ f16vec4 unpack4(uvec2 x) {
     return f16vec4(unpackFloat2x16(x.x),unpackFloat2x16(x.y));
 }
 
+uint cell_index(uint index) {
+#ifdef PREFILL
+    return floatBitsToUint(v[p.c+index]);
+#else
+    return index;
+#endif
+}
+
 f16vec4 load_value(uint base, uint cell) {
-    uint at = base+cellStride*cell;
+    uint at = base+cellStride*cell_index(cell);
     return unpack4(floatBitsToUint(vec2(v[at],v[at+1])));
 }
 
@@ -93,7 +101,7 @@ void attention(uint head, uint lane) {
         float logits[4];
         for (uint c=0; c<4; ++c) {
             uint r = first + stripe + 8*c;
-            uint at = base + min(r,end-1)*cellStride + block*12;
+            uint at = base + cell_index(min(r,end-1))*cellStride + block*12;
             int acc = 0;
             for (uint j=0; j<8; ++j)
                 acc += dotPacked4x8EXT(packed[j],floatBitsToInt(v[at+j]));
@@ -173,9 +181,15 @@ void main() {
     if (op!=9) p.dst += off;
     if (op!=8 && !(op==9 && p.y==1)) p.x += off;
     if (op==4 || op==6 || op==7) p.y += off;
+#ifdef PREFILL
+    if (op==10) p.c += off;
+#endif
     uint lane = gl_SubgroupInvocationID, i = gl_GlobalInvocationID.x;
     uint row = gl_WorkGroupID.x;
     if (op == 0) { // Text positions are equal across the three RoPE sections.
+#ifdef PREFILL
+        if (p.g==3 && (positions+3)%4!=0) return;
+#endif
         uint k = i%p.a, j = k%32;
         if (k < 32) {
             precise float theta = float(positions-1)*pow(uintBitsToFloat(p.b),float(j));
@@ -235,12 +249,20 @@ void main() {
             uint addr = address(lane/8,(lane/4)%2,positions-1);
             store_pair(addr+68*(lane%4),(lane < 8 ? p.x : p.y)+64*(lane%8));
         }
-    } else if (op == 5) { // Gather only selected cells from imported RAM.
+    } else if (op == 5) {
+#ifdef PREFILL
+        // All queries share the expanded rows. A zero count rebuilds the prefix.
+        i += gl_WorkGroupID.y*gl_NumWorkGroups.x*64;
+        uint cell = (p.c==0 ? 0 : positions-p.c)+i/256;
+        if (cell>=positions) return;
+        uint pos = cell;
+#else
         uint cell = i/256;
         if (p.f!=0 && cell>=live) return;
-        uint head = (i/64)%2, kind = (i/128)%2;
         uint pos = floatBitsToUint(v[p.x+cell]);
         if (pos>=positions) return;
+#endif
+        uint head = (i/64)%2, kind = (i/128)%2;
         uint block = (i/8)%8, lane8 = i%8;
         uint addr = address(kind,head,pos)+34*block;
         float d = unpackHalf2x16(kv[addr/4])[(addr/2)%2];
@@ -267,7 +289,11 @@ void main() {
         v[p.dst+i] = v[p.x+i]*sigmoid(v[p.y+(i/256)*512+256+i%256]);
     } else if (op == 8) {
         if (positions%4!=0) { v[p.dst+i] = 0; return; }
+#ifdef PREFILL
+        uint at = p.x + ((positions-4)%p.z)*128;
+#else
         uint at = p.x + (p.h==0 ? 0 : (positions-4)*128);
+#endif
         precise float sum = v[at+i];
         for (uint j=1; j<4; ++j) sum += v[at+128*j+i];
         v[p.dst+i] = sum*0.25;
@@ -275,7 +301,16 @@ void main() {
         // Both raw and pooled index keys pass through a Q8_0 cache row.
         if ((p.y==1 && positions!=p.c) || (p.y==3 && positions%4!=0)) return;
         uint dst = p.dst;
+#ifdef PREFILL
+        if (p.y==2) {
+            dst += 128*((positions-1)%p.z);
+            // Preserve the unquantized tail for the next checkpoint.
+            if (positions>4*(floatBitsToUint(v[p.b])/4))
+                v[p.a+128*((positions-1)%4)+i] = v[p.x+i];
+        }
+#else
         if (p.y==2) dst += 128*(p.h==0 ? (positions-1)%4 : positions-1);
+#endif
         if (p.y==3) dst += 128*(pools-1);
         float a = v[p.x+i], peak = abs(a);
         for (uint j=1; j<32; j*=2) peak = max(peak,subgroupShuffleXor(peak,j));

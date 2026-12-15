@@ -169,6 +169,9 @@ void iq4(uint row, uint lane, inout float acc[batch]) {
 }
 
 void main() {
+#ifdef PREFILL
+    matrix_tile();
+#endif
     uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
     float sum[batch];
     for (uint t=0; t<batch; ++t) sum[t]=0;
