@@ -1,4 +1,5 @@
 #version 460
+#define POSITIONAL
 #include "slice.glsl"
 layout(local_size_x=64) in;
 
@@ -16,7 +17,22 @@ float softplus(float a) {
     return 2*y*poly;
 }
 
+// Slot zero holds the 13-token checkpoint. Advancing by k selects its successor.
+uint stateOffset(uint step) {
+    return p.h==0 ? 0 : ((floatBitsToUint(v[p.g])-14+step)%6)*p.h;
+}
+
 void main() {
+    p = baseArgs;
+    uint off = gl_WorkGroupID.z*tokenStride;
+    p.dst += off;
+    p.x += op==6 ? gl_WorkGroupID.z*2176 : off;
+    if (op==1 || op==7 || op==8 || op==9 || op==10 || op==12 || op==16) p.y += off;
+    if (op==9 || op==12) p.z += off;
+    if (op==12) {
+        p.a += off; p.b += off; p.c += off; p.d += off;
+        p.e += off; p.f += off; p.g += off;
+    }
     uint i = gl_GlobalInvocationID.x;
     uint lane = gl_SubgroupInvocationID;
     uint row = gl_WorkGroupID.x;
@@ -28,18 +44,22 @@ void main() {
     } else if (op == 3) { // causal convolution and history shift
         uint hist = mode == 0 ? 3 : 9;
         uint base = p.y + hist*i;
-        vec4 taps, coeff;
-        for (uint j = 0; j < 4; ++j) {
-            float a = j == 3 ? v[p.x+i] : v[base+j*(hist/3)];
-            float b = mode == 0 ? weight(p.z,4*i+j) : bf16(p.z+2*(4*i+j));
-            taps[j] = a;
-            coeff[j] = b;
+        float history[9];
+        for (uint j=0; j<hist; ++j) history[j] = v[base+stateOffset(0)+j];
+        vec4 coeff;
+        for (uint j=0; j<4; ++j)
+            coeff[j] = mode==0 ? weight(p.z,4*i+j) : bf16(p.z+2*(4*i+j));
+        for (uint b=0; b<batch; ++b) {
+            float x = v[p.x+b*tokenStride+i];
+            precise float conv = fma(history[0],coeff.x,fma(history[hist/3],coeff.y,
+                                 fma(history[2*hist/3],coeff.z,x*coeff.w)));
+            uint dst = base+stateOffset(b+1);
+            for (uint j=1; j<hist; ++j) history[j-1] = history[j];
+            history[hist-1] = x;
+            for (uint j=0; j<hist; ++j) v[dst+j] = history[j];
+            v[p.dst+b*tokenStride+i] = mode==0 ? silu(conv) : conv;
         }
-        precise float conv = fma(taps.x,coeff.x,fma(taps.y,coeff.y,fma(taps.z,coeff.z,taps.w*coeff.w)));
-        outval = conv;
-        for (uint j = 1; j < hist; ++j) v[base+j-1] = v[base+j];
-        v[base+hist-1] = v[p.x+i];
-        if (mode == 0) outval = silu(outval);
+        return;
     } else if (op == 4) {
         if (i < 32) outval = sigmoid(v[p.x+i]);
         else {
@@ -50,25 +70,31 @@ void main() {
         uint col = 8*row + lane/8;
         uint head = col/128;
         uint j = lane%8;
-        uint q = p.x + (head%16)*128 + j;
         uint state = p.z + col*128+j;
-        float decay = exp(v[p.a+32+head]);
         float s[16], k[16];
-        float pred = 0;
-        for (uint t = 0; t < 16; ++t) {
-            s[t] = decay*v[state+8*t];
-            k[t] = v[q+2048+8*t];
-            pred = fma(s[t],k[t],pred);
+        for (uint t=0; t<16; ++t) s[t] = v[state+stateOffset(0)+8*t];
+        for (uint b=0; b<batch; ++b) {
+            uint at = b*tokenStride;
+            uint q = p.x+at+(head%16)*128+j;
+            float decay = exp(v[p.a+at+32+head]);
+            float pred = 0;
+            for (uint t=0; t<16; ++t) {
+                s[t] *= decay;
+                k[t] = v[q+2048+8*t];
+                pred = fma(s[t],k[t],pred);
+            }
+            for (uint step=1; step<=4; step*=2) pred += subgroupShuffleXor(pred,step);
+            float delta = (v[p.y+at+col]-pred)*v[p.a+at+head];
+            float value = 0;
+            uint dst = state+stateOffset(b+1);
+            for (uint t=0; t<16; ++t) {
+                s[t] = fma(k[t],delta,s[t]);
+                v[dst+8*t] = s[t];
+                value = fma(s[t],v[q+8*t],value);
+            }
+            for (uint step=1; step<=4; step*=2) value += subgroupShuffleXor(value,step);
+            if (lane%8==0) v[p.dst+at+col] = value*inversesqrt(128.0);
         }
-        for (uint step = 1; step <= 4; step *= 2) pred += subgroupShuffleXor(pred,step);
-        float delta = (v[p.y+col]-pred)*v[p.a+head];
-        for (uint t = 0; t < 16; ++t) {
-            float next = fma(k[t],delta,s[t]);
-            v[state+8*t] = next;
-            outval = fma(next,v[q+8*t],outval);
-        }
-        for (uint step = 1; step <= 4; step *= 2) outval += subgroupShuffleXor(outval,step);
-        if (lane%8 == 0) v[p.dst+col] = outval*inversesqrt(128.0);
         return;
     } else if (op == 6) { // lookup Q8_0
         uint base = p.x + (i/32)*34;

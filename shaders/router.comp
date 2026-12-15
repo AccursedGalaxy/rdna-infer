@@ -9,11 +9,21 @@ uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }
 
 // One lane updates the global LRU in rank order. The list survives prompt restore.
-void resolve() {
+shared uint owner[256];
+void resolve(uint ids, uint token) {
     uint head = get(p.z);
-    uint misses = 0;
+    uint misses = token==0 ? 0 : get(p.b+p.a);
     for (uint rank=0; rank<8; ++rank) {
-        uint key = p.a*256+get(p.dst+rank);
+        uint id = get(ids+rank);
+        uint key = p.a*256+id;
+        if (batch>1) {
+            // Only the first occurrence computes this expert. One nibble per token.
+            uint at = ids+24+rank;
+            put(at,0);
+            if (owner[id]==0) owner[id] = at;
+            uint first = owner[id];
+            put(first,get(first) | ((rank+1)<<(4*token)));
+        }
         uint slot = get(p.y+key);
         bool miss = slot==0xffffffffu;
         if (miss) {
@@ -37,7 +47,7 @@ void resolve() {
             put(node,tail);
             put(node+1,head);
         }
-        put(p.dst+16+rank,slot | (uint(miss)<<31));
+        put(ids+16+rank,slot | (uint(miss)<<31));
     }
     put(p.z,head);
     put(p.b+p.a,misses);
@@ -48,52 +58,61 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     if (op==1) {
         uint rank = gl_WorkGroupID.x/64;
-        uint slot = get(p.dst+16+rank);
+        uint ids = p.dst+gl_WorkGroupID.z*tokenStride;
+        uint slot = get(ids+16+rank);
         if ((slot>>31)==0) return;
         slot &= 0x7fffffffu;
-        uint src = get(p.dst+rank)*p.y;
+        uint src = get(ids+rank)*p.y;
         uint dst = (slot/8)*p.z;
         for (uint j=gl_GlobalInvocationID.x%4096; j<p.y; j+=4096)
             pool[slot%8].data[dst+j] = banks[p.x].data[src+j];
         return;
     }
-    float a[4], peak = -3.402823e38;
-    for (uint j = 0; j < 4; ++j) {
-        a[j] = v[p.x+64*j+lane];
-        peak = max(peak,a[j]);
+    if (batch>1) {
+        for (uint j=lane; j<256; j+=64) owner[j]=0;
+        barrier();
     }
-    peak = subgroupMax(peak);
-    float total = 0;
-    for (uint j = 0; j < 4; ++j) {
-        a[j] = exp(a[j]-peak);
-        total += a[j];
-    }
-    float inv = 1.0/subgroupAdd(total);
-    for (uint j = 0; j < 4; ++j) a[j] *= inv;
-    float selected = 0, owned = 0;
-    for (uint rank = 0; rank < 8; ++rank) {
-        float best = subgroupMax(max(max(a[0],a[1]),max(a[2],a[3])));
-        uint id = 256;
-        for (uint j = 0; j < 4; ++j)
-            if (a[j] == best) id = min(id,64*j+lane);
-        id = subgroupMin(id);
-        if (id==256) {
-            // Keep downstream accesses in range until the host checks the count.
-            if (lane==0) put(p.b+p.a,0xffffffffu);
-            if (lane<8) {
-                put(p.dst+16+lane,0);
-                v[p.dst+8+lane] = 0;
+    for (uint t=0; t<batch; ++t) {
+        uint ids = p.dst+t*tokenStride;
+        float a[4], peak = -3.402823e38;
+        for (uint j = 0; j < 4; ++j) {
+            a[j] = v[p.x+t*tokenStride+64*j+lane];
+            peak = max(peak,a[j]);
+        }
+        peak = subgroupMax(peak);
+        float total = 0;
+        for (uint j = 0; j < 4; ++j) {
+            a[j] = exp(a[j]-peak);
+            total += a[j];
+        }
+        float inv = 1.0/subgroupAdd(total);
+        for (uint j = 0; j < 4; ++j) a[j] *= inv;
+        float selected = 0, owned = 0;
+        for (uint rank = 0; rank < 8; ++rank) {
+            float best = subgroupMax(max(max(a[0],a[1]),max(a[2],a[3])));
+            uint id = 256;
+            for (uint j = 0; j < 4; ++j)
+                if (a[j] == best) id = min(id,64*j+lane);
+            id = subgroupMin(id);
+            if (id==256) {
+                // Keep downstream accesses in range until the host checks the count.
+                if (lane==0) put(p.b+p.a,0xffffffffu);
+                if (lane<8) for (uint k=t; k<batch; ++k) {
+                    put(p.dst+k*tokenStride+16+lane,0);
+                    if (batch>1) put(p.dst+k*tokenStride+24+lane,0);
+                    v[p.dst+k*tokenStride+8+lane] = 0;
+                }
+                return;
             }
-            return;
+            if (lane == id%64) {
+                a[id/64] = -1;
+                owned += best;
+            }
+            if (lane == 0) put(ids+rank,id);
+            if (lane == rank) selected = best;
         }
-        if (lane == id%64) {
-            a[id/64] = -1;
-            owned += best;
-        }
-        if (lane == 0) put(p.dst+rank,id);
-        if (lane == rank) selected = best;
+        if (lane==0) resolve(ids,t);
+        float norm = max(subgroupAdd(owned),6.103515625e-5);
+        if (lane < 8) v[ids+8+lane] = selected*(1.0/norm);
     }
-    if (lane==0) resolve();
-    float norm = max(subgroupAdd(owned),6.103515625e-5);
-    if (lane < 8) v[p.dst+8+lane] = selected*(1.0/norm);
 }

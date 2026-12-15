@@ -1,9 +1,13 @@
 #version 460
+#define POSITIONAL
 #include "slice.glsl"
 layout(local_size_x_id=1) in;
 shared float partials[8];
 
 void main() {
+    p = baseArgs;
+    uint off = gl_WorkGroupID.z*tokenStride;
+    p.dst += off; p.x += off; p.z += off; p.d += off; p.e += off; p.f += off;
     uint i = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
     uint start = p.x + row*p.b;
     float sum = 0;

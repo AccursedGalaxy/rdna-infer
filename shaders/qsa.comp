@@ -3,6 +3,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#define POSITIONAL
 #include "slice.glsl"
 layout(local_size_x=64) in;
 layout(binding=2,std430) buffer HostCache { uint kv[]; };
@@ -112,6 +113,12 @@ void attention(uint head, uint lane) {
 }
 
 void main() {
+    p = baseArgs;
+    uint off = gl_WorkGroupID.z*tokenStride;
+    p.f += gl_WorkGroupID.z;
+    if (op!=9) p.dst += off;
+    if (op!=8 && !(op==9 && p.y==1)) p.x += off;
+    if (op==4 || op==6 || op==7) p.y += off;
     uint lane = gl_SubgroupInvocationID, i = gl_GlobalInvocationID.x;
     uint row = gl_WorkGroupID.x;
     if (op == 0) { // Text positions are equal across the three RoPE sections.
@@ -196,14 +203,15 @@ void main() {
         v[p.dst+i] = v[p.x+i]*sigmoid(v[p.y+(i/256)*512+256+i%256]);
     } else if (op == 8) {
         if (positions%4!=0) { v[p.dst+i] = 0; return; }
-        precise float sum = v[p.x+i];
-        for (uint j=1; j<4; ++j) sum += v[p.x+128*j+i];
+        uint at = p.x + (p.h==0 ? 0 : (positions-4)*128);
+        precise float sum = v[at+i];
+        for (uint j=1; j<4; ++j) sum += v[at+128*j+i];
         v[p.dst+i] = sum*0.25;
     } else if (op == 9) {
         // Both raw and pooled index keys pass through a Q8_0 cache row.
         if ((p.y==1 && positions!=14) || (p.y==3 && positions%4!=0)) return;
         uint dst = p.dst;
-        if (p.y==2) dst += 128*((positions-1)%4);
+        if (p.y==2) dst += 128*(p.h==0 ? (positions-1)%4 : positions-1);
         if (p.y==3) dst += 128*(pools-1);
         float a = v[p.x+i], peak = abs(a);
         for (uint j=1; j<32; j*=2) peak = max(peak,subgroupShuffleXor(peak,j));

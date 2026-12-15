@@ -69,10 +69,14 @@ uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
     return op==29 ? mag : signed_grid(mag,signs>>(4*(i%2)));
 }
 
+uint sources[batch], outputs[batch];
+bool used(uint t) { return batch==1 || outputs[t]!=0; }
+
 // IQ3_S uses eight lanes per 256 weights. A down row occupies half a wave.
-float iq3s(uint base, uint src, uint lane) {
+void iq3s(uint base, uint lane) {
     uint g = lane%8;
-    precise vec2 sums = vec2(0);
+    precise vec2 sums[batch];
+    for (uint t=0; t<batch; ++t) sums[t]=vec2(0);
     for (uint halfwave=0; halfwave<(mode==3 ? 1 : 2); ++halfwave) {
         uint b = lane/8+4*halfwave;
         uint q = base+110*b;
@@ -81,42 +85,50 @@ float iq3s(uint base, uint src, uint lane) {
         uint signs = read32(q+74+4*g);
         uint level = (read8(q+106+g/2) >> (4*(g%2))) & 15;
         float scale = scale16(q)*float(2*level+1);
-        precise float acc = 0;
+        precise float acc[batch];
+        for (uint t=0; t<batch; ++t) acc[t]=0;
         for (int j=0; j<4; ++j) {
             uint word = low[j/2] >> (16*(j%2));
             uint idx = (word&255) | (((high>>(2*j))&1)<<8);
             uint idy = ((word>>8)&255) | (((high>>(2*j+1))&1)<<8);
             uint lo = signed_grid(w[p.z/4+idx],signs>>(8*j));
             uint hi = signed_grid(w[p.z/4+idy],signs>>(8*j+4));
-            precise float dot8 = 0;
-            for (int k=7; k>=0; --k) {
-                int m = bitfieldExtract(int(k<4 ? lo : hi),8*(k%4),8);
-                dot8 = fma(float(m),v[src+256*b+32*g+8*j+k],dot8);
+            for (uint t=0; t<batch; ++t) if (used(t)) {
+                precise float dot8 = 0;
+                for (int k=7; k>=0; --k) {
+                    int m = bitfieldExtract(int(k<4 ? lo : hi),8*(k%4),8);
+                    dot8 = fma(float(m),v[sources[t]+256*b+32*g+8*j+k],dot8);
+                }
+                // Distinct exact power-of-two scales prevent factoring the four FMAs.
+                uint bits = floatBitsToUint(scale);
+                float factor = scale==0 ? scale : uintBitsToFloat(bits+(uint(j)<<23));
+                acc[t] = fma(factor,dot8*uintBitsToFloat(uint(127-j)<<23),acc[t]);
             }
-            // Distinct exact power-of-two scales prevent factoring the four FMAs.
-            uint bits = floatBitsToUint(scale);
-            float factor = scale==0 ? scale : uintBitsToFloat(bits+(uint(j)<<23));
-            acc = fma(factor,dot8*uintBitsToFloat(uint(127-j)<<23),acc);
         }
-        sums[halfwave] = acc;
+        for (uint t=0; t<batch; ++t) sums[t][halfwave] = acc[t];
     }
-    if (mode==3) {
-        precise float value = sums.x;
-        for (uint t=1; t<=8; t*=2) value += subgroupShuffleXor(value,t);
-        return value;
+    for (uint t=0; t<batch; ++t) if (used(t)) {
+        if (mode==3) {
+            precise float value = sums[t].x;
+            for (uint j=1; j<=8; j*=2) value += subgroupShuffleXor(value,j);
+            if (lane==0) v[outputs[t]] = value;
+        } else {
+            vec2 total = subgroupAdd(sums[t]);
+            if (lane==0) v[outputs[t]] = total.x+total.y;
+        }
     }
-    vec2 total = subgroupAdd(sums);
-    return total.x+total.y;
 }
 
 // Reproduce the two Wave64 halves with separate Wave32 accumulators.
-float resident(uint base, uint src, uint blocks, uint lane) {
+void resident(uint base, uint blocks, uint lane) {
     const uint groups = 16;
-    precise vec2 acc = vec2(0);
+    precise vec2 acc[batch];
+    for (uint t=0; t<batch; ++t) acc[t]=vec2(0);
     for (uint b=lane/groups; b<blocks; b+=32/groups) {
         uint q = base+b*p.c;
         uint halfwave = (b*groups/32)&1;
-        precise float pair = 0;
+        precise float pair[batch];
+        for (uint t=0; t<batch; ++t) pair[t]=0;
         for (uint j=0; j<32/groups; ++j) {
             uint i = (lane%groups)*(64/groups)+2*j;
             uint level;
@@ -124,21 +136,25 @@ float resident(uint base, uint src, uint blocks, uint lane) {
             uint lo = unpack_weight(q,i,level,neg);
             uint hi = unpack_weight(q,i+1,level,neg);
             float scale = scale16(q)*float(2*level+1)*(op==18 ? 0.25 : 0.125);
-            precise float dot8 = 0;
-            for (int k=7; k>=0; --k) {
-                int m = bitfieldExtract(int(k<4 ? lo : hi),8*(k%4),8);
-                dot8 = fma(float(m),v[src+256*b+4*i+k],dot8);
+            for (uint t=0; t<batch; ++t) if (used(t)) {
+                precise float dot8 = 0;
+                for (int k=7; k>=0; --k) {
+                    int m = bitfieldExtract(int(k<4 ? lo : hi),8*(k%4),8);
+                    dot8 = fma(float(m),v[sources[t]+256*b+4*i+k],dot8);
+                }
+                if (op==17) {
+                    pair[t] += dot8;
+                    if (j==1) acc[t][halfwave] = fma(scale,pair[t],acc[t][halfwave]);
+                } else if (mode==3 && j!=0)
+                    acc[t].x = float(fma(double(scale),double(dot8),double(acc[t].x)));
+                else acc[t][halfwave] = fma(scale,dot8,acc[t][halfwave]);
             }
-            if (op==17) {
-                pair += dot8;
-                if (j==1) acc[halfwave] = fma(scale,pair,acc[halfwave]);
-            } else if (mode==3 && j!=0)
-                acc.x = float(fma(double(scale),double(dot8),double(acc.x)));
-            else acc[halfwave] = fma(scale,dot8,acc[halfwave]);
         }
     }
-    vec2 sums = subgroupAdd(acc);
-    return sums.x + sums.y;
+    for (uint t=0; t<batch; ++t) if (used(t)) {
+        vec2 sums = subgroupAdd(acc[t]);
+        if (lane==0) v[outputs[t]] = sums.x+sums.y;
+    }
 }
 
 float fold(float sum) {
@@ -149,12 +165,13 @@ float fold(float sum) {
 
 void main() {
     uint row = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    uint off = gl_WorkGroupID.z*tokenStride;
     if (op == 0) {
-        quantize(p.x+256*row,p.dst+65*row);
+        quantize(p.x+off+256*row,p.dst+off+65*row);
         return;
     }
     if (op == 1) {
-        uint i = row*32+lane;
+        uint i = off+row*32+lane;
         v[p.dst+i] = mode==0 ? cpu_swiglu(v[p.x+i], v[p.y+i]) : silu(v[p.x+i])*v[p.y+i];
         return;
     }
@@ -163,20 +180,24 @@ void main() {
     uint rows = (mode&1)==0 ? 512 : 2048;
     uint rank = row / rows;
     uint blocks = (mode&1)==0 ? 8 : 2;
-    uint slot = floatBitsToUint(v[p.d+rank]) & 0x7fffffffu;
+    uint mask = batch==1 ? rank+1 : floatBitsToUint(v[p.d+off+8+rank]);
+    if (mask==0) return;
+    for (uint t=0; t<batch; ++t) {
+        uint r = (mask>>(4*t))&15;
+        outputs[t] = r==0 ? 0 : p.dst+t*tokenStride+(r-1)*rows+row%rows;
+        sources[t] = p.x+t*tokenStride+((mode&1)==0 ? 0 : (r-1)*(mode==1 ? 130 : 512));
+    }
+    uint slot = floatBitsToUint(v[p.d+off+rank]) & 0x7fffffffu;
     bank = slot%8;
     uint base = (slot/8)*p.e+p.y+(row%rows)*blocks*p.c;
     if (mode >= 2) {
-        uint src = p.x+(mode==3 ? rank*p.a : 0);
-        float result = op==21 ? iq3s(base,src,paired ? lane%16 : lane) :
-                                resident(base,src,blocks,lane);
-        if (lane==0 || (paired && lane==16)) v[p.dst+row] = result;
+        if (op==21) iq3s(base,paired ? lane%16 : lane);
+        else resident(base,blocks,lane);
         return;
     }
-    precise float sum = 0, adjust = 0;
+    precise float sum[batch], adjust[batch];
+    for (uint t=0; t<batch; ++t) { sum[t]=0; adjust[t]=0; }
     for (uint b = 0; b < blocks; ++b) {
-        uint x = p.x + 65*(b + (mode == 1 ? rank*blocks : 0));
-        float a = v[x];
         uint q = base+b*p.c;
         float d;
         if (op == 29) {
@@ -184,25 +205,33 @@ void main() {
             for (uint j = 0; j < 4; ++j) bits |= (read8(q+49+2*j)>>4) << (4*j);
             d = unpackHalf2x16(bits).x;
         } else d = scale16(q);
-        int part = 0, bias = 0;
+        int part[batch], bias[batch];
+        for (uint t=0; t<batch; ++t) { part[t]=0; bias[t]=0; }
         for (uint i = lane; i < 64; i += 32) {
             uint level;
             bool neg;
             int word = int(unpack_weight(q,i,level,neg));
-            int act = floatBitsToInt(v[x+1+i]);
-            part += dotPacked4x8EXT(word,act)*int(2*level+1);
-            if (op==29) bias += dotPacked4x8EXT(0x01010101,act)*int(2*level+1)*(neg ? -1 : 1);
+            for (uint t=0; t<batch; ++t) if (used(t)) {
+                int act = floatBitsToInt(v[sources[t]+65*b+1+i]);
+                part[t] += dotPacked4x8EXT(word,act)*int(2*level+1);
+                if (op==29) bias[t] += dotPacked4x8EXT(0x01010101,act)*int(2*level+1)*(neg ? -1 : 1);
+            }
         }
-        part += subgroupShuffleXor(part,16);
-        part += subgroupShuffleXor(part,8);
-        bias += subgroupShuffleXor(bias,16);
-        bias += subgroupShuffleXor(bias,8);
-        sum = fma(d*a,float(part),sum);
-        adjust = fma(d*a,float(bias),adjust);
+        for (uint t=0; t<batch; ++t) if (used(t)) {
+            float a = v[sources[t]+65*b];
+            part[t] += subgroupShuffleXor(part[t],16);
+            part[t] += subgroupShuffleXor(part[t],8);
+            bias[t] += subgroupShuffleXor(bias[t],16);
+            bias[t] += subgroupShuffleXor(bias[t],8);
+            sum[t] = fma(d*a,float(part[t]),sum[t]);
+            adjust[t] = fma(d*a,float(bias[t]),adjust[t]);
+        }
     }
-    float result = fold(sum);
-    if (op == 29) result += 0.125*fold(adjust);
-    else if (op == 18) result *= 0.25;
-    else if (op != 21) result *= 0.125;
-    if (lane == 0) v[p.dst+row] = result;
+    for (uint t=0; t<batch; ++t) if (used(t)) {
+        float result = fold(sum[t]);
+        if (op == 29) result += 0.125*fold(adjust[t]);
+        else if (op == 18) result *= 0.25;
+        else if (op != 21) result *= 0.125;
+        if (lane == 0) v[outputs[t]] = result;
+    }
 }

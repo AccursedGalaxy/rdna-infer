@@ -16,26 +16,30 @@ void main() {
     uint side = (lane / 8) & 1;
     uint first = 4*(lane % 8);
     uint blocks = columns/256;
-    precise float acc = 0.0;
+    precise float acc[batch];
+    for (uint t=0; t<batch; ++t) acc[t]=0;
     for (uint b = lane/16; b < blocks; b += gl_WorkGroupSize.x/16) {
         uint base = p.y + 210*(row*blocks+b);
         uint low = base+64*side+first;
         uint a = quad(low), bq = quad(low+32);
         uint hi = quad(base+128+32*side+first);
-        precise float partial = 0.0;
+        precise float partial[batch];
+        for (uint t=0; t<batch; ++t) partial[t]=0;
         for (int j = 3; j >= 0; --j) {
             uint shift = uint(j);
             uint lo = (shift&1)==0 ? a : bq;
             uint qs = ((lo >> (4*(shift/2))) & 0x0f0f0f0fu) |
                       (((hi >> (2*shift)) & 0x03030303u) << 4);
-            precise float dot4 = 0.0;
             uint x = p.x+256*b+128*side+32*shift+first;
-            for (int k = 0; k < 4; ++k)
-                dot4 = fma(float(int(bitfieldExtract(qs,8*k,8))-32),v[x+k],dot4);
             int s = signed_byte(base + 192 + 8*side + first/16 + shift*2);
-            partial = fma(float(s), dot4, partial);
+            for (uint t=0; t<batch; ++t) {
+                precise float dot4 = 0;
+                for (int k = 0; k < 4; ++k)
+                    dot4 = fma(float(int(bitfieldExtract(qs,8*k,8))-32),v[x+k+t*tokenStride],dot4);
+                partial[t] = fma(float(s),dot4,partial[t]);
+            }
         }
-        acc = fma(partial, fp16(base+208), acc);
+        for (uint t=0; t<batch; ++t) acc[t] = fma(partial[t],fp16(base+208),acc[t]);
     }
-    store_sum(row,acc);
+    for (uint t=0; t<batch; ++t) store_sum(row,acc[t],t);
 }

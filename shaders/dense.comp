@@ -20,7 +20,7 @@ uint scale6(uint base, uint group, uint kind) {
     return (((a >> 6)&3) << 4) | ((payload(at+2) >> (8*(group%4)+4*kind)) & 15);
 }
 
-float q4k(uint row, uint lane) {
+void q4k(uint row, uint lane, inout float acc[batch]) {
     uint side = (lane/8)%2;
     uint start = 4*(2*(lane%4) + (lane/4)%2);
     uint src = p.x, weights = p.y;
@@ -32,82 +32,96 @@ float q4k(uint row, uint lane) {
         row %= p.b;
         if (columns==512) src += rank*512;
     }
-    float acc = 0;
     for (uint b = lane/16; b < columns/256; b += gl_WorkGroupSize.x/16) {
         uint base = weights + 144*(row*(columns/256) + b);
-        float sum = 0, offset = 0;
-        for (int i = 3; i >= 0; --i) {
+        uvec2 words = uvec2(payload((base+16+32*side+start)/4),
+                            payload((base+80+32*side+start)/4));
+        vec2 dm = unpackHalf2x16(payload(base/4));
+        vec4 scales, mins;
+        for (int i=0; i<4; ++i) {
             uint g = side*2 + uint(i%2) + 4*uint(i/2);
-            float part = 0;
-            uint word = payload((base+16+32*(g/2)+start)/4);
-            for (int k = 3; k >= 0; --k) {
-                uint q = (word >> (8*k+4*(g%2))) & 15;
-                part = fma(v[src+256*b+32*g+start+k], float(q), part);
-            }
-            sum = fma(part, float(scale6(base,g,0)), sum);
+            scales[i] = float(scale6(base,g,0));
+            mins[i] = float(scale6(base,g,1));
         }
-        for (int k = 3; k >= 0; --k)
+        for (uint t=0; t<batch; ++t) {
+            float sum = 0, offset = 0;
             for (int i = 3; i >= 0; --i) {
                 uint g = side*2 + uint(i%2) + 4*uint(i/2);
-                offset = fma(v[src+256*b+32*g+start+k], float(scale6(base,g,1)), offset);
+                float part = 0;
+                uint word = words[i/2];
+                for (int k = 3; k >= 0; --k) {
+                    uint q = (word >> (8*k+4*(g%2))) & 15;
+                    part = fma(v[src+t*tokenStride+256*b+32*g+start+k], float(q), part);
+                }
+                sum = fma(part, scales[i], sum);
             }
-        vec2 dm = unpackHalf2x16(payload(base/4));
-        acc = fma(dm.x, sum, fma(-dm.y, offset, acc));
+            for (int k = 3; k >= 0; --k)
+                for (int i = 3; i >= 0; --i) {
+                    uint g = side*2 + uint(i%2) + 4*uint(i/2);
+                    offset = fma(v[src+t*tokenStride+256*b+32*g+start+k], mins[i], offset);
+                }
+            acc[t] = fma(dm.x, sum, fma(-dm.y, offset, acc[t]));
+        }
     }
-    return acc;
 }
 
 // Short Q5_K rows use FP32 activations. Each lane spans four scale groups.
-float q5_float(uint row, uint lane) {
+void q5_float(uint row, uint lane, inout float acc[batch]) {
     uint start = 4*(lane%4)+2*((lane/4)%2);
-    float acc = 0;
     for (uint chunk=0; chunk<columns/1024; ++chunk) {
         uint b = lane/16+chunk*4;
         uint base = p.y+176*(row*(columns/256)+b);
-        float sum = 0, offset = 0;
+        float sum[batch], offset[batch];
+        for (uint t=0; t<batch; ++t) { sum[t]=0; offset[t]=0; }
         for (int i=3; i>=0; --i) {
             uint g = 2*((lane/8)%2)+uint(i%2)+4*uint(i/2);
-            float part = 0;
             uint at = (base+48+32*(g/2)+start)/4;
             uint h = (base+16+start)/4;
             uint shift = (start%4)*8;
             uint lo4 = ((w[at]>>shift)&65535) | ((w[at+4]>>shift)<<16);
             uint hi4 = ((w[h]>>shift)&65535) | ((w[h+4]>>shift)<<16);
             uint qs = ((lo4>>(4*(g%2)))&0x0f0f0f0fu) | (((hi4>>g)&0x01010101u)<<4);
-            vec4 x;
-            for (int k=3; k>=0; --k) {
-                uint j = start+16*(k/2)+k%2;
-                x[k] = v[p.x+256*b+32*g+j];
-                part = fma(x[k],float(bitfieldExtract(qs,8*k,8)),part);
+            float scale = float(scale6(base,g,0)), off = float(scale6(base,g,1));
+            for (uint t=0; t<batch; ++t) {
+                float part = 0;
+                vec4 x;
+                for (int k=3; k>=0; --k) {
+                    uint j = start+16*(k/2)+k%2;
+                    x[k] = v[p.x+t*tokenStride+256*b+32*g+j];
+                    part = fma(x[k],float(bitfieldExtract(qs,8*k,8)),part);
+                }
+                sum[t] = fma(part,scale,sum[t]);
+                offset[t] = fma(x.x+x.y+x.z+x.w,off,offset[t]);
             }
-            sum = fma(part,float(scale6(base,g,0)),sum);
-            offset = fma(x.x+x.y+x.z+x.w,float(scale6(base,g,1)),offset);
         }
-        acc = fma(fp16(base),sum,fma(-fp16(base+2),offset,acc));
+        for (uint t=0; t<batch; ++t)
+            acc[t] = fma(fp16(base),sum[t],fma(-fp16(base+2),offset[t],acc[t]));
     }
-    return acc;
 }
 
-// Q5_K uses two 16-value partials per Q8_1 activation block.
-float q5k(uint row, uint lane) {
-    float acc = 0;
+// Long Q5_K rows and the four-stream Q4_K input use Q8_1 activations.
+void packed_k(uint row, uint lane, inout float acc[batch]) {
+    uint stride = op==113 ? 1152 : tokenStride;
     for (uint i = lane; i < columns/16; i += gl_WorkGroupSize.x) {
         uint base = p.y + (op==113?144:176)*(row*(columns/256) + i/16);
         uint g = (i/2)%8, at = p.x + 9*(i/2);
-        vec2 ds = unpackHalf2x16(floatBitsToUint(v[at]));
-        int sum = 0;
+        int sum[batch];
+        for (uint t=0; t<batch; ++t) sum[t]=0;
         for (uint j = 0; j < 4; ++j) {
             uint k = j + 4*(i%2);
             uint lo = w[(base+(op==113?16:48))/4 + 8*(g/2) + k] >> (4*(g%2));
             uint hi = op==113 ? 0 : w[(base+16)/4 + k] >> g;
             int word = int((lo & 0x0f0f0f0fu) | ((hi & 0x01010101u) << 4));
-            sum += dotPacked4x8EXT(word,floatBitsToInt(v[at+1+k]));
+            for (uint t=0; t<batch; ++t)
+                sum[t] += dotPacked4x8EXT(word,floatBitsToInt(v[at+1+k+t*stride]));
         }
         float scale = fp16(base)*float(scale6(base,g,0));
         float off = fp16(base+2)*float(scale6(base,g,1));
-        acc += ds.x*scale*float(sum) - off*(0.5*ds.y);
+        for (uint t=0; t<batch; ++t) {
+            vec2 ds = unpackHalf2x16(floatBitsToUint(v[at+t*stride]));
+            acc[t] += ds.x*scale*float(sum[t]) - off*(0.5*ds.y);
+        }
     }
-    return acc;
 }
 
 int iq4_value(uint q) {
@@ -116,9 +130,8 @@ int iq4_value(uint q) {
     return bitfieldExtract(int(grid[(q>>2)&3]),int(q&3)*8,8);
 }
 
-float iq4(uint row, uint lane) {
+void iq4(uint row, uint lane, inout float acc[batch]) {
     uint g = lane%8;
-    float acc = 0;
     for (uint b = lane/8; b < columns/256; b += gl_WorkGroupSize.x/8) {
         uint base = p.y + 136*(row*(columns/256)+b);
         uint at = (base+8+16*g)/4;
@@ -128,36 +141,42 @@ float iq4(uint row, uint lane) {
         float scale = fp16(base)*float(int(lo + 16*hi)-32);
         if (gl_WorkGroupSize.x==256) {
             uint x = p.x+9*(8*b+g);
-            int total = 0;
+            int total[batch];
+            for (uint t=0; t<batch; ++t) total[t]=0;
             for (uint j=0; j<8; ++j) {
                 uint word = 0;
                 for (uint k=0; k<4; ++k) {
                     uint q = packed[j%4] >> (8*k+4*(j/4));
                     word |= (uint(iq4_value(q))&255) << (8*k);
                 }
-                total += dotPacked4x8EXT(int(word),floatBitsToInt(v[x+1+j]));
+                for (uint t=0; t<batch; ++t)
+                    total[t] += dotPacked4x8EXT(int(word),floatBitsToInt(v[x+1+j+t*tokenStride]));
             }
-            acc += unpackHalf2x16(floatBitsToUint(v[x])).x*scale*float(total);
+            for (uint t=0; t<batch; ++t)
+                acc[t] += unpackHalf2x16(floatBitsToUint(v[x+t*tokenStride])).x*scale*float(total[t]);
             continue;
         }
-        float part = 0;
+        float part[batch];
+        for (uint t=0; t<batch; ++t) part[t]=0;
         for (uint k = 0; k < 16; k += 4)
             for (int i = 7; i >= 0; --i) {
                 uint j = k + uint(i%4);
                 uint q = packed[k/4] >> (8*(i%4)+4*(i/4));
-                part = fma(v[p.x+256*b+32*g+j+16*(i/4)], float(iq4_value(q)), part);
+                for (uint t=0; t<batch; ++t)
+                    part[t] = fma(v[p.x+t*tokenStride+256*b+32*g+j+16*(i/4)],float(iq4_value(q)),part[t]);
             }
-        acc = fma(scale, part, acc);
+        for (uint t=0; t<batch; ++t) acc[t] = fma(scale,part[t],acc[t]);
     }
-    return acc;
 }
 
 void main() {
     uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
-    float sum = 0;
-    if (op == 12 || op==112) sum = q4k(row,lane);
-    else if (op == 13 || op==113) sum = op==13 && gl_WorkGroupSize.x==64 ? q5_float(row,lane) : q5k(row,lane);
-    else if (op == 23) sum = iq4(row,lane);
+    float sum[batch];
+    for (uint t=0; t<batch; ++t) sum[t]=0;
+    if (op==12 || op==112) q4k(row,lane,sum);
+    else if (op==13 && gl_WorkGroupSize.x==64) q5_float(row,lane,sum);
+    else if (op==13 || op==113) packed_k(row,lane,sum);
+    else if (op==23) iq4(row,lane,sum);
     else if (op == 8) {
         for (uint k = 8*lane; k < columns; k += 8*gl_WorkGroupSize.x) {
             uint base = p.y + 34*((row*columns+k)/32);
@@ -170,10 +189,14 @@ void main() {
                 a[t] = float(bitfieldExtract(int(packed.x),8*t,8));
                 b[t] = float(bitfieldExtract(int(packed.y),8*t,8));
             }
-            sum += fp16(base)*(dot(a,values(p.x+k)) + dot(b,values(p.x+k+4)));
+            for (uint t=0; t<batch; ++t) {
+                uint x = p.x+t*tokenStride+k;
+                sum[t] += fp16(base)*(dot(a,values(x)) + dot(b,values(x+4)));
+            }
         }
     } else {
-        precise float acc = 0;
+        precise float acc[batch];
+        for (uint t=0; t<batch; ++t) acc[t]=0;
         for (uint k = 4*lane; k < columns; k += 4*gl_WorkGroupSize.x) {
             uint j = row*columns+k;
             vec4 a;
@@ -184,10 +207,12 @@ void main() {
                 a = uintBitsToFloat(uvec4(words.x<<16,words.x&0xffff0000u,
                                          words.y<<16,words.y&0xffff0000u));
             }
-            vec4 x = values(p.x+k);
-            for (int t=3; t>=0; --t) acc = fma(a[t],x[t],acc);
+            for (uint j=0; j<batch; ++j) {
+                vec4 x = values(p.x+k+j*tokenStride);
+                for (int t=3; t>=0; --t) acc[j] = fma(a[t],x[t],acc[j]);
+            }
         }
-        sum = acc;
+        for (uint t=0; t<batch; ++t) sum[t] = acc[t];
     }
-    store_sum(row,sum);
+    for (uint t=0; t<batch; ++t) store_sum(row,sum[t],t);
 }

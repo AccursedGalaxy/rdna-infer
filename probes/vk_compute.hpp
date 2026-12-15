@@ -281,7 +281,8 @@ struct Compute {
         VK_CHECK(vkCreatePipelineLayout(device, &pl, nullptr, &pipeline_layout));
     }
 
-    VkPipeline make_pipeline(const char* path, u32 format, u32 pass, u32 width = 32, u32 columns = 0) {
+    VkPipeline make_pipeline(const char* path, u32 format, u32 pass, u32 width = 32, u32 columns = 0,
+                             u32 batch = 1) {
         auto bytes = std::filesystem::file_size(path);
         std::vector<u32> code(bytes / 4);
         require(bytes % 4 == 0, "Invalid SPIR-V size");
@@ -295,10 +296,10 @@ struct Compute {
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
         wave.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
         wave.requiredSubgroupSize = width;
-        VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-        u32 constants[] = {format, pass, columns};
+        VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+        u32 constants[] = {format, pass, columns, batch};
         VkPipeline result_pipeline;
-        VkSpecializationInfo spec{columns ? 3u : 2u, entries, sizeof constants, constants};
+        VkSpecializationInfo spec{batch>1 ? 4u : columns ? 3u : 2u, entries, sizeof constants, constants};
         VkComputePipelineCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         ci.layout = pipeline_layout;

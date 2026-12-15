@@ -1,18 +1,26 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(constant_id=0) const uint op = 0;
+layout(constant_id=3) const uint batch = 1;
+const uint tokenStride = 16u<<20;
 #ifdef MATRIX
 layout(local_size_x_id=1) in;
 layout(constant_id=2) const uint columns = 2048;
-shared float partials[4];
+shared float partials[4*batch];
 #else
 layout(constant_id=1) const uint mode = 0;
 #endif
 layout(binding=0, std430) readonly buffer Slab { uint w[]; };
 layout(binding=1, std430) buffer State { float v[]; };
-layout(push_constant) uniform Args {
+struct Params {
     uint dst, x, y, z, a, b, c, d, e, f, g, h;
-} p;
+};
+#ifdef POSITIONAL
+layout(push_constant) uniform Args { Params baseArgs; };
+Params p;
+#else
+layout(push_constant) uniform Args { Params p; };
+#endif
 
 uint byte_at(uint offset) {
     return bitfieldExtract(w[offset/4], int(offset%4)*8, 8);
@@ -45,21 +53,22 @@ uint half_rne(float x) {
 }
 
 #ifdef MATRIX
-void store_sum(uint row, float acc) {
+void store_sum(uint row, float acc, uint token) {
+    uint dst = p.dst+row+token*(op==113 ? 2048 : tokenStride);
     float sum = subgroupAdd(acc);
     if (gl_WorkGroupSize.x > 64) {
-        if (gl_SubgroupInvocationID == 0) partials[gl_SubgroupID] = sum;
+        if (gl_SubgroupInvocationID == 0) partials[4*token+gl_SubgroupID] = sum;
         barrier();
         if (gl_LocalInvocationID.x == 0) {
             precise float total = 0;
-            for (uint j = 0; j < 4; ++j) total += partials[j];
+            for (uint j = 0; j < 4; ++j) total += partials[4*token+j];
             // The 8192-column mixer keeps four unactivated injection weights.
             if (columns==8192) {
                 total *= 0.25;
                 if (row<256) total = silu(total);
             }
-            v[p.dst+row] = total;
+            v[dst] = total;
         }
-    } else if (gl_LocalInvocationID.x == 0) v[p.dst+row] = sum;
+    } else if (gl_LocalInvocationID.x == 0) v[dst] = sum;
 }
 #endif
