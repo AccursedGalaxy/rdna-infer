@@ -92,14 +92,15 @@ def reference(path, planes):
                 values.tofile(out)
 
 
-def slice_pack(reader, lookup, directory, verify_only, full=False):
+def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False):
     tensors = {t.name: t for t in reader.tensors}
-    table, = (t for t in lookup.tensors if t.name == "per_layer_token_embd.weight")
-    output = tensors["output.weight"]
-    if tuple(output.shape) != (2048, 248320) or output.tensor_type.name != "Q6_K":
-        raise ValueError("Unexpected projection")
-    if table.shape[0] != 128 or table.tensor_type.name != "Q8_0":
-        raise ValueError("Unexpected lookup")
+    if not mtp:
+        table, = (t for t in lookup.tensors if t.name == "per_layer_token_embd.weight")
+        output = tensors["output.weight"]
+        if tuple(output.shape) != (2048, 248320) or output.tensor_type.name != "Q6_K":
+            raise ValueError("Unexpected projection")
+        if table.shape[0] != 128 or table.tensor_type.name != "Q8_0":
+            raise ValueError("Unexpected lookup")
     entries = []
 
     def slab(name, parts):
@@ -132,8 +133,8 @@ def slice_pack(reader, lookup, directory, verify_only, full=False):
                 if digest.digest() != hashlib.sha256(data).digest():
                     raise ValueError(f"{key}: SHA-256 mismatch")
                 line = f"{key} {name} {offset} {size} {count} {stride} {digest.hexdigest()}"
-                if full:
-                    tensor = tensors.get(key, table if key == table.name else None)
+                if full or mtp:
+                    tensor = tensors.get(key) if mtp else tensors.get(key, table if key == table.name else None)
                     line += f" {int(tensor.tensor_type) if tensor is not None else -1}"
                 print(line, flush=True)
                 entries.append(line)
@@ -148,13 +149,14 @@ def slice_pack(reader, lookup, directory, verify_only, full=False):
     grids = (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S)
     if full:
         grids += (IQ3_XXS,)
-    for layer in range(40 if full else 4):
+    allowed = {gguf.GGMLQuantizationType.Q4_K} if mtp else {q.qtype for q in grids}
+    for layer in ([40] if mtp else range(40 if full else 4)):
         prefix = f"blk.{layer}."
         routed = []
         for plane in ("gate", "up", "down"):
             t = tensors[prefix + f"ffn_{plane}_exps.weight"]
             shape = (512, 2048) if plane == "down" else (2048, 512)
-            if tuple(t.shape) != (*shape, EXPERTS) or t.tensor_type not in {q.qtype for q in grids}:
+            if tuple(t.shape) != (*shape, EXPERTS) or t.tensor_type not in allowed:
                 raise ValueError(f"Unexpected expert tensor {t.name}")
             routed.append(part(t, EXPERTS))
         slab(f"bank{layer}", routed)
@@ -167,17 +169,21 @@ def slice_pack(reader, lookup, directory, verify_only, full=False):
         if tuple(emb.shape) != (2048, 248320) or emb.tensor_type.name != "BF16":
             raise ValueError("Unexpected token embeddings")
         slab("embedding", [part(emb)])
-    for quant in grids:
-        quant.init_grid()
-        dense.append((quant.__name__, quant.grid.astype("i1").reshape(1, -1)))
-    fields = ("layer_multipliers", "head_offsets", "head_vocab_sizes")
-    for key in fields:
-        values = reader.fields["qwen4exp.ple." + key].contents()
-        dense.append((key, np.asarray(values, dtype="<u8").view('u1').reshape(1, -1)))
-    slab("dense", dense)
-    slab("output", [part(output)])
-    slab("lookup", [part(table)])
-    index = directory / ("full.tsv" if full else "slice.tsv")
+    if mtp:
+        slab("nextn", dense)
+        index = directory / "mtp.tsv"
+    else:
+        for quant in grids:
+            quant.init_grid()
+            dense.append((quant.__name__, quant.grid.astype("i1").reshape(1, -1)))
+        fields = ("layer_multipliers", "head_offsets", "head_vocab_sizes")
+        for key in fields:
+            values = reader.fields["qwen4exp.ple." + key].contents()
+            dense.append((key, np.asarray(values, dtype="<u8").view('u1').reshape(1, -1)))
+        slab("dense", dense)
+        slab("output", [part(output)])
+        slab("lookup", [part(table)])
+        index = directory / ("full.tsv" if full else "slice.tsv")
     content = "\n".join(entries) + "\n"
     if verify_only:
         if index.read_text() != content:
@@ -193,11 +199,15 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--verify-only", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mtp-only", action="store_true", help="Pack only the Block 40 sidecar")
     mode.add_argument("--slice-lookup", type=Path, help="Pack layers 0–3, lookup and projection")
     mode.add_argument("--full-lookup", type=Path, help="Pack all 40 decode layers and the head")
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     reader = gguf.GGUFReader(args.gguf)
+    if args.mtp_only:
+        slice_pack(reader, None, args.directory, args.verify_only, mtp=True)
+        raise SystemExit(0)
     if args.slice_lookup or args.full_lookup:
         slice_pack(reader, gguf.GGUFReader(args.slice_lookup or args.full_lookup),
                    args.directory, args.verify_only, bool(args.full_lookup))

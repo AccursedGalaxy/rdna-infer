@@ -73,7 +73,8 @@ struct Capture {
     static bool eval(ggml_tensor* t, bool ask, void* user) {
         auto& c = *static_cast<Capture*>(user);
         std::string name = t->name;
-        const bool trunk = c.mode == "trunk";
+        const bool draft = c.mode == "mtp";
+        const bool trunk = c.mode == "trunk" || draft;
         if (!c.positions) {
             if (!trunk || !name.starts_with("indexer_k_raw-")) return false;
             if (!ask) c.save("prompt_" + name,t);
@@ -118,7 +119,8 @@ struct Capture {
                    (flash || name == "ple_embd" || name == "model.input_embed"));
         if (flash) {
             c.got_kv = true;
-            auto suffix = "-" + std::to_string(4*c.attention++ + 3);
+            auto suffix = "-" + std::to_string(draft ? 40 : 4*c.attention + 3);
+            ++c.attention;
             c.save("cache_k"+suffix, t->src[1], c.positions);
             c.save("cache_v"+suffix, t->src[2], c.positions);
         }
@@ -134,11 +136,11 @@ struct Capture {
 
 int main(int argc, char** argv) {
     check(argc == 5 || (argc==6 && std::string(argv[4])=="trunk"),
-          "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain|trunk|greedy [steps]");
+          "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain|trunk|greedy|mtp [steps]");
     check(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
     Capture capture(argv[3], argv[4]);
     check(capture.mode == "plain" || capture.mode == "group" || capture.mode == "full" ||
-          capture.mode == "trunk" || capture.mode == "greedy", "Bad mode");
+          capture.mode == "trunk" || capture.mode == "greedy" || capture.mode == "mtp", "Bad mode");
     setenv("VK_QSA_HISTORY", "1", 1);
     llama_backend_init();
     ggml_backend_dev_t devices[] = {ggml_backend_dev_by_name("Vulkan0"), nullptr};
@@ -163,7 +165,8 @@ int main(int argc, char** argv) {
     cp.n_threads = cp.n_threads_batch = 2;
     cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    if (capture.mode != "plain" && capture.mode != "greedy") {
+    bool mtp = capture.mode == "mtp";
+    if (capture.mode != "plain" && capture.mode != "greedy" && !mtp) {
         cp.cb_eval = Capture::eval;
         cp.cb_eval_user_data = &capture;
     }
@@ -178,12 +181,14 @@ int main(int argc, char** argv) {
     check(n > 0, "Tokenization failed");
     ids.resize(n);
     llama_pos pos = 0;
-    auto decode = [&](llama_token* tokens, int count, const char* file) {
+    auto decode = [&](llama_token* tokens, int count, const char* file, const float* state = nullptr) {
         auto* batch = llama_batch_ext_init(ctx);
         for (int i = 0; i < count; ++i, ++pos) {
             check(llama_batch_ext_add_token(batch, 0, tokens[i]) == i &&
                   llama_batch_ext_set_pos(batch, i, &pos) &&
                   llama_batch_ext_set_output_logits(batch, i, i == count - 1), "Invalid batch");
+            if (state) check(llama_batch_ext_set_embd_state(batch,i,{state+8192*i,1,8192}),
+                             "Invalid draft state");
         }
         check(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "Decode failed");
         llama_batch_ext_free(batch);
@@ -194,7 +199,49 @@ int main(int argc, char** argv) {
         return llama_token(std::max_element(raw, raw + logits) - raw);
     };
     // Greedy selection consumes no random draws.
+    if (mtp) llama_set_embeddings_nextn(ctx,true,false);
     auto next = decode(ids.data(), n, "prompt_logits.bin");
+    if (mtp) {
+        check(n==13,"Unexpected prompt length");
+        std::vector<float> h(8192*(n+1));
+        auto* prompt = llama_get_embeddings_nextn(ctx);
+        check(prompt,"Missing prompt hidden states");
+        std::copy_n(prompt,8192*n,h.data()+8192);
+        write_bytes(capture.dir/"prompt_h.bin",h.data()+8192*n,8192*4);
+        // Release target KV before loading the draft weights.
+        llama_free(ctx);
+        llama_model_free(model);
+        mp.load_mtp = true;
+        model = llama_model_load_from_splits(paths,2,mp);
+        check(model && llama_model_n_layer_nextn(model)==1,"Missing NextN block");
+        cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cp.cb_eval = Capture::eval;
+        cp.cb_eval_user_data = &capture;
+        ctx = llama_init_from_model(model,cp);
+        check(ctx,"Draft context creation failed");
+        llama_set_embeddings_nextn(ctx,true,false);
+        pos = 0;
+        decode(ids.data(),n,"draft_prompt_logits.bin",h.data());
+        std::vector<llama_token> proposed;
+        const float* state = h.data()+8192*n;
+        for (int d=0; d<4; ++d) {
+            capture.positions = pos+1;
+            auto file = "draft-"+std::to_string(d)+".bin";
+            next = decode(&next,1,file.c_str(),state);
+            proposed.push_back(next);
+            auto* out = llama_get_embeddings_nextn(ctx);
+            check(out,"Missing draft hidden state");
+            std::copy_n(out,8192,h.data());
+            state = h.data();
+            std::printf("draft=%d token=%d\n",d,next);
+        }
+        check(capture.attention==4,"Missing draft KV");
+        write_bytes(capture.dir/"draft.bin",proposed.data(),4*sizeof(llama_token));
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return 0;
+    }
     ids.push_back(next);
     capture.positions = n + 1;
     auto winner = decode(&ids.back(), 1, "logits.bin");
