@@ -33,9 +33,21 @@ add_custom_command(OUTPUT ${SHADER}
     DEPENDS shaders/iq3_xxs_matvec.comp VERBATIM)
 add_custom_target(expert_shader DEPENDS ${SHADER})
 
+set(LIVE_SHADER ${CMAKE_CURRENT_BINARY_DIR}/live_expert.spv)
+add_custom_command(OUTPUT ${LIVE_SHADER}
+    COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror -DLIVE=1 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/iq3_xxs_matvec.comp -o ${LIVE_SHADER}
+    COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${LIVE_SHADER}
+    DEPENDS shaders/iq3_xxs_matvec.comp shaders/live_expert.glsl VERBATIM)
+add_custom_target(live_shader DEPENDS ${LIVE_SHADER})
+
 foreach(probe vk_expert_parity vk_async_overlap_probe vk_expert_bridge)
     add_executable(${probe} probes/${probe}.cpp)
-    target_compile_definitions(${probe} PRIVATE EXPERT_SPV="${SHADER}")
+    if(probe STREQUAL "vk_expert_bridge")
+        target_compile_definitions(${probe} PRIVATE EXPERT_SPV="${LIVE_SHADER}")
+        add_dependencies(${probe} live_shader)
+    else()
+        target_compile_definitions(${probe} PRIVATE EXPERT_SPV="${SHADER}")
+        add_dependencies(${probe} expert_shader)
+    endif()
     target_link_libraries(${probe} PRIVATE Vulkan::Vulkan)
-    add_dependencies(${probe} expert_shader)
 endforeach()

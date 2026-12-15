@@ -1,7 +1,11 @@
 #version 460
 #extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef LIVE
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
-// One Wave32 per row, eight adjacent weights per lane in each 256-value block.
+// One Wave32 per output row.
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint format_id = 18;
 layout(constant_id = 1) const uint pass_id = 0;
@@ -19,6 +23,9 @@ uint octet(uint word, uint at) {
     return bitfieldExtract(word, int(at & 3u) * 8, 8);
 }
 
+#ifdef LIVE
+#include "live_expert.glsl"
+#else
 float matvec(uint base, uint x, uint row) {
     const uint blocks = down ? 2 : 8;
     const uint pitch = format_id == 16 ? 16 : format_id == 18 ? 24 : 27;
@@ -79,7 +86,17 @@ float swiglu(float gate, float up) {
     return silu * up;
 }
 
+#endif
+
 void main() {
+#ifdef LIVE
+    if (pass_id >= 3) {
+        uint b = gl_WorkGroupID.x;
+        uint x = pass_id == 3 ? 0 : pc.output_base + (b/2)*3584 + 1024;
+        quantize(x + 256*(pass_id == 3 ? b : b%2), pc.output_base + 47104 + 65*b);
+        return;
+    }
+#endif
     if (pass_id == 2) {
         uint i = gl_GlobalInvocationID.x;
         uint dst = pc.output_base + 8 * 3584;

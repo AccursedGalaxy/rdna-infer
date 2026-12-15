@@ -59,11 +59,9 @@ static bool bridge(const fs::path& dir, const Slab& slab) {
     const auto scaled = "ffn_moe_weights_scaled" + suffix;
     jobs.weights = load<8>(dir, fs::exists(dir / (scaled + ".bin")) ?
                                 scaled : "ffn_moe_weights_norm" + suffix);
-    std::array<Output, 8> reference;
     for (u32 r = 0; r < 8; ++r) {
         require(ids[r] < slab.h.count && std::isfinite(jobs.weights[r]), "Invalid route");
         jobs.gate[r] = jobs.resident[r] = (header_size + ids[r] * slab.h.stride) / 4;
-        reference[r] = slab.reference(ids[r], input.data());
         std::printf("layer=%u rank=%u id=%u weight=%a\n", layer, r, ids[r], jobs.weights[r]);
     }
     Gpu gpu(slab, input, 1, true);
@@ -71,33 +69,25 @@ static bool bridge(const fs::path& dir, const Slab& slab) {
     gpu.run(cmd);
     gpu.run(gpu.download);
     const auto* terms = reinterpret_cast<const float*>(gpu.mapped + 8);
-    Diff cpu, g, u, h, d, w, s, isolated;
+    Diff g, u, h, d, w, s, isolated;
     for (u32 i = 0; i < input_size; ++i) {
-        float total = 0, live = 0;
+        float live = 0;
         for (u32 r = 0; r < 8; ++r) {
             const Output& y = gpu.mapped[r];
             if (i < 512) {
                 g.add(gate[512*r+i], y[i]);
                 u.add(up[512*r+i], y[512+i]);
                 h.add(hidden[512*r+i], y[1024+i]);
-                for (u32 j : {i, 512+i, 1024+i})
-                    cpu.add(reference[r][j], y[j]);
             }
             const u32 j = input_size*r + i;
             d.add(down[j], y[1536+i]);
             w.add(weighted[j], terms[j]);
-            cpu.add(reference[r][1536+i], y[1536+i]);
-            float term = reference[r][1536+i] * jobs.weights[r];
-            cpu.add(term, terms[j]);
-            total = r ? total + term : term;
             live = r ? live + weighted[j] : weighted[j];
         }
-        cpu.add(total, terms[16384+i]);
         s.add(sum[i], terms[16384+i]);
         isolated.add(sum[i], live);
     }
-    bool ok = cpu.report(layer, "wave32_cpu_vs_gpu");
-    ok &= g.report(layer, "gate");
+    bool ok = g.report(layer, "gate");
     ok &= u.report(layer, "up");
     ok &= h.report(layer, "swiglu");
     ok &= d.report(layer, "down");

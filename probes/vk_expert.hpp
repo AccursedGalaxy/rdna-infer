@@ -31,7 +31,7 @@ struct Gpu {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline[3]{};
+    VkPipeline pipeline[5]{};
     Buffer host, weights, vectors, readback;
     VkCommandBuffer download;
     const Output* mapped;
@@ -125,6 +125,7 @@ struct Gpu {
         features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         features13.subgroupSizeControl = VK_TRUE;
         features13.synchronization2 = VK_TRUE;
+        features13.shaderIntegerDotProduct = VK_TRUE;
         VkPhysicalDeviceVulkan12Features features12{};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.timelineSemaphore = VK_TRUE;
@@ -278,7 +279,8 @@ struct Gpu {
         wave.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
         wave.requiredSubgroupSize = 32;
         VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}};
-        for (u32 pass = 0; pass < (routed ? 3u : 2u); ++pass) {
+        const u32 passes = !routed ? 2 : h.plane[0].type == 16 ? 5 : 3;
+        for (u32 pass = 0; pass < passes; ++pass) {
             u32 constants[] = {h.plane[pass == 1 ? 2 : 0].type, pass};
             VkSpecializationInfo spec{2, entries, sizeof constants, constants};
             VkComputePipelineCreateInfo ci{};
@@ -304,7 +306,8 @@ struct Gpu {
         weights = allocate(slab.bytes + 16 * slot_size,
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local);
         const auto results = layers * 8 * sizeof(Output) + (routed ? 9 * input_size * sizeof(float) : 0);
-        vectors = allocate(sizeof input + results,
+        const size_t quant = routed && slab.h.plane[0].type == 16 ? 16 * 65 * sizeof(float) : 0;
+        vectors = allocate(sizeof input + results + quant,
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, local);
         readback = allocate(results, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -344,10 +347,20 @@ struct Gpu {
             stamp(cmd, queries, index);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof jobs, &jobs);
+        auto quantize = [&](u32 pass, u32 blocks) {
+            if (!pipeline[pass])
+                return;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline[pass]);
+            vkCmdDispatch(cmd, blocks, 1, 1);
+            barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        };
+        quantize(3, 8);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline[0]);
         vkCmdDispatch(cmd, 512, 8, 1);
         barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        quantize(4, 16);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline[1]);
         vkCmdDispatch(cmd, 2048, 8, 1);
         if (pipeline[2]) {
