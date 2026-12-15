@@ -1,0 +1,33 @@
+#version 460
+#include "slice.glsl"
+layout(local_size_x=64) in;
+
+// Scores are nonnegative. Find the 512th largest by its FP32 bit pattern.
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint threshold = 0;
+    for (uint bit=0x40000000u; bit!=0; bit>>=1) {
+        uint candidate = threshold | bit;
+        uint count = 0;
+        for (uint i=lane; i<p.a; i+=64)
+            count += uint(floatBitsToUint(v[p.x+i])>=candidate);
+        if (subgroupAdd(count)>=512) threshold = candidate;
+    }
+    uint greater = 0;
+    for (uint i=lane; i<p.a; i+=64)
+        greater += uint(floatBitsToUint(v[p.x+i])>threshold);
+    uint ties = 512-subgroupAdd(greater), used = 0, written = 0;
+    // Break ties by cell order and preserve the order of retained pools.
+    for (uint base=0; base<p.a; base+=64) {
+        uint i = base+lane;
+        uint s = i<p.a ? floatBitsToUint(v[p.x+i]) : 0;
+        uint tied = uint(i<p.a && s==threshold);
+        uint rank = used+subgroupExclusiveAdd(tied);
+        uint keep = uint(i<p.a && (s>threshold || (tied!=0 && rank<ties)));
+        uint dst = written+subgroupExclusiveAdd(keep);
+        if (keep!=0)
+            for (uint j=0; j<4; ++j) v[p.dst+4*dst+j] = uintBitsToFloat(4*i+j);
+        used += subgroupAdd(tied);
+        written += subgroupAdd(keep);
+    }
+}

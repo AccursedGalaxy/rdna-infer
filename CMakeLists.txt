@@ -66,3 +66,12 @@ foreach(kernel projection dense block norm router routed qsa)
         DEPENDS shaders/${kernel}.comp shaders/slice.glsl shaders/q8k.glsl VERBATIM)
     target_sources(vk_slice PRIVATE ${spv})
 endforeach()
+
+set(selection ${CMAKE_CURRENT_BINARY_DIR}/select.spv)
+add_custom_command(OUTPUT ${selection}
+    COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/select.comp -o ${selection}
+    COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${selection}
+    DEPENDS shaders/select.comp shaders/slice.glsl VERBATIM)
+add_executable(vk_qsa_stress probes/vk_qsa_stress.cpp ${selection} ${CMAKE_CURRENT_BINARY_DIR}/qsa.spv)
+target_link_libraries(vk_qsa_stress PRIVATE Vulkan::Vulkan)
+target_compile_definitions(vk_qsa_stress PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
