@@ -99,11 +99,13 @@ cpu=$(sensor Tctl /sys/class/hwmon/hwmon*/temp*_label)
 junction=$(sensor junction /sys/class/drm/card*/device/hwmon/hwmon*/temp*_label)
 gpu=${junction%/hwmon/*}
 total=$(<"$gpu/mem_info_vram_total")
+[[ $total =~ ^[0-9]+$ && $total -gt 0 ]] || { echo "Invalid VRAM total" >&2; exit 1; }
 peak_bytes=0
 peak_cpu=0
 peak_c=0
 sample() {
   local tctl used
+  reason="sensor read failure"
   read -r tctl <"$cpu" && read -r cur_c <"$junction" &&
     read -r used <"$gpu/mem_info_vram_used" &&
     [[ $tctl =~ ^[0-9]+$ && $cur_c =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || return 1
@@ -112,11 +114,29 @@ sample() {
   (( peak_cpu >= tctl )) || peak_cpu=$tctl
   (( peak_c >= cur_c )) || peak_c=$cur_c
   (( peak_bytes >= used )) || peak_bytes=$used
-  (( tctl < 90000 && cur_c < MAX_RUN_C && cur_c < 95 && total - used >= 2048*1048576 )) &&
-    [[ ! -e "$lab/vulkan-opt/STOP" && ! -e runs/phase0/STOP ]]
+  if (( tctl >= 90000 )); then
+    reason="CPU Tctl limit"
+  elif (( cur_c >= MAX_RUN_C || cur_c >= 95 )); then
+    reason="GPU junction limit"
+  elif (( total - used < 2048*1048576 )); then
+    reason="VRAM reserve below 2048 MiB"
+  elif [[ -e "$lab/vulkan-opt/STOP" || -e runs/phase0/STOP || -e runs/phase1a/STOP ]]; then
+    reason="STOP file"
+  else
+    return 0
+  fi
+  return 1
 }
 
-sample || { echo "REFUSED: sensor, thermal, VRAM or STOP guard" >&2; exit 1; }
+report() {
+  if (( peak_cpu == 0 )); then
+    echo "[safe_gpu_run] $1 (no valid samples)" >&2
+    return
+  fi
+  echo "[safe_gpu_run] $1 junction_peak=${peak_c}C Tctl_peak=${peak_cpu}mC vram_peak_bytes=$peak_bytes free_min_bytes=$((total - peak_bytes))" >&2
+}
+
+sample || { report "REFUSED: $reason"; exit 1; }
 start_c=$cur_c
 if [ "$start_c" -ge "$MAX_START_C" ]; then
   echo "REFUSED: GPU junction temp is ${start_c}C (>= ${MAX_START_C}C start limit). Let it cool first." >&2
@@ -140,7 +160,7 @@ aborted=""
 
 while kill -0 "$CHILD_PID" 2>/dev/null; do
   if ! sample; then
-    aborted="sensor, thermal, VRAM or STOP guard"
+    aborted=$reason
     cleanup
     break
   fi
@@ -158,11 +178,11 @@ rc=$?
 set -e
 
 if [ -n "$aborted" ]; then
-  echo "ABORTED by safe_gpu_run.sh: $aborted (peak GPU temp: ${peak_c}C)" >&2
+  report "ABORTED by safe_gpu_run.sh: $aborted"
   exit 124
 fi
 
-echo "[safe_gpu_run] rc=$rc junction_peak=${peak_c}C Tctl_peak=${peak_cpu}mC vram_peak_bytes=$peak_bytes free_min_bytes=$((total - peak_bytes))" >&2
+report "rc=$rc"
 if [ "$COOLDOWN" -gt 0 ]; then
   sleep "$COOLDOWN"
 fi
