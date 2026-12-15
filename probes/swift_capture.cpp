@@ -136,11 +136,12 @@ struct Capture {
 
 int main(int argc, char** argv) {
     check(argc == 5 || (argc==6 && std::string(argv[4])=="trunk"),
-          "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain|trunk|greedy|mtp [steps]");
+          "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain|trunk|greedy|mtp|hidden [steps]");
     check(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
     Capture capture(argv[3], argv[4]);
     check(capture.mode == "plain" || capture.mode == "group" || capture.mode == "full" ||
-          capture.mode == "trunk" || capture.mode == "greedy" || capture.mode == "mtp", "Bad mode");
+          capture.mode == "trunk" || capture.mode == "greedy" || capture.mode == "mtp" ||
+          capture.mode == "hidden", "Bad mode");
     setenv("VK_QSA_HISTORY", "1", 1);
     llama_backend_init();
     ggml_backend_dev_t devices[] = {ggml_backend_dev_by_name("Vulkan0"), nullptr};
@@ -166,7 +167,8 @@ int main(int argc, char** argv) {
     cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     bool mtp = capture.mode == "mtp";
-    if (capture.mode != "plain" && capture.mode != "greedy" && !mtp) {
+    bool hidden = capture.mode == "hidden";
+    if (capture.mode != "plain" && capture.mode != "greedy" && !mtp && !hidden) {
         cp.cb_eval = Capture::eval;
         cp.cb_eval_user_data = &capture;
     }
@@ -199,7 +201,7 @@ int main(int argc, char** argv) {
         return llama_token(std::max_element(raw, raw + logits) - raw);
     };
     // Greedy selection consumes no random draws.
-    if (mtp) llama_set_embeddings_nextn(ctx,true,false);
+    if (mtp || hidden) llama_set_embeddings_nextn(ctx,true,hidden);
     auto next = decode(ids.data(), n, "prompt_logits.bin");
     if (mtp) {
         check(n==13,"Unexpected prompt length");
@@ -264,12 +266,19 @@ int main(int argc, char** argv) {
             check(capture.attention==10,"Incomplete KV capture");
         }
     }
-    if (capture.mode == "greedy") {
+    if (capture.mode == "greedy" || hidden) {
         std::vector<llama_token> generated{winner};
-        for (int step = 1; step < 64; ++step) {
-            const auto file = "logits-" + std::to_string(step) + ".bin";
-            winner = decode(&winner, 1, file.c_str());
-            generated.push_back(winner);
+        for (int step = 0; step < 64; ++step) {
+            if (step) {
+                const auto file = "logits-" + std::to_string(step) + ".bin";
+                winner = decode(&winner, 1, file.c_str());
+                generated.push_back(winner);
+            }
+            if (hidden) {
+                auto* h = llama_get_embeddings_nextn(ctx);
+                check(h,"Missing target hidden state");
+                write_bytes(capture.dir/("h-"+std::to_string(step)+".bin"),h,8192*4);
+            }
         }
         write_bytes(capture.dir/"greedy.bin",generated.data(),generated.size()*sizeof(llama_token));
     }
