@@ -1,24 +1,65 @@
 # rdna-infer
 
-Bare-metal C++20 Vulkan inference engine for consumer AMD GPUs (RDNA 2/3/4 and handhelds), targeting large Mixture-of-Experts models at long context (128K–256K) on 16 GB VRAM cards.
+Bare-metal C++20 Vulkan inference engine for consumer 16 GB AMD GPUs, built for large Mixture-of-Experts coding models at long context (16K to 128K+).
 
-No `ggml`, no GGUF runtime loader, and no ROCm dependency. The engine uses the Vulkan C API directly with offline GPU-packed weight slabs, zero-copy `VK_EXT_external_memory_host` DMA, per-expert VRAM LRU caching, host-resident sparse KV history, and SPIR-V shaders tuned against Mesa RADV ACO disassembly.
+It uses the Vulkan C API directly with no `ggml`, no GGUF runtime loader, and no ROCm stack. Weights are packed offline into GPU-native slabs, cold experts stream from host RAM over PCIe, hot experts stay in a per-layer VRAM LRU cache, sparse KV history lives in host RAM, and every compute shader is written in GLSL and checked against Mesa RADV ACO disassembly.
 
-## Current status
+## Measured performance
 
-Early bring-up (Phase 0). Reference target: Qwen4-35B-A3B (`IQ3_XXS` + Q8 n-gram lookup) on an AMD Radeon RX 6800 XT (16 GB VRAM, Mesa RADV 26.2.5, PCIe 4.0 x16).
+All numbers below were measured on a single AMD Radeon RX 6800 XT (`gfx1030`, 16,368 MiB VRAM, 72 CUs, 512 GB/s GDDR6, PCIe 4.0 x16) running `Mesa 26.2.5-arch1.1` (Vulkan `1.4.354`), `amdgpu` power profile `auto` (`0 BOOTUP_DEFAULT`), `pp_dpm_mclk` at `1000 MHz`, and an AMD Ryzen 7 5800X with 32 GiB DDR4. Results are specific to this hardware and should not be extrapolated to untested GPUs.
 
-Measured zero-copy DMA probe (`probes/vk_dma_probe.cpp`):
-- `4 MiB` (4 chunks, warm decode miss): `0.252 ms` (`16.64 GB/s`)
-- `8 MiB` (8 chunks, p95 decode miss): `0.408 ms` (`20.55 GB/s`)
-- `130 MiB` (104 chunks): `5.093 ms` (`26.77 GB/s`, `27.28 GB/s` sustained slope + `~95 us` fixed overhead)
+Reference model: `Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (40 layers, 256 routed experts per layer, top-8 routing, 10 sparse QSA attention layers + 30 GDN recurrent layers) with its Q8_0 n-gram lookup table.
+
+| Workload | `rdna-infer` | `llama.cpp` (Vulkan) | Speedup | Device VRAM free (min) | Peak junction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold 16K prefill (16,384 tok, chunk 256) | 12.32 s (1,330 tok/s) | 17.78 s (921 tok/s) | 1.44x | 2,227 MiB | 86-89 C |
+| Prefix-cached edit TTFT (4,083 tail tok after 12,301) | 3.49 s (3.44 s prefill, 1,186 tok/s) | 4.38 s (932 tok/s) | 1.25x | 2,241 MiB | 85-88 C |
+| Decode at 16K context | 97-101 tok/s | 29.4 tok/s | ~3.3x | 2,559 MiB | 73 C |
+| Decode at 128K context | 91-94 tok/s | - | - | 2,551 MiB | 72 C |
+
+Prefill numbers are the median of 3 fresh processes. Device-wide peak VRAM stayed between 14,479 MiB and 14,828 MiB across all runs, keeping at least 2,227 MiB free above the 2,048 MiB desktop reserve target.
+
+### Verification
+
+Every kernel and run passed:
+- `VK_LAYER_KHRONOS_validation` with `val_errors=0` and `non_finite=0`.
+- Mesa RADV ACO shader checks (`RADV_DEBUG=shaders,shaderstats`) with 0 spilled SGPRs, 0 spilled VGPRs, and 0 scratch bytes across all pipelines.
+- Bit-exact greedy decode parity (`0` ULP diff across 248,320 logits) against the pinned reference captures at 16K and 128K context.
+- Exact prefill logit parity against the validated prefill reference (`winner=760`, cosine `0.97975363` against the reference prompt logits).
+
+## Architecture
+
+- Offline weight packing (`tools/pack_slab.py`): converts GGUF tensors into aligned dense, output, embedding, lookup, and per-layer expert slabs (`bank0.slab`..`bank39.slab`) so runtime loading does no dequantization or metadata parsing.
+- Host-cached GTT expert streaming: keeps all 40 expert banks (`11.28 GiB`) in `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` GTT memory so `vkQueueSubmit` has ~33 us submit overhead with no userptr page-fault stalls.
+- Per-layer VRAM LRU cache: stripes resident expert slots across 8 storage buffers (`9,208` slots on a 16 GB card while keeping >2.2 GiB free) with hit protection and transient fallback slots for bursty layers.
+- Host-resident sparse KV: keeps the 10-layer QSA KV history in host RAM and gathers only selected rows per step, avoiding gigabytes of static KV VRAM allocation at 128K+.
+- Hand-tuned Wave32 SPIR-V kernels (`shaders/`): `v_dot4_i32_i8` tiled dense GEMMs (`mmq64`, `mmq`), 2-row-per-thread grouped MoE tiles (`moe_gu`, `moe`), folded WY-GDN recurrence (`gdn_prepare`, `gdn_apply`), and 2-head GQA KV-sharing sparse attention (`qsa`).
 
 ## Build
 
-Requires CMake 3.20+, a C++20 compiler, Vulkan headers/loader, and `glslc`.
+Requires CMake 3.20+, a C++20 compiler, Vulkan headers and loader, and `glslc`.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 2
-./scripts/safe_gpu_run.sh --timeout 30 --max-junction 95 --cooldown 2 -- ./build/vk_dma_probe
+cmake --build build --target vk_slice -j 1
 ```
+
+## Running and benchmarking
+
+GPU binaries should be run through `scripts/safe_gpu_run.sh`, which enforces junction temperature, CPU thermal, and timeout guards.
+
+```sh
+# 16K cold prefill (timed)
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
+  ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer prefill runs/phase1b runs/phase2-deep-context/16.txt --chunk 256 --timed
+
+# Decode benchmark at 16K or 128K
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
+  ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer bench runs/phase1b runs/phase2-deep-context/c16 runs/phase2-deep-context/c16 79
+```
+
+## Status
+
+Phases 0 through 3 (kill-switches, 4-layer vertical slice, 40-layer engine, deep-context 128K decode, and fast prefill) are complete and merged on `main`. See `STATUS.md` for the detailed milestone log.
