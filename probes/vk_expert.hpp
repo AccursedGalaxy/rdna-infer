@@ -23,14 +23,16 @@ struct Gpu {
     VkPhysicalDevice physical{};
     VkDevice device;
     VkQueue compute, transfer;
+    float timestamp_ns;
     VkCommandPool pool;
     VkDescriptorSetLayout layout;
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline[2];
-    Buffer host, weights, vectors;
-    float* mapped;
+    Buffer host, weights, vectors, readback;
+    VkCommandBuffer download;
+    const Output* mapped;
     std::atomic_uint errors{0};
 
     static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -108,6 +110,8 @@ struct Gpu {
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
         require(count > 1 && families[1].queueCount >= 2 &&
                 (families[1].queueFlags & VK_QUEUE_COMPUTE_BIT), "Need two QF 1 compute queues");
+        require(families[1].timestampValidBits == 64, "Need 64-bit queue timestamps");
+        timestamp_ns = props.properties.limits.timestampPeriod;
 
         float priorities[] = {1, 1};
         VkDeviceQueueCreateInfo queues{};
@@ -118,6 +122,7 @@ struct Gpu {
         VkPhysicalDeviceVulkan13Features features13{};
         features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         features13.subgroupSizeControl = VK_TRUE;
+        features13.synchronization2 = VK_TRUE;
         VkPhysicalDeviceVulkan12Features features12{};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.timelineSemaphore = VK_TRUE;
@@ -296,24 +301,43 @@ struct Gpu {
         weights = allocate(slab.bytes + 16 * slot_size,
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local);
         vectors = allocate((input_size + layers * 8 * output_size) * sizeof(float),
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local | visible);
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, local);
+        readback = allocate(layers * 8 * sizeof(Output), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         void* ptr;
-        VK_CHECK(vkMapMemory(device, vectors.memory, 0, vectors.size, 0, &ptr));
-        mapped = static_cast<float*>(ptr);
-        std::memcpy(mapped, fixture.input.data(), sizeof fixture.input);
+        VK_CHECK(vkMapMemory(device, readback.memory, 0, readback.size, 0, &ptr));
+        mapped = static_cast<const Output*>(ptr);
         pipelines(slab.h);
         auto cmd = begin();
         VkBufferCopy region{0, 0, slab.bytes};
         vkCmdCopyBuffer(cmd, host.handle, weights.handle, 1, &region);
+        vkCmdUpdateBuffer(cmd, vectors.handle, 0, sizeof fixture.input, fixture.input.data());
         barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         VK_CHECK(vkEndCommandBuffer(cmd));
         run(cmd);
         vkFreeCommandBuffers(device, pool, 1, &cmd);
+
+        download = begin();
+        barrier(download, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        region = {sizeof fixture.input, 0, readback.size};
+        vkCmdCopyBuffer(download, vectors.handle, readback.handle, 1, &region);
+        barrier(download, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        VK_CHECK(vkEndCommandBuffer(download));
     }
 
-    VkCommandBuffer dispatch(const Jobs& jobs) {
+    static void stamp(VkCommandBuffer cmd, VkQueryPool queries, u32 index) {
+        vkCmdResetQueryPool(cmd, queries, index, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, index);
+    }
+
+    VkCommandBuffer dispatch(const Jobs& jobs, VkQueryPool queries = VK_NULL_HANDLE, u32 index = 0) {
         auto cmd = begin();
+        if (queries)
+            stamp(cmd, queries, index);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof jobs, &jobs);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline[0]);
@@ -322,8 +346,8 @@ struct Gpu {
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline[1]);
         vkCmdDispatch(cmd, 2048, 8, 1);
-        barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        if (queries)
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, index + 1);
         VK_CHECK(vkEndCommandBuffer(cmd));
         return cmd;
     }
@@ -336,12 +360,10 @@ struct Gpu {
         auto cmd = dispatch(jobs);
         run(cmd);
         vkFreeCommandBuffers(device, pool, 1, &cmd);
+        run(download);
         Errors diff;
-        for (u32 id = 0; id < 8; ++id) {
-            Output actual;
-            std::memcpy(actual.data(), mapped + input_size + id * output_size, sizeof actual);
-            diff.compare(fixture.expected[id], actual);
-        }
+        for (u32 id = 0; id < 8; ++id)
+            diff.compare(fixture.expected[id], mapped[id]);
         diff.check("cpu_vs_gpu", slab.h.layer);
         require(!errors, "Validation failed");
     }
@@ -354,8 +376,8 @@ struct Gpu {
         vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         vkDestroyDescriptorPool(device, descriptors, nullptr);
         vkDestroyDescriptorSetLayout(device, layout, nullptr);
-        vkUnmapMemory(device, vectors.memory);
-        for (auto buf : {host, weights, vectors}) {
+        vkUnmapMemory(device, readback.memory);
+        for (auto buf : {host, weights, vectors, readback}) {
             vkDestroyBuffer(device, buf.handle, nullptr);
             vkFreeMemory(device, buf.memory, nullptr);
         }
