@@ -22,6 +22,11 @@ uint stateOffset(uint slot, uint step) {
     return mode<2 ? 0 : ((slot+step)%6)*p.h;
 }
 
+// Decode packs four consecutive terms of each lane's FMA chain together.
+uint term(uint t) {
+    return mode<2 ? 32*(t/4)+t%4 : 8*t;
+}
+
 void main() {
     p = baseArgs;
     uint off = tokenIndex*tokenStride;
@@ -41,6 +46,7 @@ void main() {
         for (uint j = i; j < 8192; j += 2048)
             outval = fma(v[p.x+j], sigmoid(v[p.y+j]), outval);
         outval *= 0.25;
+        if (mode==1) v[p.dst+2048+expert_quad(i)] = outval;
     } else if (op == 3) { // causal convolution and history shift
         uint hist = (mode&1)==0 ? 3 : 9;
         uint base = p.y + hist*i;
@@ -68,15 +74,15 @@ void main() {
             float a = v[p.x+i] + weight(p.y,i-32);
             outval = softplus(a) * weight(p.z,i-32);
         }
-    } else if (op == 5) { // eight columns per wave, 16 strided rows per lane
+    } else if (op == 5) { // eight columns per wave, 16 rows per lane
         uint col = 8*row + lane/8;
         uint head = col/128;
-        uint j = lane%8;
+        uint j = (lane%8)*(mode<2 ? 4 : 1);
         uint state = p.z + col*128+j;
         uint slot = mode<2 ? 0 : floatBitsToUint(v[p.g])-14;
         uint src = state+stateOffset(slot,0);
         float s[16], k[16];
-        for (uint t=0; t<16; ++t) s[t] = v[src+8*t];
+        for (uint t=0; t<16; ++t) s[t] = v[src+term(t)];
         for (uint b=0; b<batch; ++b) {
             uint at = b*tokenStride;
             uint q = p.x+at+(head%16)*128+j;
@@ -84,7 +90,7 @@ void main() {
             float pred = 0;
             for (uint t=0; t<16; ++t) {
                 s[t] *= decay;
-                k[t] = v[q+2048+8*t];
+                k[t] = v[q+2048+term(t)];
                 pred = fma(s[t],k[t],pred);
             }
             for (uint step=1; step<=4; step*=2) pred += subgroupShuffleXor(pred,step);
@@ -93,8 +99,8 @@ void main() {
             uint dst = state+stateOffset(slot,b+1);
             for (uint t=0; t<16; ++t) {
                 s[t] = fma(k[t],delta,s[t]);
-                v[dst+8*t] = s[t];
-                value = fma(s[t],v[q+8*t],value);
+                v[dst+term(t)] = s[t];
+                value = fma(s[t],v[q+term(t)],value);
             }
             for (uint step=1; step<=4; step*=2) value += subgroupShuffleXor(value,step);
             if (lane%8==0) v[p.dst+at+col] = value*inversesqrt(128.0);

@@ -42,6 +42,11 @@ float bf16(uint offset) {
 float sigmoid(float a) { return 1.0 / (1.0 + exp(-a)); }
 float silu(float a) { return a / (1.0 + exp(-a)); }
 
+// Transpose each 256-value block from [16][4][4] to [4][16][4].
+uint expert_quad(uint i) {
+    return (i&~255u) + 64*((i/4)%4) + 4*((i/16)%16) + i%4;
+}
+
 // Match the reference half stores even if packHalf2x16 lowers to RTZ.
 uint half_rne(float x) {
     uint bits = floatBitsToUint(x);

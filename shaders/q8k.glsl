@@ -3,12 +3,16 @@ void quantize(uint x, uint dst) {
     uint lane = gl_SubgroupInvocationID;
     float peak = 0.0;
     uint at = 0;
-    for (uint j = 0; j < 8; ++j) {
-        uint i = 8*lane + j;
-        float a = abs(v[x+i]);
-        if (a > peak) {
-            peak = a;
-            at = i;
+    vec4 values[2];
+    for (uint k = 0; k < 2; ++k) {
+        uint base = 4*lane + 128*k;
+        for (uint j = 0; j < 4; ++j) {
+            values[k][j] = v[x+base+j];
+            float a = abs(values[k][j]);
+            if (a > peak) {
+                peak = a;
+                at = base+j;
+            }
         }
     }
     float maxval = subgroupMax(peak);
@@ -21,13 +25,13 @@ void quantize(uint x, uint dst) {
         v[dst] = factor;
 #endif
     }
-    for (uint i = lane; i < 64; i += 32) {
+    for (uint k = 0; k < 2; ++k) {
         uint qa = 0;
         for (uint j = 0; j < 4; ++j) {
-            precise float a = v[x + 4*i + j] * factor;
+            precise float a = values[k][j] * factor;
             qa |= (uint(min(127, int(roundEven(a)))) & 255) << (8*j);
         }
-        v[dst+1+i] = uintBitsToFloat(qa);
+        v[dst+1+lane+32*k] = uintBitsToFloat(qa);
     }
 }
 

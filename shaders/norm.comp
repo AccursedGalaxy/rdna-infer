@@ -12,7 +12,22 @@ void main() {
     uint start = p.x + row*p.b;
     float sum = 0;
     vec4 values;
-    if (op==4) {
+    float conv = 0;
+    if (op==5) {
+        // GDN decode. Each channel advances its own three-sample history.
+        uint at = row*128+i;
+        uint h = p.z+3*at, c = p.y/4+4*at;
+        float a = v[h], b = v[h+1], d = v[h+2], x = v[start+i];
+        precise float y = fma(a,uintBitsToFloat(w[c]),fma(b,uintBitsToFloat(w[c+1]),
+                          fma(d,uintBitsToFloat(w[c+2]),x*uintBitsToFloat(w[c+3]))));
+        v[h] = b;
+        v[h+1] = d;
+        v[h+2] = x;
+        conv = silu(y);
+        v[p.d+at] = conv;
+        if (row>=32) return;
+        sum = conv*conv;
+    } else if (op==4) {
         for (uint j=0; j<16; ++j) {
             float a = v[start+i+512*j];
             sum += a*a;
@@ -44,8 +59,13 @@ void main() {
         if (gl_WorkGroupSize.x == 256) total = (total + partials[2]) + partials[3];
         sum = total;
     } else sum = subgroupAdd(lane < 8 ? partials[lane] : 0.0);
-    float eps = op == 1 ? 1e-6/128.0 : 1e-6;
+    float eps = op == 1 || op == 5 ? 1e-6/128.0 : 1e-6;
     float factor = inversesqrt(fma(sum,1.0/float(p.a),eps));
+    if (op==5) {
+        precise float a = conv*factor;
+        v[p.dst+row*128+(i/32)*32+4*(i%8)+(i/8)%4] = a*uintBitsToFloat(0x3db504f3u);
+        return;
+    }
     uint width = gl_WorkGroupSize.x==512 ? 2048 : gl_WorkGroupSize.x;
     for (uint t=0; t<(op==4 ? 16 : gl_WorkGroupSize.x==512 ? 4 : 1); ++t) {
         uint j = i+512*t;

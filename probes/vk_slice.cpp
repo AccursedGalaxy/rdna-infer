@@ -101,7 +101,7 @@ struct Runner : Compute {
         return p;
     }
 
-    Runner(const fs::path& dir, const fs::path& slab, u32 extra = 0, void* kv = nullptr,
+    Runner(const fs::path& dir, const fs::path& slab, u32 extra = 0, bool with_cache = false,
            bool full = false, bool timed = false, bool evict = false, bool mtp = false,
            u32 rows = short_depth)
         : Compute(timed), fixtures(dir), timing(timed), depth(rows), slot_bytes(mtp ? 432*4096 : slot_size),
@@ -118,12 +118,14 @@ struct Runner : Compute {
         vectors = allocate(vector_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, local);
         data = static_cast<float*>(map(vectors));
-        if (kv) {
+        if (with_cache) {
             u32 size = full ? history_bytes(depth,mtp?11:10) : 16384;
             VkPhysicalDeviceProperties props{};
             vkGetPhysicalDeviceProperties(physical,&props);
             require(size<=props.limits.maxStorageBufferRange,"Host KV exceeds descriptor range");
-            history = allocate(size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,coherent,kv);
+            // Keep KV in mapped host RAM without resubmitting an imported user pointer.
+            history = allocate(size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
             per_bank = 4;
             if (full) {
                 auto counter = [](const char* name) {
@@ -144,7 +146,7 @@ struct Runner : Compute {
                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             std::printf("pool_slots=%u slot_bytes=%u\n",per_bank*8,slot_bytes);
         }
-        if (!kv) bind_buffers(sizeof(Args));
+        if (!with_cache) bind_buffers(sizeof(Args));
         VkFenceCreateInfo fi{};
         fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VK_CHECK(vkCreateFence(device,&fi,nullptr,&completed));
@@ -256,7 +258,7 @@ struct Runner : Compute {
 };
 
 struct Slice : Runner {
-    struct Record { u32 layer, at, n; std::string key; };
+    struct Record { u32 layer, at, n; std::string key; bool packed = false; };
     struct Entry { u32 offset, size, stride, type; };
     std::map<std::string, Entry> index;
     std::vector<Record> checks;
@@ -299,16 +301,19 @@ struct Slice : Runner {
         return index.at(name(key)).offset;
     }
 
-    Slice(const fs::path& root, const fs::path& dir, uint8_t* history_ptr,
+    Slice(const fs::path& root, const fs::path& dir,
           bool full=false, bool timed=false, bool evict=false, const fs::path& side={},
           u32 rows=0)
         : Runner(dir,root/"dense.slab",(side.empty()?4096:12288)+(full?417177600:0)+
-                 (side.empty()?0:fs::file_size(side/"nextn.slab")),history_ptr,full,timed,evict,!side.empty(),
+                 (side.empty()?0:fs::file_size(side/"nextn.slab")),true,full,timed,evict,!side.empty(),
                  rows ? rows : short_depth),
           dense_size(fs::file_size(root/"dense.slab")), draft_dir(side/"draft"),
           layers(full?40:4),
-          embedding(root/"embedding.slab",std::ios::binary), lookup(root/"lookup.slab",std::ios::binary),
-          kv(history_ptr) {
+          embedding(root/"embedding.slab",std::ios::binary),
+          kv(static_cast<uint8_t*>(map(history))) {
+        // Each hash selects an unrelated 136-byte row.
+        lookup.rdbuf()->pubsetbuf(nullptr,0);
+        lookup.open(root/"lookup.slab",std::ios::binary);
         if (rows) {
             checkpoint = true;
             prompt_rows = fs::file_size(dir/"tokens.bin")/4-1;
@@ -350,6 +355,7 @@ struct Slice : Runner {
         links = alloc(1+3*slots);
         counts = alloc(layers+(speculative?4:0));
         position = alloc(speculative?9:1);
+        if (!speculative) alloc((-cursor)&31u);
         state_start = cursor;
         auto params = [&](const char* key, auto& values) {
             auto t = index.at(key);
@@ -394,16 +400,32 @@ struct Slice : Runner {
     u32 capacity() const { return layers==40 ? depth : 14; }
     u32 output_offset() const { return dense_size+(speculative?12288:4096); }
 
+    static constexpr u32 state_index(u32 i) {
+        return (i/32)*32 + 4*(i%8) + (i/8)%4;
+    }
+
     void restore() {
         cursor = state_start;
+        tokens.reserve(capacity()+1);
         tokens.resize(prompt_rows+1);
         read_file(fixtures/"tokens.bin",tokens.data(),tokens.size()*4);
         if (!speculative) initial = layers==40 ? alloc(8192) : input("hc_init",8192);
         ple_history = input("conv_state_at-1",9*8192);
+        constexpr u32 state_size = 32*128*128;
+        std::vector<float> state(speculative ? 0 : state_size);
         for (u32 l=0; l<layers; ++l) if (l%4!=3) {
             auto suffix = "-"+std::to_string(l);
             history_at[l] = input("conv_state_at"+suffix+(l==1?".2":""),3*8192);
-            recurrent[l] = input("state_predelta"+suffix,32*128*128);
+            if (speculative) recurrent[l] = input("state_predelta"+suffix,state_size);
+            else {
+                read_file(fixtures/("state_predelta"+suffix+".bin"),state.data(),state_size*4);
+                recurrent[l] = alloc(state_size);
+                for (u32 i=0; i<state_size; i+=32) {
+                    float packed[32];
+                    for (u32 j=0; j<32; ++j) packed[state_index(j)] = state[i+j];
+                    std::memcpy(data+recurrent[l]+i,packed,sizeof packed);
+                }
+            }
         }
         if (speculative) {
             state_stride = cursor-ple_history;
@@ -443,12 +465,13 @@ struct Slice : Runner {
 
     ~Slice() {
         VK_CHECK(vkDeviceWaitIdle(device));
+        vkUnmapMemory(device,history.memory);
         vkUnmapMemory(device,weights.memory);
     }
 
-    void note(const std::string& key, u32 at, u32 n, bool second = false) {
+    void note(const std::string& key, u32 at, u32 n, bool second = false, bool packed = false) {
         auto file = (layer==40 && !drafting) || key=="hc_init" || key == "ple_embd" ? key : key+"-"+std::to_string(layer)+(second?".2":"");
-        checks.push_back({layer,at,n,file});
+        checks.push_back({layer,at,n,file,packed});
     }
 
     u32 matrix(const std::string& key, u32 type, u32 x, u32 width, u32 rows, bool sync = true) {
@@ -470,9 +493,9 @@ struct Slice : Runner {
     }
 
     u32 norm(u32 x, u32 gamma, u32 n, u32 rows, u32 stride, u32 scale_stride,
-             u32 op = 0, u32 gate = 0) {
+             u32 op = 0, u32 gate = 0, bool sync = true) {
         u32 out = alloc(n*rows);
-        dispatch("norm",op,{out,x,gamma,gate,n,stride,scale_stride},rows,std::min(n,512u));
+        dispatch("norm",op,{out,x,gamma,gate,n,stride,scale_stride},rows,std::min(n,512u),sync);
         return out;
     }
 
@@ -512,7 +535,7 @@ struct Slice : Runner {
         note("ple_embd",emb,2048);
         u32 key = matrix("ple_key",30,emb,2048,8192,false);
         u32 val = matrix("ple_value",30,emb,2048,2048);
-        key = norm(key,weight("ple_norm_key.weight"),2048,4,2048,2048);
+        key = norm(key,weight("ple_norm_key.weight"),2048,4,2048,2048,0,0,false);
         u32 query = norm(residual,weight("ple_norm_query.weight"),2048,4,2048,2048);
         u32 gate = alloc(4);
         dispatch("block",7,{gate,key,query},4);
@@ -541,7 +564,9 @@ struct Slice : Runner {
         u32 activated = matrix(prefix+"down_inject",8,normalized,8192,260);
         u32 gate = matrix(prefix+"up",8,activated,256,8192);
         note("hc_gate",gate,8192,ffn);
-        u32 mixed = element(1,2048,normalized,gate);
+        bool pack = ffn && !drafting && layer>=cpu_layers;
+        u32 mixed = alloc(pack ? 4096 : 2048);
+        dispatch("block",1,{mixed,normalized,gate},32,pack);
         note("hc_mixed",mixed,2048,ffn);
         note("hc_inject",activated+256,4,ffn);
         return {mixed,activated+256};
@@ -553,18 +578,26 @@ struct Slice : Runner {
         note("linear_attn_qkvz",qkv,12288);
         u32 decay = alloc(64);
         dispatch("block",4,{decay,ba,weight("ssm_dt.bias"),weight("ssm_a")},1,0,false);
-        u32 conv = element(3,8192,qkv,history_at[layer],weight("ssm_conv1d.weight"));
+        u32 conv, qk;
+        u32 coeff = weight("ssm_conv1d.weight");
+        if (speculative) {
+            conv = element(3,8192,qkv,history_at[layer],coeff);
+            qk = norm(conv,0,128,32,128,0,1);
+        } else {
+            conv = alloc(8192);
+            qk = alloc(4096);
+            dispatch("norm",5,{qk,qkv,coeff,history_at[layer],128,128,0,conv},64,128);
+        }
         note("conv_output_silu",conv,8192);
-        u32 qk = norm(conv,0,128,32,128,0,1);
-        note("q_conv_predelta",qk,2048);
-        note("k_conv_predelta",qk+2048,2048);
+        note("q_conv_predelta",qk,2048,false,!speculative);
+        note("k_conv_predelta",qk+2048,2048,false,!speculative);
         note("beta_alpha",ba,64);
         note("beta_sigmoid",decay,32);
         note("gate",decay+32,32);
         u32 attn = alloc(4096);
         dispatch("block",5,{attn,qk,conv+4096,recurrent[layer],decay,0,0,0,0,0,
                             speculative?position:0,state_stride},512);
-        note("new_state",recurrent[layer],524288);
+        note("new_state",recurrent[layer],524288,false,!speculative);
         note("attn_output",attn,4096);
         u32 gated = norm(attn,weight("ssm_norm.weight"),128,32,128,0,2,qkv+8192);
         note("final_output",gated,4096);
@@ -584,30 +617,24 @@ struct Slice : Runner {
         }
         dispatch("select",3,args,tiles);
         dispatch("select",4,args,1);
-        dispatch("select",5,args,tiles);
+        dispatch("select",5,args,tiles,0,bool(queries));
     }
 
     u32 qsa(u32 x, bool kv_only=false) {
         const u32 base = layer/4*capacity()*1088;
-        auto launch = [&](u32 op, Args args, u32 groups, u32 back=0) {
+        auto launch = [&](u32 op, Args args, u32 groups, u32 back=0, bool sync=true) {
             args[9] = position;
             args[10] = back;
             args[11] = speculative;
             args[7] = base;
             args[8] = capacity();
-            // Score and selection write disjoint outputs in the short decode.
-            bool sync = (op!=2 || depth>2048) && op!=3 && !(op==9 && args[2]==1);
             dispatch("qsa",op,args,groups,0,sync);
         };
-        auto apply = [&](u32 op, u32 n, u32 src, u32 width, u32 other = 0) {
+        auto apply = [&](u32 op, u32 n, u32 src, u32 width, u32 other = 0, bool sync = true) {
             u32 out = alloc(n);
             const auto theta = std::bit_cast<u32>(std::pow(1e7f,-2.0f/64));
-            launch(op,{out,src,other,0,width,theta},op==1 ? n : op==5 ? n/256 : n/64);
+            launch(op,{out,src,other,0,width,theta},op==1 ? n : n/64,0,sync);
             return out;
-        };
-        auto rope = [&](u32 src, const std::string& field, u32 width, u32 rows, u32 stride) {
-            u32 y = norm(src,weight(field+"_norm.weight"),width,rows,stride,0);
-            return apply(0,width*rows,y,width);
         };
         u32 iq = kv_only ? 0 : matrix("indexer.q_proj",30,x,2048,512,false);
         u32 full = kv_only ? 0 : matrix("attn_q",23,x,2048,8192,false);
@@ -618,7 +645,7 @@ struct Slice : Runner {
         u32 tail = raw_keys[layer];
         if (layers==40 && prompt_rows%4)
             launch(9,{tail+(speculative?12*128:0),tail+(speculative?depth:4)*128,1,0,0,0,prompt_rows+1},
-                   2*(prompt_rows%4));
+                   2*(prompt_rows%4),0,false);
         launch(9,{tail,raw,2},2);
         if (layers==40) {
             u32 mean = apply(8,128,tail,0);
@@ -626,37 +653,43 @@ struct Slice : Runner {
             u32 rotated = alloc(128);
             launch(0,{rotated,normalized,0,0,128,
                       std::bit_cast<u32>(std::pow(1e7f,-2.0f/64))},2,3);
-            launch(9,{pools[layer],rotated,3},2);
+            launch(9,{pools[layer],rotated,3},2,0,false);
         }
         if (kv_only) {
-            k = rope(k,"attn_k",256,2,256);
-            k = apply(1,512,k,256);
+            k = norm(k,weight("attn_k_norm.weight"),256,2,256,0);
+            k = apply(0,512,k,256);
+            k = apply(1,512,k,256,0,false);
             val = apply(1,512,val,64);
             launch(4,{0,k,val},1);
             return 0;
         }
-        iq = rope(iq,"indexer.q",128,4,128);
+        iq = norm(iq,weight("indexer.q_norm.weight"),128,4,128,0);
+        iq = apply(0,512,iq,128);
         note("indexer_q",iq,512);
         u32 scores = alloc(capacity()/4);
         if (checkpoint) mark(Qsa);
-        launch(2,{scores,iq,pools[layer],0x3db504f3u},(capacity()/4+15)/16);
+        // Radix initialization does not consume scores. Its barrier covers both writes.
+        launch(2,{scores,iq,pools[layer],0x3db504f3u},(capacity()/4+15)/16,0,bool(queries));
         if (checkpoint) mark(Score);
         note("indexer_score",scores,capacity()/4);
         u32 cells = std::min(capacity(),2051u);
         selected[layer] = alloc(cells);
         if (depth>2048) select_rows(scores,depth/4);
-        else launch(3,{selected[layer],scores},1);
+        else launch(3,{selected[layer],scores},1,0,false);
         if (checkpoint) mark(Select);
         note("Qcur_full",full,8192);
-        u32 q = rope(full,"attn_q",256,16,512);
-        note("Qcur",q,4096);
+        // Synchronize once per independent set of norms, rotations and transforms.
+        u32 q = norm(full,weight("attn_q_norm.weight"),256,16,512,0,0,0,false);
         note("Kcur",k,512);
-        k = rope(k,"attn_k",256,2,256);
+        k = norm(k,weight("attn_k_norm.weight"),256,2,256,0);
+        q = apply(0,4096,q,256,0,false);
+        k = apply(0,512,k,256);
+        note("Qcur",q,4096);
         note("Kcur",k,512,true);
         note("Vcur",val,512);
-        q = apply(1,4096,q,256);
+        q = apply(1,4096,q,256,0,false);
         note("q_qsa",q,4096);
-        k = apply(1,512,k,256);
+        k = apply(1,512,k,256,0,false);
         val = apply(1,512,val,64);
         launch(4,{0,k,val},1);
         if (checkpoint) mark(Qsa);
@@ -698,7 +731,7 @@ struct Slice : Runner {
         note("ffn_gate",gate,512);
         note("ffn_up",up,512);
         u32 hidden = element(10,512,gate,up);
-        u32 shared = matrix("ffn_down_shexp",8,hidden,512,2048);
+        u32 shared = matrix("ffn_down_shexp",8,hidden,512,2048,bool(queries));
         note("ffn_shexp",shared,2048);
         u32 gated = alloc(2048);
         note("ffn_shexp_gated",gated,2048);
@@ -729,7 +762,7 @@ struct Slice : Runner {
             args[3] = drafting ? 0 : index.at(fmt.grid).offset;
             args[4] = down?512:2048;
             args[6] = t.size/4096;
-            bool paired = resident && down && fmt.type==21;
+            bool paired = !resident || (down && fmt.type==21);
             if (drafting) {
                 args[5] = rows;
                 dispatch("dense",112,args,rows*8,64,plane!="gate");
@@ -737,13 +770,15 @@ struct Slice : Runner {
             note("ffn_moe_"+plane,args[0],rows*8);
             return args[0];
         };
-        u32 packed = resident ? x : quantize(x,8);
+        // The mixer and SwiGLU also emit interleaved quads for resident weights.
+        const bool interleaved = resident && !drafting;
+        u32 packed = resident ? x+2048*interleaved : quantize(x,8);
         u32 g = expert("gate",packed,false);
         u32 u = expert("up",packed,false);
-        u32 h = alloc(4096);
-        dispatch("routed",1,{h,g,u},128,resident);
+        u32 h = alloc(interleaved ? 8192 : 4096);
+        dispatch("routed",1,{h,g,u},128,drafting ? 2 : resident);
         note("ffn_moe_swiglu",h,4096);
-        u32 down = expert("down",resident ? h : quantize(h,16),true);
+        u32 down = expert("down",resident ? h+4096*interleaved : quantize(h,16),true);
         u32 terms = alloc(16384);
         u32 sum = alloc(2048), result = alloc(2048), combined = alloc(8192);
         dispatch("block",12,{sum,down,ids+8,terms,shared,result,combined,residual,scatter,scale,gated},32);
@@ -964,7 +999,11 @@ struct Slice : Runner {
             bool score = r.key.starts_with("indexer_score-");
             std::vector<float> ref(score ? 64 : r.n);
             read_file(fixtures/(r.key+".bin"),ref.data(),ref.size()*4);
-            compare(r.layer,r.key,ref.data(),r.at,score ? positions/4 : r.n);
+            if (r.packed) {
+                Diff diff;
+                for (u32 i=0; i<r.n; ++i) diff.add(ref[i],data[r.at+state_index(i)]);
+                exact &= diff.report(r.layer,r.key.c_str());
+            } else compare(r.layer,r.key,ref.data(),r.at,score ? positions/4 : r.n);
         }
         for (u32 l = 0; l < layers; ++l) {
             u32 ids[8];
@@ -1262,17 +1301,15 @@ int main(int argc, char** argv) {
             require(argc==5 || (timed && std::string(argv[5])=="--profile"),"Expected --profile");
             u32 steps = std::stoul(argv[4]);
             require(steps>=(mode=="rollback"?6u:1u) && steps<=64,"Invalid emission budget");
-            alignas(4096) uint8_t history[Runner::history_bytes(Runner::short_depth,11)]{};
             fs::path base(argv[2]);
-            Slice runner(base,base/"trace",history,true,timed,false,argv[3]);
+            Slice runner(base,base/"trace",true,timed,false,argv[3]);
             if (argc==6) runner.enable_profile(false);
             runner.speculate(base/"greedy",steps,mode=="rollback");
             return runner.exact ? 0 : 1;
         }
     }
     if (argc==4 && std::string(argv[1])=="draft") {
-        alignas(4096) uint8_t history[Runner::history_bytes(Runner::short_depth,11)]{};
-        Slice runner(argv[2],fs::path(argv[2])/"trace",history,true,false,false,argv[3]);
+        Slice runner(argv[2],fs::path(argv[2])/"trace",true,false,false,argv[3]);
         runner.check_draft();
         return runner.exact ? 0 : 1;
     }
@@ -1288,12 +1325,9 @@ int main(int argc, char** argv) {
         bool legacy = bytes==14*4 && rows<=Runner::short_depth &&
                       fs::exists(fs::path(argv[3])/"conv_input-0.bin");
         if (legacy) rows = Runner::short_depth;
-        std::unique_ptr<uint8_t,decltype(&std::free)> history(
-            static_cast<uint8_t*>(std::aligned_alloc(4096,Runner::history_bytes(rows,10))),std::free);
-        require(bool(history),"Cannot allocate host KV");
-        std::printf("prompt=%zu capacity=%u imported_bytes=%u\n",size_t(bytes/4-1),rows,
+        std::printf("prompt=%zu capacity=%u host_kv_bytes=%u\n",size_t(bytes/4-1),rows,
                     Runner::history_bytes(rows,10));
-        Slice runner(argv[2],argv[3],history.get(),true,timed,std::string(argv[1])=="evict",{},
+        Slice runner(argv[2],argv[3],true,timed,std::string(argv[1])=="evict",{},
                      legacy ? 0 : rows);
         if (argc==7) runner.enable_profile(std::string(argv[6])=="--dispatch-profile");
         runner.greedy(argv[4],steps,timed ? 3 : legacy ? 1 : 2);
@@ -1302,8 +1336,7 @@ int main(int argc, char** argv) {
         return runner.exact ? 0 : 1;
     }
     if (argc==4 && std::string(argv[1])=="full") {
-        alignas(4096) uint8_t history[Runner::history_bytes(Runner::short_depth,10)]{};
-        Slice runner(argv[2],argv[3],history,true);
+        Slice runner(argv[2],argv[3],true);
         runner.decode();
         return runner.exact ? 0 : 1;
     }
@@ -1312,8 +1345,7 @@ int main(int argc, char** argv) {
                        "draft slabs sidecar, or mtp|rollback|mtp-bench slabs sidecar steps [--profile]");
     fs::path root(argv[2]);
     if (std::string(argv[1])=="decode") {
-        alignas(4096) uint8_t history[16384]{};
-        Slice runner(root,argv[3],history);
+        Slice runner(root,argv[3]);
         runner.decode();
         return runner.exact ? 0 : 1;
     }
