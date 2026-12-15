@@ -188,7 +188,7 @@ struct Runner : Compute {
         if (!pipeline) {
             std::fprintf(stderr, "kernel %s %u %u %u B%u\n", name.c_str(), op, mode, columns,tile);
             auto path = fs::path(SHADER_DIR) / ((chunk ? "prefill_" : "") + name + ".spv");
-            bool wave32 = name=="routed" || (name=="dense" && mode==32);
+            bool wave32 = name=="routed" || name=="moe" || name=="mmq" || (name=="dense" && mode==32);
             pipeline = make_pipeline(path.c_str(),op,mode,wave32 ? 32 : 64,columns,tile);
         }
         return pipeline;
@@ -217,13 +217,17 @@ struct Runner : Compute {
         u32 z = tiled ? 1 : batch;
         if (chunk) {
             tile = 1;
-            if (matrix) {
+            if (name=="mmq") {
+                tile = 32;
+                z = (batch+31)/32;
+                args[11] = batch;
+            } else if (matrix) {
                 tile = batch==1 ? 1 : 4;
                 z = (batch+tile-1)/tile;
                 args[11] = batch;
             } else if (name=="block" && (op==3 || op==5)) args[11] = batch;
             else if (name=="router") z = batch;
-            else if (name=="group" || (name=="qsa" && op==5)) z = 1;
+            else if (name=="group" || name=="moe" || (name=="qsa" && op==5)) z = 1;
             else if (name=="routed" && op>1) tile = mode>=4 ? 1 : mode<2 ? 4 : 8;
         }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,kernel(name,op,mode,columns,tile));
@@ -558,20 +562,16 @@ struct Slice : Runner {
         u32 block = type == 0 ? 1024 : type == 30 ? 512 : type == 8 ? 272 :
                     type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : 136;
         require(t.size == width/256*rows*block,"Wrong matrix shape");
-        if (math==Prefill::Wide && (type==30 || (type==0 && rows>1))) {
+        if (chunk && batch>1 && rows>1 && (type==30 || type==0)) {
             u32 dest = alloc(rows);
-            dispatch("mmq",type,{dest,x,t.offset,0,width,rows},(rows+63)/64,64,sync);
+            dispatch("mmq",type,{dest,x,t.offset,0,width,rows},(rows+31)/32,128,sync);
             return dest;
         }
-        if (math!=Prefill::Decode && (type==8 || type==12 || type==13 || type==23 ||
-                                     (type==14 && math==Prefill::Wide))) {
+        if (chunk && batch>1 && rows>1 && (type==8 || type==12 || type==13 || type==14 || type==23)) {
             u32 packed = alloc(width/32*9);
             dispatch("block",14,{packed,x},width/256);
             u32 dest = alloc(rows);
-            bool narrow = math==Prefill::Narrow;
-            u32 group = narrow && width>=4096 && rows<=4096 ? 256 : 64;
-            dispatch("mmq",type+(narrow?200:0),{dest,packed,t.offset,0,width,rows},
-                     narrow ? rows : (rows+63)/64,group,sync);
+            dispatch("mmq",type,{dest,packed,t.offset,0,width,rows},(rows+31)/32,128,sync);
             return dest;
         }
         if ((type == 13 || type == 23) && width>=4096) {
@@ -649,7 +649,7 @@ struct Slice : Runner {
         u32 gate = matrix(prefix+"up",8,activated,256,8192);
         note("hc_gate",gate,8192,ffn);
         u32 pack = ffn && !drafting && !chunk && layer>=cpu_layers ? 1 : 0;
-        if (!ffn && !chunk && layers==40) {
+        if (!ffn && (!chunk || batch==1) && layers==40) {
             auto key = layer%4==3 || drafting ? "attn_q.weight" : "attn_qkv_gate.weight";
             if (index.at(name(key)).type==13) pack = 2;
         }
@@ -882,28 +882,25 @@ struct Slice : Runner {
             if (drafting) {
                 args[5] = rows;
                 dispatch("dense",112,args,rows*8,64,plane!="gate");
-            } else dispatch("routed",fmt.type,args,rows*(paired ? 4 : 8),(wide ? 4 : 2*resident)+down,plane!="gate",
-                            chunk ? group_at+(down?6:3) : 0);
+            } else if (chunk) {
+                dispatch("moe",fmt.type,args,down?128:32,down?1:0,plane!="gate",group_at+(down?6:3));
+            } else dispatch("routed",fmt.type,args,rows*(paired ? 4 : 8),2*resident+down,plane!="gate");
             note("ffn_moe_"+plane,args[0],rows*8);
             return args[0];
         };
         // The mixer and SwiGLU also emit interleaved quads for resident weights.
         const bool interleaved = resident && !drafting && !chunk;
-        auto prepare = [&](const char* plane, u32 src, u32 width) {
-            if (!resident) return quantize(src,width/256);
-            if (interleaved) return src+width;
-            if (!wide || index.at(name(std::string("ffn_")+plane+"_exps.weight")).type!=21) return src;
-            u32 at = alloc(width/32*9);
-            dispatch("block",14,{at,src},width/256);
-            return at;
+        auto prepare = [&](u32 src, u32 width) {
+            if (chunk || !resident) return quantize(src,width/256);
+            return interleaved ? src+width : src;
         };
-        u32 packed = prepare("gate",x,2048);
+        u32 packed = prepare(x,2048);
         u32 g = expert("gate",packed,false);
         u32 u = expert("up",packed,false);
         u32 h = alloc(interleaved ? 8192 : 4096);
         dispatch("routed",1,{h,g,u},128,drafting || (resident && chunk) ? 2 : resident);
         note("ffn_moe_swiglu",h,4096);
-        u32 down = expert("down",prepare("down",h,4096),true);
+        u32 down = expert("down",prepare(h,4096),true);
         u32 terms = alloc(16384);
         u32 sum = alloc(2048), result = alloc(2048), combined = chunk ? initial : alloc(8192);
         dispatch("block",12,{sum,down,ids+8,terms,shared,result,combined,residual,scatter,scale,gated,counts+40},32);

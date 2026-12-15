@@ -63,8 +63,8 @@ void main() {
         put(p.z,head);
         put(p.b+p.a,invalid!=0 ? 0xffffffffu : misses);
         command(p.dst,64,misses);
-        command(p.dst+3,p.e!=0 ? 128 : 512,jobs);
-        command(p.dst+6,p.e!=0 ? 512 : p.d,jobs);
+        command(p.dst+3,32,jobs);
+        command(p.dst+6,128,jobs);
     }
     barrier();
     for (uint i=lane; i<8*p.c; i+=64) {

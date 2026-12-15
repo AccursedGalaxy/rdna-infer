@@ -1,129 +1,245 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
-#include "dot2.glsl"
 #define MATRIX
 #include "slice.glsl"
 
-// Keep clear of the four-stream dense opcode (113) in store_sum.
-const bool narrow = op>=200;
-const uint format = op%200;
-const uint words = !narrow || format==23 ? 8 : format==8 ? 2 : 4;
+// 2D-tiled RDNA2 Wave32 GEMM: BM=32 rows x BN=32 tokens, local_size_x=128 (4 waves).
+// Quantized formats (8,12,13,14,23) use BK=128 (4 Q8_1 blocks) via dotPacked4x8EXT.
+// Float formats (0=F32, 30=BF16) use BK=32 via FP32 FMA.
+
+const uint format = op;
+
+shared uint W[32][33];
+shared uint X[32][33];
+shared float D[4][33];
+shared float B[4][33];
+shared uint DS[4][33];
 
 uint word(uint at) {
     uint lo = w[at/4];
     return (at&2)==0 ? lo : (lo>>16) | (w[at/4+1]<<16);
 }
 
-float scale(float a) {
-    return narrow ? a : unpackHalf2x16(half_rne(a)).x;
-}
-
-// Each lane owns a row for wide batches. Short batches reduce stripes of a row.
 void main() {
-    matrix_tile();
-    uint row = narrow ? gl_WorkGroupID.x : gl_GlobalInvocationID.x;
-    if (row>=p.b) return;
-    precise float acc[batch];
-    for (uint t=0; t<batch; ++t) acc[t]=0;
-    if (format==30 || format==0) {
-        [[dont_unroll]] for (uint j=0; j<columns; j+=2) {
-            uint at = row*columns+j;
-            if (format==30) {
-                uint pair = w[p.y/4+at/2];
-                vec2 a = uintBitsToFloat(uvec2(pair<<16,pair&0xffff0000u));
-                for (uint t=0; t<batch; ++t) {
-                    uint src = p.x+t*tokenStride+j;
-                    uvec2 bits = floatBitsToUint(vec2(v[src],v[src+1]));
-                    vec2 b = uintBitsToFloat((bits+32767u+((bits>>16)&1u))&0xffff0000u);
-                    acc[t] = fma(a.x,b.x,fma(a.y,b.y,acc[t]));
-                }
-            } else {
-                uint pos = p.y/4+at;
-                f16vec2 a = f16vec2(uintBitsToFloat(uvec2(w[pos],w[pos+1])));
-                for (uint t=0; t<batch; ++t) {
-                    uint src = p.x+t*tokenStride+j;
-                    acc[t] = dot2(a,f16vec2(v[src],v[src+1]),acc[t]);
+    p = baseArgs;
+    uint row0 = 32u * gl_WorkGroupID.x;
+    uint tok0 = 32u * gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tx = tid & 15u;
+    uint ty = tid >> 4;
+
+    float acc[2][4];
+    [[unroll]] for (uint i = 0; i < 2; ++i)
+        [[unroll]] for (uint j = 0; j < 4; ++j) acc[i][j] = 0.0;
+
+    if (format == 0 || format == 30) {
+        [[dont_unroll]] for (uint k0 = 0; k0 < columns; k0 += 32u) {
+            [[unroll]] for (uint it = 0; it < 8; ++it) {
+                uint r = wave + 4u * it;
+                uint tok = tok0 + r;
+                X[r][lane] = tok < p.h ? floatBitsToUint(v[p.x + tok * tokenStride + k0 + lane]) : 0u;
+                uint row = row0 + r;
+                if (row < p.b) {
+                    if (format == 0) {
+                        W[r][lane] = w[p.y/4u + row * columns + k0 + lane];
+                    } else {
+                        uint idx = row * columns + k0 + lane;
+                        uint pair = w[p.y/4u + idx/2u];
+                        W[r][lane] = (idx & 1u) == 0u ? (pair << 16) : (pair & 0xffff0000u);
+                    }
+                } else {
+                    W[r][lane] = 0u;
                 }
             }
+            barrier();
+            [[dont_unroll]] for (uint k = 0; k < 32u; k += 4u) {
+                [[unroll]] for (uint s = 0; s < 4u; ++s) {
+                    uint kk = k + s;
+                    float w0 = uintBitsToFloat(W[tx][kk]);
+                    float w1 = uintBitsToFloat(W[tx + 16u][kk]);
+                    float x0 = uintBitsToFloat(X[ty][kk]);
+                    float x1 = uintBitsToFloat(X[ty + 8u][kk]);
+                    float x2 = uintBitsToFloat(X[ty + 16u][kk]);
+                    float x3 = uintBitsToFloat(X[ty + 24u][kk]);
+                    acc[0][0] = fma(w0, x0, acc[0][0]);
+                    acc[0][1] = fma(w0, x1, acc[0][1]);
+                    acc[0][2] = fma(w0, x2, acc[0][2]);
+                    acc[0][3] = fma(w0, x3, acc[0][3]);
+                    acc[1][0] = fma(w1, x0, acc[1][0]);
+                    acc[1][1] = fma(w1, x1, acc[1][1]);
+                    acc[1][2] = fma(w1, x2, acc[1][2]);
+                    acc[1][3] = fma(w1, x3, acc[1][3]);
+                }
+            }
+            barrier();
         }
-        for (uint t=0; t<batch; ++t)
-            if (gl_WorkGroupID.z*batch+t<p.h) v[p.dst+t*tokenStride+row] = acc[t];
-        return;
+    } else {
+        uint g = lane >> 3;
+        uint k = lane & 7u;
+        uint stride_sb = format == 12 ? 144u : format == 13 ? 176u : format == 14 ? 210u : 136u;
+        [[dont_unroll]] for (uint k0 = 0; k0 < columns; k0 += 128u) {
+            uint block0 = k0 >> 5;
+            uint superblock = k0 >> 8;
+            uint sb_g = ((k0 >> 7) & 1u) * 4u + g;
+            [[unroll]] for (uint it = 0; it < 8; ++it) {
+                uint r = wave + 4u * it;
+                uint tok = tok0 + r;
+                if (tok < p.h) {
+                    uint xbase = p.x + tok * tokenStride + (block0 + g) * 9u;
+                    X[r][lane] = floatBitsToUint(v[xbase + 1u + k]);
+                    if (k == 0u) DS[g][r] = floatBitsToUint(v[xbase]);
+                } else {
+                    X[r][lane] = 0u;
+                    if (k == 0u) DS[g][r] = 0u;
+                }
+                uint row = row0 + r;
+                if (row < p.b) {
+                    uint q;
+                    if (format == 8) {
+                        uint base = p.y + 34u * (row * (columns >> 5) + block0 + g);
+                        q = word(base + 2u + 4u * k);
+                        if (k == 0u) D[g][r] = fp16(base);
+                    } else {
+                        uint base = p.y + (row * (columns >> 8) + superblock) * stride_sb;
+                        if (format == 23) {
+                            const uvec4 grid = uvec4(0xbfad9881u, 0xf6eaddcfu, 0x26190d01u, 0x71594535u);
+                            uint packed = w[base/4u + 2u + 4u * sb_g + (k & 3u)] >> (4u * (k >> 2));
+                            q = 0u;
+                            [[unroll]] for (uint i = 0; i < 4u; ++i) {
+                                uint code = (packed >> (8u * i)) & 15u;
+                                q |= ((grid[code >> 2] >> (8u * (code & 3u))) & 255u) << (8u * i);
+                            }
+                            if (k == 0u) {
+                                uint lo = (byte_at(base + 4u + (sb_g >> 1)) >> (4u * (sb_g & 1u))) & 15u;
+                                uint hi = (byte_at(base + 2u + (sb_g >> 2)) >> (2u * (sb_g & 3u))) & 3u;
+                                D[g][r] = fp16(base) * float(int(lo + 16u * hi) - 32);
+                            }
+                        } else if (format == 14) {
+                            uint lo = word(base + 64u * (sb_g >> 2) + 32u * (sb_g & 1u) + 4u * k) >> (4u * ((sb_g >> 1) & 1u));
+                            uint hi = word(base + 128u + 32u * (sb_g >> 2) + 4u * k) >> (2u * (sb_g & 3u));
+                            q = ((lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4)) ^ 0x20202020u;
+                            q |= (q & 0x20202020u) * 6u;
+                            if (k == 0u) {
+                                float d208 = fp16(base + 208u);
+                                D[g][r] = d208 * float(signed_byte(base + 192u + 2u * sb_g));
+                                B[g][r] = d208 * float(signed_byte(base + 193u + 2u * sb_g));
+                            }
+                        } else {
+                            uint at = base/4u + (format == 12 ? 4u : 12u) + 8u * (sb_g >> 1) + k;
+                            q = (w[at] >> (4u * (sb_g & 1u))) & 0x0f0f0f0fu;
+                            if (format == 13) q |= ((w[base/4u + 4u + k] >> sb_g) & 0x01010101u) << 4;
+                            if (k == 0u) {
+                                uint a = byte_at(base + 4u + (sb_g & 3u));
+                                uint b = byte_at(base + 8u + (sb_g & 3u));
+                                uint c = byte_at(base + 12u + (sb_g & 3u));
+                                D[g][r] = fp16(base) * float(sb_g < 4u ? (a & 63u) : (((a >> 6) << 4) | (c & 15u)));
+                                B[g][r] = fp16(base + 2u) * float(sb_g < 4u ? (b & 63u) : (((b >> 6) << 4) | (c >> 4)));
+                            }
+                        }
+                    }
+                    W[r][lane] = q;
+                } else {
+                    W[r][lane] = 0u;
+                    if (k == 0u) { D[g][r] = 0.0; B[g][r] = 0.0; }
+                }
+            }
+            barrier();
+
+            [[unroll]] for (uint bg = 0; bg < 4u; ++bg) {
+                float d0 = D[bg][tx], d1 = D[bg][tx + 16u];
+                vec2 ds0 = unpackHalf2x16(DS[bg][ty]);
+                vec2 ds1 = unpackHalf2x16(DS[bg][ty + 8u]);
+                vec2 ds2 = unpackHalf2x16(DS[bg][ty + 16u]);
+                vec2 ds3 = unpackHalf2x16(DS[bg][ty + 24u]);
+                if (format == 14) {
+                    float b0 = B[bg][tx], b1 = B[bg][tx + 16u];
+                    [[unroll]] for (uint half_g = 0; half_g < 2u; ++half_g) {
+                        int dot00 = 0, dot01 = 0, dot02 = 0, dot03 = 0;
+                        int dot10 = 0, dot11 = 0, dot12 = 0, dot13 = 0;
+                        [[unroll]] for (uint qk = 0; qk < 4u; ++qk) {
+                            uint col = bg * 8u + half_g * 4u + qk;
+                            int w0 = int(W[tx][col]), w1 = int(W[tx + 16u][col]);
+                            int x0 = int(X[ty][col]), x1 = int(X[ty + 8u][col]);
+                            int x2 = int(X[ty + 16u][col]), x3 = int(X[ty + 24u][col]);
+                            dot00 += dotPacked4x8EXT(w0, x0);
+                            dot01 += dotPacked4x8EXT(w0, x1);
+                            dot02 += dotPacked4x8EXT(w0, x2);
+                            dot03 += dotPacked4x8EXT(w0, x3);
+                            dot10 += dotPacked4x8EXT(w1, x0);
+                            dot11 += dotPacked4x8EXT(w1, x1);
+                            dot12 += dotPacked4x8EXT(w1, x2);
+                            dot13 += dotPacked4x8EXT(w1, x3);
+                        }
+                        float s0 = half_g == 0u ? d0 : b0;
+                        float s1 = half_g == 0u ? d1 : b1;
+                        acc[0][0] = fma(s0 * ds0.x, float(dot00), acc[0][0]);
+                        acc[0][1] = fma(s0 * ds1.x, float(dot01), acc[0][1]);
+                        acc[0][2] = fma(s0 * ds2.x, float(dot02), acc[0][2]);
+                        acc[0][3] = fma(s0 * ds3.x, float(dot03), acc[0][3]);
+                        acc[1][0] = fma(s1 * ds0.x, float(dot10), acc[1][0]);
+                        acc[1][1] = fma(s1 * ds1.x, float(dot11), acc[1][1]);
+                        acc[1][2] = fma(s1 * ds2.x, float(dot12), acc[1][2]);
+                        acc[1][3] = fma(s1 * ds3.x, float(dot13), acc[1][3]);
+                    }
+                } else {
+                    int dot00 = 0, dot01 = 0, dot02 = 0, dot03 = 0;
+                    int dot10 = 0, dot11 = 0, dot12 = 0, dot13 = 0;
+                    [[unroll]] for (uint qk = 0; qk < 8u; ++qk) {
+                        uint col = bg * 8u + qk;
+                        int w0 = int(W[tx][col]), w1 = int(W[tx + 16u][col]);
+                        int x0 = int(X[ty][col]), x1 = int(X[ty + 8u][col]);
+                        int x2 = int(X[ty + 16u][col]), x3 = int(X[ty + 24u][col]);
+                        dot00 += dotPacked4x8EXT(w0, x0);
+                        dot01 += dotPacked4x8EXT(w0, x1);
+                        dot02 += dotPacked4x8EXT(w0, x2);
+                        dot03 += dotPacked4x8EXT(w0, x3);
+                        dot10 += dotPacked4x8EXT(w1, x0);
+                        dot11 += dotPacked4x8EXT(w1, x1);
+                        dot12 += dotPacked4x8EXT(w1, x2);
+                        dot13 += dotPacked4x8EXT(w1, x3);
+                    }
+                    acc[0][0] = fma(d0 * ds0.x, float(dot00), acc[0][0]);
+                    acc[0][1] = fma(d0 * ds1.x, float(dot01), acc[0][1]);
+                    acc[0][2] = fma(d0 * ds2.x, float(dot02), acc[0][2]);
+                    acc[0][3] = fma(d0 * ds3.x, float(dot03), acc[0][3]);
+                    acc[1][0] = fma(d1 * ds0.x, float(dot10), acc[1][0]);
+                    acc[1][1] = fma(d1 * ds1.x, float(dot11), acc[1][1]);
+                    acc[1][2] = fma(d1 * ds2.x, float(dot12), acc[1][2]);
+                    acc[1][3] = fma(d1 * ds3.x, float(dot13), acc[1][3]);
+                    if (format == 12 || format == 13) {
+                        float b0 = B[bg][tx], b1 = B[bg][tx + 16u];
+                        acc[0][0] = fma(-b0, ds0.y, acc[0][0]);
+                        acc[0][1] = fma(-b0, ds1.y, acc[0][1]);
+                        acc[0][2] = fma(-b0, ds2.y, acc[0][2]);
+                        acc[0][3] = fma(-b0, ds3.y, acc[0][3]);
+                        acc[1][0] = fma(-b1, ds0.y, acc[1][0]);
+                        acc[1][1] = fma(-b1, ds1.y, acc[1][1]);
+                        acc[1][2] = fma(-b1, ds2.y, acc[1][2]);
+                        acc[1][3] = fma(-b1, ds3.y, acc[1][3]);
+                    }
+                }
+            }
+            barrier();
+        }
     }
-    uint stride = narrow ? gl_WorkGroupSize.x : 1;
-    [[dont_unroll]] for (uint part=narrow ? gl_LocalInvocationID.x : 0;
-                         part<columns/(4*words); part+=stride) {
-        uint block = part*words/8, first = (part*words)%8;
-        uint g = block%8, index = row*(columns/256)+block/8;
-        uint base = p.y+index*(format==12 ? 144 : format==13 ? 176 : format==14 ? 210 : 136);
-        float d, m=0;
-        if (format==8) {
-            base = p.y+34*(row*(columns/32)+block);
-            d = fp16(base);
-        } else if (format==23) {
-            uint lo = (byte_at(base+4+g/2)>>(4*(g%2)))&15;
-            uint hi = (byte_at(base+2+g/4)>>(2*(g%4)))&3;
-            d = scale(fp16(base)*float(int(lo+16*hi)-32));
-        } else if (format==14) {
-            d = scale(fp16(base+208)*float(signed_byte(base+192+2*g)));
-            m = scale(fp16(base+208)*float(signed_byte(base+193+2*g)));
-        } else {
-            uint a = byte_at(base+4+g%4), b = byte_at(base+8+g%4);
-            uint c = byte_at(base+12+g%4);
-            d = scale(fp16(base)*float(g<4 ? a&63 : ((a>>6)<<4)|(c&15)));
-            m = scale(fp16(base+2)*float(g<4 ? b&63 : ((b>>6)<<4)|(c>>4)));
-        }
-        int dot0[batch], dot1[batch];
-        for (uint t=0; t<batch; ++t) { dot0[t]=0; dot1[t]=0; }
-        [[unroll]] for (uint j=0; j<words; ++j) {
-            uint k = j+first, q;
-            if (format==8) q = word(base+2+4*k);
-            else if (format==23) {
-                const uvec4 grid = uvec4(0xbfad9881u,0xf6eaddcfu,0x26190d01u,0x71594535u);
-                uint packed = w[base/4+2+4*g+k%4]>>(4*(k/4));
-                q = 0;
-                for (uint i=0; i<4; ++i) {
-                    uint code = (packed>>(8*i))&15;
-                    q |= ((grid[code/4]>>(8*(code%4)))&255)<<(8*i);
+
+    [[unroll]] for (uint i = 0; i < 2u; ++i) {
+        uint m = row0 + tx + 16u * i;
+        if (m < p.b) {
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                uint n = tok0 + ty + 8u * j;
+                if (n < p.h) {
+                    float val = acc[i][j];
+                    if (columns == 8192u) {
+                        val *= 0.25;
+                        if (m < 256u) val = silu(val);
+                    }
+                    v[p.dst + n * tokenStride + m] = val;
                 }
-            } else if (format==14) {
-                uint lo = word(base+64*(g/4)+32*(g%2)+4*k)>>(4*((g/2)%2));
-                uint hi = word(base+128+32*(g/4)+4*k)>>(2*(g%4));
-                q = ((lo&0x0f0f0f0fu)|((hi&0x03030303u)<<4))^0x20202020u;
-                q |= (q&0x20202020u)*6;
-            } else {
-                uint at = base/4+(format==12 ? 4 : 12)+8*(g/2)+k;
-                q = (w[at]>>(4*(g%2)))&0x0f0f0f0fu;
-                if (format==13) q |= ((w[base/4+4+k]>>g)&0x01010101u)<<4;
             }
-            for (uint t=0; t<batch; ++t) {
-                int x = floatBitsToInt(v[p.x+t*tokenStride+block*9+1+k]);
-                int term = dotPacked4x8EXT(int(q),x);
-                if (format==14 && j>=4) dot1[t]+=term;
-                else dot0[t]+=term;
-            }
-        }
-        for (uint t=0; t<batch; ++t) {
-            vec2 ds = unpackHalf2x16(floatBitsToUint(v[p.x+t*tokenStride+9*block]));
-            if (format==8) acc[t] = fma(float(dot0[t])*d,ds.x,acc[t]);
-            else if (format==14)
-                acc[t] = fma(fma(m,float(dot1[t]),d*float(dot0[t])),ds.x,acc[t]);
-            else {
-                acc[t] = fma(d*ds.x,float(dot0[t]),acc[t]);
-                if (format!=23) acc[t] = fma(-m,ds.y*(narrow ? 0.5 : 1.0),acc[t]);
-            }
-        }
-    }
-    for (uint t=0; t<batch; ++t) {
-        if (narrow) store_sum(row,acc[t],t);
-        else if (gl_WorkGroupID.z*batch+t<p.h) {
-            float value = acc[t];
-            if (columns==8192) {
-                value *= 0.25;
-                if (row<256) value = silu(value);
-            }
-            v[p.dst+t*tokenStride+row] = value;
         }
     }
 }

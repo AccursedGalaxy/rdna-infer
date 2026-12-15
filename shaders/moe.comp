@@ -1,0 +1,247 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "slice.glsl"
+
+// Unified Q8_K x quantized-weight grouped MoE GEMM for prefill (all 40 layers).
+// BM=16 rows x BK=256 (1 Q8_K block), adaptive BN (<=8 register path, >8 LDS path).
+// local_size_x=128 (4 Wave32 waves, 4 rows per wave).
+layout(local_size_x=128) in;
+
+layout(binding=3, std430) readonly buffer Experts { uint words[]; } pool[8];
+uint bank;
+
+shared uint X[32][65];   // 64 packed Q8_K quads + FP32 scale at [64]
+shared uint W[16][65];   // 64 decoded weight quads
+shared float D[16][24];  // 16 scales per row, padded for 32-bank conflict-free access
+
+uint parity(uint s) {
+    s &= 127u;
+    return s | ((bitCount(s) & 1u) << 7);
+}
+
+uint read8(uint offset) {
+    return bitfieldExtract(pool[bank].words[offset / 4u], int(offset % 4u) * 8, 8);
+}
+
+uint read16(uint at) {
+    uint a = pool[bank].words[at / 4u];
+    uint off = at & 3u;
+    if (off <= 2u) return bitfieldExtract(a, int(off * 8u), 16);
+    return (a >> 24) | ((pool[bank].words[at / 4u + 1u] & 255u) << 8);
+}
+
+uint read32(uint at) {
+    uint a = pool[bank].words[at / 4u], b = pool[bank].words[at / 4u + 1u];
+    return (at & 2u) == 0u ? a : (a >> 16) | (b << 16);
+}
+
+float scale16(uint offset) {
+    return unpackHalf2x16(pool[bank].words[offset / 4u])[(offset / 2u) & 1u];
+}
+
+float block_scale(uint q) {
+    if (op != 29u) return scale16(q);
+    uint bits = 0u;
+    [[unroll]] for (uint j = 0; j < 4u; ++j)
+        bits |= (read8(q + 49u + 2u * j) >> 4) << (4u * j);
+    return unpackHalf2x16(bits).x;
+}
+
+uint signed_grid(uint mag, uint signs) {
+    uint flip = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    return (mag ^ (flip * 255u)) + flip;
+}
+
+// Fold IQ1_M +/-0.125 adjustment into int8 weights: 8*grid +/- 1 (with scale * 0.125).
+uint fold_iq1m(uint mag, bool neg) {
+    uint b = ((mag & 0x1f1f1f1fu) << 3) ^ 0x80808080u;
+    return (neg ? (b - 0x01010101u) : (b + 0x01010101u)) ^ 0x80808080u;
+}
+
+ivec4 unpack16_folded(uint q, uint group, out uint level) {
+    uint g = group >> 1, side = group & 1u;
+    uint codes, signs = 0u, negative = 0u;
+    if (op == 29u) { // IQ1_M
+        negative = read8(q + 32u + group);
+        codes = read16(q + 2u * group);
+        level = (read16(q + 48u + 2u * (group >> 2)) >> (3u * (group & 3u))) & 7u;
+    } else if (op == 16u || op == 18u) { // IQ2_XXS, IQ3_XXS
+        uint meta = read32(q + (op == 16u ? 6u + 8u * g : 66u + 4u * g));
+        uint pair = meta >> (14u * side);
+        signs = parity(pair) | (parity(pair >> 7) << 8);
+        level = meta >> 28;
+        codes = op == 16u ? read16(q + 2u + 8u * g + 2u * side) : read32(q + 2u + 4u * group);
+    } else if (op == 21u) { // IQ3_S
+        codes = read32(q + 2u + 4u * group);
+        signs = read16(q + 74u + 2u * group);
+        level = (read8(q + 106u + (g >> 1)) >> (4u * (g & 1u))) & 15u;
+    } else if (op == 17u) { // IQ2_XS
+        codes = read32(q + 2u + 4u * group);
+        signs = parity(codes >> 9) | (parity(codes >> 25) << 8);
+        level = (read8(q + 66u + g) >> (4u * side)) & 15u;
+    } else { // IQ2_S
+        codes = read16(q + 2u + 2u * group);
+        signs = read16(q + 34u + 2u * group);
+        level = (read8(q + 74u + g) >> (4u * side)) & 15u;
+    }
+    uint high = (op == 21u || op == 22u) ? (read8(q + 66u + g) >> (4u * side)) : 0u;
+    ivec4 result;
+    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+        uint index;
+        if (op == 18u || op == 21u) {
+            index = ((codes >> (8u * j)) & 255u) | (((high >> j) & 1u) << 8);
+        } else {
+            uint id = (codes >> (8u * (j >> 1))) & 255u;
+            if (op == 17u) id = (codes >> (16u * (j >> 1))) & 511u;
+            if (op == 22u) id |= ((high >> (2u * (j >> 1))) & 3u) << 8;
+            if (op == 29u) id |= ((negative >> (4u * (j >> 1))) & 7u) << 8;
+            index = 2u * id + (j & 1u);
+        }
+        uint mag = w[p.z / 4u + index];
+        if (op == 29u) {
+            bool neg = (negative & (8u << (4u * (j >> 1)))) != 0u;
+            result[j] = int(fold_iq1m(mag, neg));
+        } else {
+            result[j] = int(signed_grid(mag, signs >> (4u * j)));
+        }
+    }
+    return result;
+}
+
+float fmt_scale() {
+    if (op == 21u) return 1.0;
+    if (op == 18u) return 0.25;
+    return 0.125;
+}
+
+void main() {
+    uint job = p.d + 3u * gl_WorkGroupID.y;
+    uint slot = floatBitsToUint(v[job]);
+    uint list = floatBitsToUint(v[job + 1u]);
+    uint n = floatBitsToUint(v[job + 2u]);
+    bank = slot & 7u;
+
+    bool down = (mode & 1u) != 0u;
+    uint rows = down ? 2048u : 512u;
+    uint blocks = down ? 2u : 8u;
+
+    uint wave = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint m = 4u * wave + (lane >> 3);
+    uint row = 16u * gl_WorkGroupID.x + m;
+    uint base = (slot >> 3) * p.e + p.y + row * blocks * p.c;
+
+    if (n <= 8u) {
+        uint s = lane & 7u;
+        float acc[8];
+        [[unroll]] for (uint t = 0; t < 8u; ++t) acc[t] = 0.0;
+
+        [[dont_unroll]] for (uint b = 0; b < blocks; ++b) {
+            for (uint t = wave; t < n; t += 4u) {
+                uint route = floatBitsToUint(v[list + t]);
+                uint src = p.x + (route >> 3) * tokenStride + (down ? (route & 7u) * 130u : 0u) + 65u * b;
+                X[t][lane] = floatBitsToUint(v[src + 1u + lane]);
+                X[t][lane + 32u] = floatBitsToUint(v[src + 33u + lane]);
+                if (lane == 0u) X[t][64] = floatBitsToUint(v[src]);
+            }
+            barrier();
+
+            uint qb = base + b * p.c;
+            float d = block_scale(qb) * fmt_scale();
+            [[unroll]] for (uint u = 0; u < 2u; ++u) {
+                uint g = s + 8u * u;
+                uint level;
+                ivec4 q = unpack16_folded(qb, g, level);
+                float sc = d * float(2u * level + 1u);
+                for (uint t = 0; t < n; ++t) {
+                    int dot = dotPacked4x8EXT(q.x, int(X[t][4u * g]))
+                            + dotPacked4x8EXT(q.y, int(X[t][4u * g + 1u]))
+                            + dotPacked4x8EXT(q.z, int(X[t][4u * g + 2u]))
+                            + dotPacked4x8EXT(q.w, int(X[t][4u * g + 3u]));
+                    acc[t] = fma(sc * uintBitsToFloat(X[t][64]), float(dot), acc[t]);
+                }
+            }
+            barrier();
+        }
+
+        for (uint t = 0; t < n; ++t) {
+            float sum = acc[t];
+            sum += subgroupShuffleXor(sum, 4u);
+            sum += subgroupShuffleXor(sum, 2u);
+            sum += subgroupShuffleXor(sum, 1u);
+            if (s == 0u) {
+                uint route = floatBitsToUint(v[list + t]);
+                v[p.dst + (route >> 3) * tokenStride + (route & 7u) * rows + row] = sum;
+            }
+        }
+        return;
+    }
+
+    // Larger experts (n > 8): tile up to 32 tokens per pass, staging decoded weights in LDS.
+    for (uint base_t = 0u; base_t < n; base_t += 32u) {
+        uint cnt = min(32u, n - base_t);
+        uint P = cnt <= 16u ? 4u : 2u;
+        uint T = 8u / P;
+        uint s = lane & (P - 1u);
+        uint tt = (lane & 7u) / P;
+
+        float acc[8];
+        [[unroll]] for (uint j = 0; j < 8u; ++j) acc[j] = 0.0;
+
+        [[dont_unroll]] for (uint b = 0; b < blocks; ++b) {
+            for (uint t = wave; t < cnt; t += 4u) {
+                uint route = floatBitsToUint(v[list + base_t + t]);
+                uint src = p.x + (route >> 3) * tokenStride + (down ? (route & 7u) * 130u : 0u) + 65u * b;
+                X[t][lane] = floatBitsToUint(v[src + 1u + lane]);
+                X[t][lane + 32u] = floatBitsToUint(v[src + 33u + lane]);
+                if (lane == 0u) X[t][64] = floatBitsToUint(v[src]);
+            }
+            uint qb = base + b * p.c;
+            float d = block_scale(qb) * fmt_scale();
+            [[unroll]] for (uint u = 0; u < 2u; ++u) {
+                uint g = (lane & 7u) + 8u * u;
+                uint level;
+                ivec4 q = unpack16_folded(qb, g, level);
+                W[m][4u * g] = uint(q.x);
+                W[m][4u * g + 1u] = uint(q.y);
+                W[m][4u * g + 2u] = uint(q.z);
+                W[m][4u * g + 3u] = uint(q.w);
+                D[m][g] = d * float(2u * level + 1u);
+            }
+            barrier();
+
+            uint iters = 16u / P;
+            [[dont_unroll]] for (uint u = 0; u < iters; ++u) {
+                uint g = P * u + s;
+                int w0 = int(W[m][4u * g]);
+                int w1 = int(W[m][4u * g + 1u]);
+                int w2 = int(W[m][4u * g + 2u]);
+                int w3 = int(W[m][4u * g + 3u]);
+                float sc = D[m][g];
+                [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                    uint tok = T * j + tt;
+                    if (tok < cnt) {
+                        int dot = dotPacked4x8EXT(w0, int(X[tok][4u * g]))
+                                + dotPacked4x8EXT(w1, int(X[tok][4u * g + 1u]))
+                                + dotPacked4x8EXT(w2, int(X[tok][4u * g + 2u]))
+                                + dotPacked4x8EXT(w3, int(X[tok][4u * g + 3u]));
+                        acc[j] = fma(sc * uintBitsToFloat(X[tok][64]), float(dot), acc[j]);
+                    }
+                }
+            }
+            barrier();
+        }
+
+        [[unroll]] for (uint j = 0; j < 8u; ++j) {
+            uint tok = T * j + tt;
+            float sum = acc[j];
+            if (P == 4u) sum += subgroupShuffleXor(sum, 2u);
+            sum += subgroupShuffleXor(sum, 1u);
+            if (s == 0u && tok < cnt) {
+                uint route = floatBitsToUint(v[list + base_t + tok]);
+                v[p.dst + (route >> 3) * tokenStride + (route & 7u) * rows + row] = sum;
+            }
+        }
+    }
+}
