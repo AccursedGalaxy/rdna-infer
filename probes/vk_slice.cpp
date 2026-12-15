@@ -78,7 +78,9 @@ struct Runner : Compute {
                 kernel_ms[names[j]] += dt;
                 gpu += dt;
             }
-            if (chunk) std::printf("profile=%u index=%u gpu_ms=%.6f residual_ms=%.6f\n",pass,step,gpu,ms-gpu);
+            if (chunk) std::printf("profile=%u index=%u gpu_ms=%.6f residual_ms=%.6f "
+                                   "lookup_ms=%.6f submit_ms=%.6f fence_wait_ms=%.6f\n",
+                                   pass,step,gpu,ms-gpu,lookup_ms,submit_ms,wait_ms);
             return;
         }
         for (u32 j=1; j<stamps; ++j) {
@@ -659,7 +661,7 @@ struct Slice : Runner {
             dispatch("block",14,{packed,x},width/256,1);
             if (rows>=1024 && batch>=64) {
                 u32 dest = alloc(rows);
-                dispatch("mmq64",type,{dest,packed,t.offset,iq4_pairs,width,rows},(rows+63)/64,256,sync);
+                dispatch("mmq64",type,{dest,packed,t.offset,iq4_pairs,width,rows},(rows+63)/64,128,sync);
                 return dest;
             }
             if (rows<=512 && width>=2048 && width%512==0) {
@@ -910,7 +912,7 @@ struct Slice : Runner {
         if (checkpoint || chunk) mark(Gather);
         u32 out = alloc(4096);
         if (chunk) {
-            launch(6,{out,q,gathered,0,0,0,selected[layer]},16);
+            launch(6,{out,q,gathered,0,0,0,selected[layer]},8);
         } else if (tiles_at) {
             launch(10,{tiles_at,q,gathered,0,0,0,selected[layer]},16*((std::min(depth,2048u)+31)/32+1));
             launch(11,{out,tiles_at},512);
@@ -987,7 +989,7 @@ struct Slice : Runner {
                 args[5] = rows;
                 dispatch("dense",112,args,rows*8,64,plane!="gate");
             } else if (chunk) {
-                dispatch("moe",fmt.type,args,down?128:32,down?1:0,plane!="gate",group_at+(down?6:3));
+                dispatch("moe",fmt.type,args,64,1,true,group_at+6);
             } else dispatch("routed",fmt.type,args,rows*(paired ? 4 : 8),2*resident+down,plane!="gate");
             note("ffn_moe_"+plane,args[0],rows*8);
             return args[0];

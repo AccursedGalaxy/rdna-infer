@@ -71,6 +71,8 @@ foreach(kernel projection dense block norm router routed qsa nextn
     set(tile_source)
     if(source MATCHES "^mmq(64)?$")
         set(tile_source shaders/mmq_tile.glsl)
+    elseif(source MATCHES "^moe(_gu)?$")
+        set(tile_source shaders/moe_tile.glsl)
     endif()
     set(spv ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv)
     add_custom_command(OUTPUT ${spv}

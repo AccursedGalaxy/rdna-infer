@@ -27,6 +27,41 @@ static void check_state_layout() {
     }
 }
 
+static void check_prefill_tiles() {
+    // Track one bit per input stripe in each of two query heads.
+    std::array<std::array<u32,8>,2> masks{};
+    for (u32 h=0; h<2; ++h)
+        for (u32 s=0; s<8; ++s) masks[h][s] = 1u<<(8*h+s);
+    for (u32 step : {1u,2u}) {
+        auto prev = masks;
+        for (u32 h=0; h<2; ++h)
+            for (u32 s=0; s<8; ++s) masks[h][s] |= prev[h][s^step];
+    }
+    u32 send[8];
+    for (u32 s=0; s<8; ++s) send[s] = masks[1-s/4][s];
+    for (u32 s=0; s<8; ++s)
+        require((masks[s/4][s] | send[s^4])==(255u<<(8*(s/4))),"Mixed attention heads");
+
+    // Each group of eight lanes consumes eight distinct activation vectors.
+    for (u32 count=1; count<=32; ++count) {
+        u32 width = count<=8 ? 8 : count<=16 ? 4 : 2;
+        u32 tokens = 8/width;
+        u32 seen[32]{};
+        for (u32 j=0; j<8; ++j) for (u32 r=0; r<tokens; ++r) {
+            u32 banks = 0;
+            for (u32 lane=0; lane<8; ++lane) {
+                u32 t = tokens*j+lane/width, g = lane%width+width*r;
+                if (t>=count) continue;
+                u32 index = 16*t+(g^(4*(t&1)+(t&2)));
+                require(!(banks & (1u<<(index%8))),"Expert activation bank conflict");
+                banks |= 1u<<(index%8);
+                seen[t] |= 1u<<g;
+            }
+        }
+        for (u32 t=0; t<count; ++t) require(seen[t]==255,"Missing expert activation");
+    }
+}
+
 static void check_lookup(const fs::path& root, const Prefill& input) {
     std::ifstream index(root/"full.tsv"), dense(root/"dense.slab",std::ios::binary);
     Lookup heads{};
@@ -83,6 +118,7 @@ static void check_lookup(const fs::path& root, const Prefill& input) {
 int main(int argc, char** argv) {
     require(argc>=3,"Usage: prefill_state_test new_dir|--lookup slabs tokens [options]");
     check_state_layout();
+    check_prefill_tiles();
     if (std::string(argv[1])=="--lookup") {
         check_lookup(argv[2],Prefill(argc-3,argv+3,262144,248320));
         return 0;

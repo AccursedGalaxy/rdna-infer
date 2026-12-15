@@ -72,6 +72,106 @@ f16vec4 load_value(uint base, uint cell) {
 }
 #endif
 
+#ifdef PREFILL
+// Adjacent query heads share one KV head and the same selection. Each
+// half-wave retains the FP32 output for just one of the two queries.
+void attention(uint pair, uint lane) {
+    uint block = lane%8, stripe = lane/8;
+    uint base = p.y + (pair/4)*headStride;
+    int packed[2][8];
+    float qscale[2];
+    [[unroll]] for (uint h=0; h<2; ++h) {
+        uint q = p.x + (2*pair+h)*256 + block*32;
+        float peak = 0;
+        for (uint j=0; j<32; ++j) peak = max(peak,abs(v[q+j]));
+        float d = peak*(0.0625/127.0);
+        float inv = d == 0 ? 0 : 2032.0*(1.0/peak);
+        qscale[h] = unpackHalf2x16(half_rne(d)).x;
+        for (uint j=0; j<8; ++j) {
+            ivec4 x = ivec4(round((load4(q+4*j)*0.0625)*inv)) & 255;
+            packed[h][j] = x.x | (x.y<<8) | (x.z<<16) | (x.w<<24);
+        }
+    }
+
+    bool second = lane>=32;
+    vec2 high = vec2(-1e30);
+    float denom = 0;
+    vec4 result[8];
+    for (uint j=0; j<8; ++j) result[j] = vec4(0);
+    uint completed = picked;
+    bool tail = positions%4!=0;
+    uint parts = (completed+31)/32 + uint(tail);
+    for (uint part=0; part<parts; ++part) {
+        uint first = tail && part==1 ? completed : 32*(part-uint(tail && part>1));
+        uint end = first<completed ? min(first+32,completed) : live;
+        uint rows[4];
+        vec4 logits[2];
+        [[unroll]] for (uint c=0; c<4; ++c) {
+            uint r = first + stripe + 8*c;
+            rows[c] = base + cell_index(min(r,end-1))*cellStride;
+            uint at = rows[c]/4+block;
+            ivec4 lo = keys4[at], hi = keys4[at+8];
+            float kscale = v[rows[c]+64+block];
+            [[unroll]] for (uint h=0; h<2; ++h) {
+                int acc = 0;
+                for (uint j=0; j<4; ++j) {
+                    acc += dotPacked4x8EXT(packed[h][j],lo[j]);
+                    acc += dotPacked4x8EXT(packed[h][j+4],hi[j]);
+                }
+                precise float score = float(acc)*qscale[h]*kscale;
+                for (uint t=4; t>0; t>>=1) score += subgroupShuffleXor(score,t);
+                logits[h][c] = r < end ? score : -1e30;
+            }
+        }
+
+        f16vec4 prob[2];
+        vec2 scale, mass, top;
+        [[unroll]] for (uint h=0; h<2; ++h) {
+            vec4 x = logits[h];
+            float local = max(max(x.x,x.y),max(x.z,x.w)) + 3.0*0.6931;
+            top[h] = subgroupMax(local);
+            vec4 wgt;
+            for (uint c=0; c<4; ++c)
+                wgt[c] = unpackHalf2x16(half_rne(exp(x[c]-local))).x;
+            prob[h] = f16vec4(wgt);
+            scale[h] = exp(local-top[h]);
+            precise float l = (wgt.x+wgt.y+wgt.z+wgt.w)*scale[h];
+            for (uint t=8; t<64; t*=2) l += subgroupShuffleXor(l,t);
+            mass[h] = l;
+        }
+        vec2 m = max(high,top);
+        float old = exp(second ? high.y-m.y : high.x-m.x);
+        float add = exp(second ? top.y-m.y : top.x-m.x);
+        precise float prev = denom*old;
+        denom = fma(second ? mass.y : mass.x,add,prev);
+        high = m;
+        [[unroll]] for (uint j=0; j<8; ++j) {
+            uint at = 96+2*(8*j+block);
+            f16vec4 x = load_value(rows[0]+at), y = load_value(rows[1]+at);
+            f16vec4 u = load_value(rows[2]+at), w4 = load_value(rows[3]+at);
+            uvec2 partial[2];
+            [[unroll]] for (uint h=0; h<2; ++h) {
+                precise f16vec4 z = fma(f16vec4(prob[h].y),y,prob[h].x*x);
+                z = fma(f16vec4(prob[h].z),u,z);
+                z = fma(f16vec4(prob[h].w),w4,z)*float16_t(scale[h]);
+                for (uint t=8; t<=16; t*=2) z += unpack4(subgroupShuffleXor(pack4(z),t));
+                partial[h] = pack4(z);
+            }
+            // Final XOR-32 exchanges only the other half's requested head.
+            uvec2 other = subgroupShuffleXor(second ? partial[0] : partial[1],32);
+            precise f16vec4 z = unpack4(second ? partial[1] : partial[0]) + unpack4(other);
+            precise vec4 before = result[j]*old;
+            result[j] = fma(vec4(z),vec4(add),before);
+        }
+    }
+    if (stripe%4==0) {
+        uint dst = p.dst+256*(2*pair+uint(second));
+        for (uint j=0; j<8; ++j)
+            for (uint k=0; k<4; ++k)
+                v[dst+4*(8*j+block)+k] = result[j][k]*(1.0/denom);
+    }
+}
+#else
 // Each stripe owns four columns of a 32-column tile.
 // The partially filled pool starts after the padded selection.
 void attention(uint head, uint lane) {
@@ -108,29 +208,13 @@ void attention(uint head, uint lane) {
                      tail && part==1 ? completed : 32*(part-uint(tail && part>1));
         uint end = first<completed ? min(first+32,completed) : live;
         float logits[4];
-#ifdef PREFILL
-        uint rows[4];
-#endif
         for (uint c=0; c<4; ++c) {
             uint r = first + stripe + 8*c;
-#ifdef PREFILL
-            // Eight lanes read two contiguous 128-byte stripes per key.
-            rows[c] = base + cell_index(min(r,end-1))*cellStride;
-            uint at = rows[c]/4+block;
-            ivec4 lo = keys4[at], hi = keys4[at+8];
-            int acc = 0;
-            for (uint j=0; j<4; ++j) {
-                acc += dotPacked4x8EXT(packed[j],lo[j]);
-                acc += dotPacked4x8EXT(packed[j+4],hi[j]);
-            }
-            precise float score = float(acc)*qscale*v[rows[c]+64+block];
-#else
             uint at = base + cell_index(min(r,end-1))*cellStride + block*12;
             int acc = 0;
             for (uint j=0; j<8; ++j)
                 acc += dotPacked4x8EXT(packed[j],floatBitsToInt(v[at+j]));
             precise float score = float(acc)*qscale*v[at+8];
-#endif
             for (uint t=4; t>0; t>>=1) score += subgroupShuffleXor(score,t);
             logits[c] = r < end ? score : -1e30;
         }
@@ -148,25 +232,15 @@ void attention(uint head, uint lane) {
         denom = fma(l,add,prev);
         high = m;
         for (uint j=0; j<8/slices; ++j) {
-#ifdef PREFILL
-            uint at = 96+2*(8*(start+j)+block);
-            f16vec4 x = load_value(rows[0]+at), y = load_value(rows[1]+at);
-            f16vec4 u = load_value(rows[2]+at), t4 = load_value(rows[3]+at);
-#else
             uint at = base+96+2*(8*(start+j)+block);
             f16vec4 x = load_value(at,min(first+stripe,end-1));
             f16vec4 y = load_value(at,min(first+stripe+8,end-1));
             f16vec4 u = load_value(at,min(first+stripe+16,end-1));
             f16vec4 t4 = load_value(at,min(first+stripe+24,end-1));
-#endif
             precise f16vec4 z = fma(f16vec4(b),y,float16_t(a)*x);
             z = fma(f16vec4(c),u,z);
             z = fma(f16vec4(d),t4,z)*float16_t(scale);
-#ifdef PREFILL
-            for (uint t=8; t<64; t*=2) z += unpack4(subgroupShuffleXor(pack4(z),t));
-#else
             for (uint t=8; t<64; t*=2) z += f16vec4(subgroupShuffleXor(vec4(z),t));
-#endif
             precise vec4 before = result[j]*old;
             result[j] = fma(vec4(z),vec4(add),before);
         }
@@ -185,6 +259,8 @@ void attention(uint head, uint lane) {
                 v[dst+4*(8*(start+j)+block)+k] = op==10 ? result[j][k] : result[j][k]*(1.0/denom);
     }
 }
+
+#endif
 
 void merge(inout vec3 acc, vec3 next) {
     float m = max(acc.x,next.x);

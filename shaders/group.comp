@@ -24,8 +24,14 @@ void main() {
         uint at = fills+2*gl_WorkGroupID.y;
         uint src = get(at)*p.y, slot = get(at+1);
         uint dst = (slot/8)*p.z;
-        for (uint j=gl_GlobalInvocationID.x; j<p.y; j+=4096)
-            pool[slot%8].data[dst+j] = banks[p.x].data[src+j];
+        // One wave per aligned 4 KiB page. Issue all four reads before stores.
+        uint j = 256*gl_WorkGroupID.x + gl_LocalInvocationID.x;
+        uvec4 a = banks[p.x].data[src+j], b = banks[p.x].data[src+j+64];
+        uvec4 c = banks[p.x].data[src+j+128], d = banks[p.x].data[src+j+192];
+        pool[slot%8].data[dst+j] = a;
+        pool[slot%8].data[dst+j+64] = b;
+        pool[slot%8].data[dst+j+128] = c;
+        pool[slot%8].data[dst+j+192] = d;
         return;
     }
 
@@ -87,9 +93,9 @@ void main() {
         }
         for (uint j=0; j<tail; ++j) put(p.y+j,tags[next+j]);
         put(p.b+p.a,invalid!=0 ? 0xffffffffu : (jobs<<16)|misses);
-        command(p.dst,64,misses);
+        command(p.dst,p.e,misses);
         command(p.dst+3,32,jobs);
-        command(p.dst+6,128,jobs);
+        command(p.dst+6,64,jobs);
     }
     barrier();
     for (uint i=lane; i<8*p.c; i+=64) {

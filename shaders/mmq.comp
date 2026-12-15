@@ -28,7 +28,7 @@ void main() {
                 uint r = tid/8 + 16*it;
                 uint k = k0 + 4*(tid%8);
                 uint src = p.x + min(tok0+r,p.h-1)*tokenStride + k;
-                X[r][tid%8] = floatBitsToUint(vec4(v[src],v[src+1],v[src+2],v[src+3]));
+                X[9*r+tid%8] = floatBitsToUint(vec4(v[src],v[src+1],v[src+2],v[src+3]));
                 uint idx = min(row0+r,p.b-1)*columns+k;
                 uint at = p.y/4 + (format==0 ? idx : idx/2);
                 uvec4 weights;
@@ -38,18 +38,18 @@ void main() {
                     weights = uvec4(packed.x<<16,packed.x&0xffff0000u,
                                     packed.y<<16,packed.y&0xffff0000u);
                 }
-                [[unroll]] for (uint j=0; j<4; ++j) W[r][4*(tid%8)+j] = weights[j];
+                [[unroll]] for (uint j=0; j<4; ++j) W[34*r+4*(tid%8)+j] = weights[j];
             }
             barrier();
             [[dont_unroll]] for (uint k = 0; k < 32u; k += 4u) {
                 [[unroll]] for (uint s = 0; s < 4u; ++s) {
                     uint kk = k + s;
-                    float w0 = uintBitsToFloat(W[tx][kk]);
-                    float w1 = uintBitsToFloat(W[tx + 16u][kk]);
-                    float x0 = uintBitsToFloat(X[ty][k/4][s]);
-                    float x1 = uintBitsToFloat(X[ty + 8u][k/4][s]);
-                    float x2 = uintBitsToFloat(X[ty + 16u][k/4][s]);
-                    float x3 = uintBitsToFloat(X[ty + 24u][k/4][s]);
+                    float w0 = uintBitsToFloat(W[34*tx+kk]);
+                    float w1 = uintBitsToFloat(W[34*(tx+16)+kk]);
+                    float x0 = uintBitsToFloat(X[9*ty+k/4][s]);
+                    float x1 = uintBitsToFloat(X[9*(ty+8)+k/4][s]);
+                    float x2 = uintBitsToFloat(X[9*(ty+16)+k/4][s]);
+                    float x3 = uintBitsToFloat(X[9*(ty+24)+k/4][s]);
                     acc[0][0] = fma(w0, x0, acc[0][0]);
                     acc[0][1] = fma(w0, x1, acc[0][1]);
                     acc[0][2] = fma(w0, x2, acc[0][2]);

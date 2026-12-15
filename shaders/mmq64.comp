@@ -12,16 +12,16 @@ void main() {
     uint row0 = tileSize * gl_WorkGroupID.x;
     uint tok0 = tileSize * gl_WorkGroupID.z;
     uint tid = gl_LocalInvocationID.x;
-    uint tx = tid & 15u;
-    uint ty = tid >> 4;
-    float acc[4][4];
-    [[unroll]] for (uint i=0; i<4; ++i)
+    uint tx = tid % rowLanes;
+    uint ty = tid / rowLanes;
+    float acc[rowsPerLane][4];
+    [[unroll]] for (uint i=0; i<rowsPerLane; ++i)
         [[unroll]] for (uint j=0; j<4; ++j) acc[i][j] = 0.0;
 
     quantized(row0,tok0,0,columns,acc);
 
-    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-        uint m = row0 + tx + 16u * i;
+    [[unroll]] for (uint i = 0u; i < rowsPerLane; ++i) {
+        uint m = row0 + tx + rowLanes * i;
         if (m < p.b) {
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                 uint n = tok0 + ty + 16u * j;
