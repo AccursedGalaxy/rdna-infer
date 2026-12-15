@@ -229,13 +229,14 @@ struct Compute {
     using ExpertPool = std::array<Buffer,8>;
     void bind_buffers(u32 push_bytes, Buffer history = {}, const ExpertPool* experts = nullptr,
                       const std::vector<Buffer>& banks = {}) {
-        const u32 count = !banks.empty() ? 5 : experts ? 4 : history.handle ? 3 : 2;
+        require(banks.empty()==(experts==nullptr),"Expected paired expert cache and host banks");
+        const u32 count = experts ? 5 : history.handle ? 3 : 2;
         VkDescriptorSetLayoutBinding bindings[5]{};
         for (u32 i = 0; i < count; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         if (experts) bindings[3].descriptorCount = experts->size();
-        if (!banks.empty()) bindings[4].descriptorCount = 40;
-        const u32 total = experts ? 3 + experts->size() + (banks.empty() ? 0 : 40) : count;
+        if (experts) bindings[4].descriptorCount = 40;
+        const u32 total = experts ? 3 + experts->size() + 40 : count;
         VkDescriptorSetLayoutCreateInfo lc{};
         lc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         lc.bindingCount = count;
@@ -258,7 +259,8 @@ struct Compute {
         if (experts)
             for (size_t i=0; i<experts->size(); ++i)
                 info[3+i] = {(*experts)[i].handle,0,(*experts)[i].size};
-        for (u32 i=0; !banks.empty() && i<40; ++i) {
+        // The four-layer slice also needs valid descriptors in all 40 entries.
+        for (u32 i=0; i<bindings[4].descriptorCount; ++i) {
             const auto& bank = banks[i%banks.size()];
             info[11+i] = {bank.handle,0,bank.size};
         }

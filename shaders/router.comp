@@ -77,6 +77,15 @@ void main() {
         for (uint j = 0; j < 4; ++j)
             if (a[j] == best) id = min(id,64*j+lane);
         id = subgroupMin(id);
+        if (id==256) {
+            // Keep downstream accesses in range until the host checks the count.
+            if (lane==0) put(p.b+p.a,0xffffffffu);
+            if (lane<8) {
+                put(p.dst+16+lane,0);
+                v[p.dst+8+lane] = 0;
+            }
+            return;
+        }
         if (lane == id%64) {
             a[id/64] = -1;
             owned += best;

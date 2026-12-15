@@ -61,8 +61,11 @@ struct Runner : Compute {
                                        sizeof(uint64_t),VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         double totals[StageCount]{};
         if (!labels.empty()) {
-            if (pass) for (u32 j=1; j<stamps; ++j)
+            if (!pass) return;
+            for (u32 j=1; j<stamps; ++j) {
+                require(ticks[j]>=ticks[j-1],"Unordered timestamps");
                 kernel_ms[labels[j]] += (ticks[j]-ticks[j-1])*timestamp_ns*1e-6;
+            }
             return;
         }
         for (u32 j=1; j<stamps; ++j) {
@@ -118,8 +121,8 @@ struct Runner : Compute {
                 require(per_bank>=1,"No expert slots");
             }
             for (auto& b : cache)
-                b = allocate(per_bank*slot_size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                b = allocate(per_bank*slot_size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             std::printf("pool_slots=%u slot_bytes=%u\n",per_bank*8,slot_size);
         }
         if (!kv) bind_buffers(sizeof(Args));
@@ -147,7 +150,8 @@ struct Runner : Compute {
         if (!pipeline) {
             std::fprintf(stderr, "kernel %s %u %u %u\n", name.c_str(), op, mode, columns);
             auto path = fs::path(SHADER_DIR) / (name + ".spv");
-            pipeline = make_pipeline(path.c_str(), op, mode, (name=="routed" || (name=="dense" && mode==32)) ? 32 : 64, columns);
+            bool wave32 = name=="routed" || (name=="dense" && mode==32);
+            pipeline = make_pipeline(path.c_str(),op,mode,wave32 ? 32 : 64,columns);
         }
         return pipeline;
     }
@@ -377,8 +381,9 @@ struct Slice : Runner {
             x = packed;
         }
         u32 dest = alloc(rows);
-        dispatch(type==14?"projection":"dense",type==14?0:type,{dest,x,t.offset,0,width},rows,
-                 width >= 4096 && rows <= 4096 ? 256 : type==8 && width==256 ? 32 : 64,sync);
+        u32 group = width>=4096 && rows<=4096 ? 256 : 64;
+        if (type==8 && width==256) group = 32;
+        dispatch(type==14?"projection":"dense",type==14?0:type,{dest,x,t.offset,0,width},rows,group,sync);
         return dest;
     }
 
@@ -481,7 +486,6 @@ struct Slice : Runner {
     }
 
     u32 qsa(u32 x) {
-        const u32 npos = tokens.size(), count = npos/4;
         const u32 base = layer/4*capacity()*1088;
         auto launch = [&](u32 op, Args args, u32 groups, u32 back=0) {
             args[9] = position;
@@ -523,7 +527,7 @@ struct Slice : Runner {
         note("indexer_q",iq,512);
         u32 scores = alloc(capacity()/4);
         launch(2,{scores,iq,pools[layer],0x3db504f3u},(capacity()/4+15)/16);
-        note("indexer_score",scores,count);
+        note("indexer_score",scores,capacity()/4);
         selected[layer] = alloc(capacity());
         launch(3,{selected[layer],scores},1);
         note("Qcur_full",full,8192);
@@ -558,7 +562,7 @@ struct Slice : Runner {
         dispatch("router",0,{ids,logits,table,links,layer,counts},1);
         note("ffn_moe_weights_norm",ids+8,8);
         mark(Router);
-        // The shared gate is independent of the cache fills.
+        // Profiling isolates the fill. Normal execution overlaps shared projections.
         dispatch("router",1,{ids,layer,strides[layer]/16,slot_size/16},8*64,0,bool(queries));
         mark(Dma);
         Args args{};
@@ -718,9 +722,10 @@ struct Slice : Runner {
             exact &= history_diff.report(l,"conv_history_out");
         }
         for (auto& r : checks) {
-            std::vector<float> ref(r.key.starts_with("indexer_score-") ? 64 : r.n);
+            bool score = r.key.starts_with("indexer_score-");
+            std::vector<float> ref(score ? 64 : r.n);
             read_file(fixtures/(r.key+".bin"),ref.data(),ref.size()*4);
-            compare(r.layer,r.key,ref.data(),r.at,r.n);
+            compare(r.layer,r.key,ref.data(),r.at,score ? positions/4 : r.n);
         }
         for (u32 l = 0; l < layers; ++l) {
             u32 ids[8];
@@ -802,9 +807,6 @@ struct Slice : Runner {
                         exact = false;
                         if (!fs::exists(fixtures/std::to_string(i))) return;
                         fixtures /= std::to_string(i);
-                        tokens.pop_back();
-                        checks.clear();
-                        record();
                         verify(i+14);
                         return;
                     }
