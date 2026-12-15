@@ -3,6 +3,7 @@
 layout(constant_id=0) const uint op = 0;
 #ifdef MATRIX
 layout(local_size_x_id=1) in;
+layout(constant_id=2) const uint columns = 2048;
 shared float partials[4];
 #else
 layout(constant_id=1) const uint mode = 0;

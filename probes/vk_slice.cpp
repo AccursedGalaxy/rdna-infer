@@ -13,7 +13,7 @@ using Args = std::array<u32, 12>;
 
 struct Runner : Compute {
     fs::path fixtures;
-    std::map<std::tuple<std::string,u32,u32>, VkPipeline> kernels;
+    std::map<std::tuple<std::string,u32,u32,u32>, VkPipeline> kernels;
     float* data;
     VkCommandBuffer cmd{};
     bool exact = true;
@@ -25,11 +25,15 @@ struct Runner : Compute {
     using Clock = std::chrono::steady_clock;
     enum Stage { Start, Dense, Gdn, Qsa, Router, Shared, Routed, Output, Sample, Dma, StageCount };
     VkQueryPool queries{};
-    std::array<Stage,512> stages{};
+    std::vector<Stage> stages;
+    std::vector<std::string> labels;
+    std::map<std::string,double> kernel_ms;
     u32 stamps = 0;
     double submit_ms = 0, wait_ms = 0, lookup_ms = 0;
 
-    void enable_profile() {
+    void enable_profile(bool detail) {
+        stages.resize(detail ? 4096 : 512);
+        if (detail) labels.resize(stages.size());
         VkQueryPoolCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         info.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -39,6 +43,7 @@ struct Runner : Compute {
 
     void mark(Stage stage) {
         if (!queries) return;
+        if (!labels.empty() && stage!=Start && stage!=StageCount) return;
         require(stamps<stages.size(),"Too many timestamps");
         if (!stamps) vkCmdResetQueryPool(cmd,queries,0,stages.size());
         vkCmdWriteTimestamp(cmd,stage==Start ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
@@ -51,10 +56,15 @@ struct Runner : Compute {
     }
 
     void profile(u32 pass, u32 step, double ms) {
-        std::array<uint64_t,512> ticks;
-        VK_CHECK(vkGetQueryPoolResults(device,queries,0,stamps,sizeof ticks,ticks.data(),
+        std::vector<uint64_t> ticks(stamps);
+        VK_CHECK(vkGetQueryPoolResults(device,queries,0,stamps,ticks.size()*sizeof(uint64_t),ticks.data(),
                                        sizeof(uint64_t),VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         double totals[StageCount]{};
+        if (!labels.empty()) {
+            if (pass) for (u32 j=1; j<stamps; ++j)
+                kernel_ms[labels[j]] += (ticks[j]-ticks[j-1])*timestamp_ns*1e-6;
+            return;
+        }
         for (u32 j=1; j<stamps; ++j) {
             if (stages[j]==Start) continue;
             require(ticks[j]>=ticks[j-1],"Unordered timestamps");
@@ -132,12 +142,12 @@ struct Runner : Compute {
         vkDestroyFence(device,completed,nullptr);
     }
 
-    VkPipeline kernel(const std::string& name, u32 op, u32 mode) {
-        auto& pipeline = kernels[{name, op, mode}];
+    VkPipeline kernel(const std::string& name, u32 op, u32 mode, u32 columns) {
+        auto& pipeline = kernels[{name, op, mode, columns}];
         if (!pipeline) {
-            std::fprintf(stderr, "kernel %s %u %u\n", name.c_str(), op, mode);
+            std::fprintf(stderr, "kernel %s %u %u %u\n", name.c_str(), op, mode, columns);
             auto path = fs::path(SHADER_DIR) / (name + ".spv");
-            pipeline = make_pipeline(path.c_str(), op, mode, name == "routed" ? 32 : 64);
+            pipeline = make_pipeline(path.c_str(), op, mode, name == "routed" ? 32 : 64, columns);
         }
         return pipeline;
     }
@@ -148,11 +158,16 @@ struct Runner : Compute {
             mark(Start);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
         }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel(name, op, mode));
+        u32 columns = (name=="dense" || name=="projection") ? args[4] : 0;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel(name, op, mode, columns));
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, args.data());
         const u32 groups = rows > 65535 ? 4 : 1;
         require(rows && rows % groups == 0 && rows/groups <= 65535, "Invalid dispatch");
         vkCmdDispatch(cmd, rows/groups, groups, 1);
+        if (!labels.empty()) {
+            mark(StageCount);
+            labels[stamps-1] = name+" "+std::to_string(op)+" "+std::to_string(mode)+" "+std::to_string(columns);
+        }
         if (sync) barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     }
@@ -795,15 +810,18 @@ struct Slice : Runner {
 };
 
 int main(int argc, char** argv) {
-    if ((argc==6 || (argc==7 && std::string(argv[6])=="--profile")) &&
+    if ((argc==6 || (argc==7 && (std::string(argv[6])=="--profile" ||
+                                 std::string(argv[6])=="--dispatch-profile"))) &&
         (std::string(argv[1])=="greedy" || std::string(argv[1])=="evict" || std::string(argv[1])=="bench")) {
         bool timed = std::string(argv[1])=="bench";
         u32 steps = std::stoul(argv[5]);
         require(steps>0 && steps<=64,"Expected 1 to 64 greedy steps");
         alignas(4096) uint8_t history[(10*Runner::kv_bytes+4095)&~4095]{};
         Slice runner(argv[2],argv[3],history,true,timed,std::string(argv[1])=="evict");
-        if (argc==7) runner.enable_profile();
+        if (argc==7) runner.enable_profile(std::string(argv[6])=="--dispatch-profile");
         runner.greedy(argv[4],steps,timed ? 3 : 1);
+        for (auto& [label,ms] : runner.kernel_ms)
+            std::printf("kernel_ms %s %.6f\n",label.c_str(),ms);
         return runner.exact ? 0 : 1;
     }
     if (argc==4 && std::string(argv[1])=="full") {
@@ -813,7 +831,7 @@ int main(int argc, char** argv) {
         return runner.exact ? 0 : 1;
     }
     require(argc == 4, "Usage: rdna-infer projection|decode|full slabs fixtures, "
-                       "or greedy|evict|bench slabs fixtures reference steps [--profile]");
+                       "or greedy|evict|bench slabs fixtures reference steps [--profile|--dispatch-profile]");
     fs::path root(argv[2]);
     if (std::string(argv[1])=="decode") {
         alignas(4096) uint8_t history[16384]{};

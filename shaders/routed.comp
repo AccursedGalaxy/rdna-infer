@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
 #include "slice.glsl"
+#define ROUTED
 #include "q8k.glsl"
 layout(local_size_x=32) in;
 
@@ -13,6 +14,11 @@ layout(binding=3, std430) readonly buffer Experts { uint words[]; } pool[8];
 uint bank;
 uint read8(uint offset) {
     return bitfieldExtract(pool[bank].words[offset/4],int(offset%4)*8,8);
+}
+
+uint read32(uint at) {
+    uint a = pool[bank].words[at/4], b = pool[bank].words[at/4+1];
+    return (at&2)==0 ? a : (a>>16) | (b<<16);
 }
 
 float scale16(uint offset) {
@@ -30,8 +36,7 @@ uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
         level = (s >> (3*((i/4)%4))) & 7;
         negative = (high&8)!=0;
     } else if (op == 18) { // IQ3_XXS
-        uint meta = 0;
-        for (uint k = 0; k < 4; ++k) meta |= read8(q+66+4*g+k) << (8*k);
+        uint meta = read32(q+66+4*g);
         signs = parity(meta >> (7*(j%4)));
         level = meta >> 28;
         index = read8(q+2+i);
@@ -40,8 +45,7 @@ uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
         signs = read8(q+74+j);
         level = (read8(q+106+g/2) >> (4*(g%2))) & 15;
     } else if (op == 16) {
-        uint meta = 0;
-        for (uint k = 0; k < 4; ++k) meta |= read8(q+6+8*g+k) << (8*k);
+        uint meta = read32(q+6+8*g);
         signs = parity(meta >> (7*(j%4)));
         level = meta >> 28;
         index = read8(q+2+8*g+j%4);
@@ -56,13 +60,12 @@ uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
         level = (read8(q+74+g) >> (4*((i/4)%2))) & 15;
     }
     uint mag = w[p.z/4 + (op == 21 || op == 18 ? index : 2*index+i%2)];
-    uint packed = 0;
-    for (uint k = 0; k < 4; ++k) {
-        int val = bitfieldExtract(int(mag),int(k*8),8);
-        if (((signs >> (4*(i%2)+k))&1) != 0) val = -val;
-        packed |= (uint(val)&255) << (8*k);
-    }
-    return packed;
+    // IQ2/IQ3 grids contain strictly positive magnitudes. Byte negation
+    // cannot carry into a neighbor. IQ1_M already has signed grid values.
+    if (op==29) return mag;
+    uint sign4 = (signs >> (4*(i%2))) & 15;
+    uint flip = (sign4*0x00204081u) & 0x01010101u;
+    return (mag ^ (flip*255)) + flip;
 }
 
 // Reproduce the two Wave64 halves with separate Wave32 accumulators.
@@ -127,8 +130,7 @@ void main() {
     precise float sum = 0, adjust = 0;
     for (uint b = 0; b < blocks; ++b) {
         uint x = p.x + 65*(b + (mode == 1 ? rank*blocks : 0));
-        float inv = v[x];
-        float a = inv == 0 ? 0 : float(1.0lf/double(inv));
+        float a = v[x];
         uint q = base+b*p.c;
         float d;
         if (op == 29) {

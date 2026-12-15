@@ -2,26 +2,36 @@
 #define MATRIX
 #include "slice.glsl"
 
+// The 210-byte stride alternates dword and halfword alignment.
+uint quad(uint at) {
+    uint i = at/4;
+    uint a = w[i], b = w[i+1];
+    return (at&2)==0 ? a : (a>>16) | (b<<16);
+}
+
 // Each group of 16 lanes decodes one Q6_K block, four quads per lane.
 void main() {
     uint row = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
     uint lane = gl_LocalInvocationID.x;
     uint side = (lane / 8) & 1;
     uint first = 4*(lane % 8);
-    uint blocks = p.a/256;
+    uint blocks = columns/256;
     precise float acc = 0.0;
     for (uint b = lane/16; b < blocks; b += gl_WorkGroupSize.x/16) {
         uint base = p.y + 210*(row*blocks+b);
+        uint low = base+64*side+first;
+        uint a = quad(low), bq = quad(low+32);
+        uint hi = quad(base+128+32*side+first);
         precise float partial = 0.0;
         for (int j = 3; j >= 0; --j) {
             uint shift = uint(j);
+            uint lo = (shift&1)==0 ? a : bq;
+            uint qs = ((lo >> (4*(shift/2))) & 0x0f0f0f0fu) |
+                      (((hi >> (2*shift)) & 0x03030303u) << 4);
             precise float dot4 = 0.0;
-            for (uint k = first; k < first+4; ++k) {
-                uint lo = byte_at(base + 64*side + 32*(shift&1) + k);
-                uint hi = byte_at(base + 128 + 32*side + k);
-                uint q = ((lo >> (4*(shift/2))) & 15) | (((hi >> (2*shift)) & 3) << 4);
-                dot4 = fma(float(int(q)-32), v[p.x+256*b+128*side+32*shift+k], dot4);
-            }
+            uint x = p.x+256*b+128*side+32*shift+first;
+            for (int k = 0; k < 4; ++k)
+                dot4 = fma(float(int(bitfieldExtract(qs,8*k,8))-32),v[x+k],dot4);
             int s = signed_byte(base + 192 + 8*side + first/16 + shift*2);
             partial = fma(float(s), dot4, partial);
         }

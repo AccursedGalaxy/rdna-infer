@@ -14,8 +14,13 @@ void quantize(uint x, uint dst) {
     float maxval = subgroupMax(peak);
     uint first = subgroupMin(peak == maxval ? at : 256u);
     precise float factor = maxval == 0 ? 0 : float(-127.0lf / double(v[x+first]));
-    if (lane == 0)
+    if (lane == 0) {
+#ifdef ROUTED
+        v[dst] = factor == 0 ? 0 : float(1.0lf/double(factor));
+#else
         v[dst] = factor;
+#endif
+    }
     for (uint i = lane; i < 64; i += 32) {
         uint qa = 0;
         for (uint j = 0; j < 4; ++j) {
