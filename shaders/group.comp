@@ -6,9 +6,9 @@ layout(binding=4,std430) readonly buffer Source { uvec4 data[]; } banks[42];
 
 uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }
-#include "lru.glsl"
 
 shared uint counts[256], offsets[256];
+shared uint tags[256], slots[256];
 shared uint invalid;
 
 void command(uint at, uint x, uint y) {
@@ -30,7 +30,11 @@ void main() {
     }
 
     uint lane = gl_SubgroupInvocationID;
-    for (uint i=lane; i<256; i+=64) counts[i] = 0;
+    for (uint i=lane; i<256; i+=64) {
+        counts[i] = 0;
+        slots[i] = 256;
+        if (i<p.d) tags[i] = get(p.y+i);
+    }
     if (lane==0) invalid = 0;
     barrier();
     for (uint i=lane; i<8*p.c; i+=64) {
@@ -45,23 +49,44 @@ void main() {
     uint headers = fills+512;
     uint list = headers+3*256;
     if (lane==0) {
-        uint head = get(p.z), misses = 0, jobs = 0, routes = list;
+        // Protect every hit before assigning misses, including late expert IDs.
+        // Compact unused tags in LRU order, with empty slots first.
+        uint idle = 0;
+        for (uint j=0; j<p.d; ++j) {
+            uint tag = tags[j], id = tag>>8;
+            if (id<256 && counts[id]!=0) slots[id] = tag&255u;
+            else tags[idle++] = tag;
+        }
+        uint next = 0, tail = p.d, transient = 0;
+        uint misses = 0, jobs = 0, routes = list;
         for (uint i=0; i<256; ++i) if (counts[i]!=0) {
-            uint slot = touch(p.a*256+i,head);
+            uint slot = slots[i];
+            bool miss = slot==256;
+            if (miss && next<idle) slot = tags[next++]&255u;
+            // Both the fill and MoE kernels consume (4 KiB page << 3) | bank.
+            uint address;
+            if (slot<256) {
+                --tail;
+                put(p.y+tail,(i<<8)|slot);
+                address = (p.z+(slot/8)*p.e)*8+slot%8;
+            } else {
+                address = (transient/8)*p.e*8+transient%8;
+                ++transient;
+            }
             uint at = headers+3*jobs++;
-            put(at,slot&0x7fffffffu);
+            put(at,address);
             put(at+1,routes);
             put(at+2,counts[i]);
             offsets[i] = routes;
             routes += counts[i];
-            if ((slot>>31)!=0) {
+            if (miss) {
                 put(fills+2*misses,i);
-                put(fills+2*misses+1,slot&0x7fffffffu);
+                put(fills+2*misses+1,address);
                 ++misses;
             }
         }
-        put(p.z,head);
-        put(p.b+p.a,invalid!=0 ? 0xffffffffu : misses);
+        for (uint j=0; j<tail; ++j) put(p.y+j,tags[next+j]);
+        put(p.b+p.a,invalid!=0 ? 0xffffffffu : (jobs<<16)|misses);
         command(p.dst,64,misses);
         command(p.dst+3,32,jobs);
         command(p.dst+6,128,jobs);

@@ -3,7 +3,7 @@
 layout(constant_id=0) const uint op = 0;
 layout(constant_id=3) const uint batch = 1;
 #ifdef PREFILL
-const uint tokenStride = 512u<<10;
+const uint tokenStride = 256u<<10;
 #define tokenIndex gl_WorkGroupID.z
 #if defined(MATRIX) && !defined(POSITIONAL)
 #define POSITIONAL

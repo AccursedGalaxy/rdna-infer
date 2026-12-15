@@ -16,7 +16,7 @@ struct Runner : Compute {
     fs::path fixtures;
     std::map<std::tuple<std::string,u32,u32,u32,u32>, VkPipeline> kernels;
     static constexpr u32 token_stride = 16u<<20;
-    static constexpr u32 prefill_stride = 512u<<10;
+    static constexpr u32 prefill_stride = 256u<<10;
     const u32 chunk;
     u32 batch = 1, state_stride = 0;
     float* data;
@@ -63,16 +63,16 @@ struct Runner : Compute {
         return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
 
-    void profile(u32 pass, u32 step, double ms) {
+    void profile(u32 pass, u32 step, double ms, const std::vector<std::string>& names) {
         std::vector<uint64_t> ticks(stamps);
         VK_CHECK(vkGetQueryPoolResults(device,queries,0,stamps,ticks.size()*sizeof(uint64_t),ticks.data(),
                                        sizeof(uint64_t),VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         double totals[StageCount]{};
-        if (!labels.empty()) {
+        if (!names.empty()) {
             if (!pass) return;
             for (u32 j=1; j<stamps; ++j) {
                 require(ticks[j]>=ticks[j-1],"Unordered timestamps");
-                kernel_ms[labels[j]] += (ticks[j]-ticks[j-1])*timestamp_ns*1e-6;
+                kernel_ms[names[j]] += (ticks[j]-ticks[j-1])*timestamp_ns*1e-6;
             }
             return;
         }
@@ -100,6 +100,18 @@ struct Runner : Compute {
     u32 slot_bytes;
     bool speculative;
 
+    static uint64_t free_vram() {
+        auto counter = [](const char* name) {
+            uint64_t bytes;
+            std::ifstream in(fs::path("/sys/class/drm/card1/device")/name);
+            require(bool(in>>bytes),"Missing VRAM telemetry");
+            return bytes;
+        };
+        uint64_t total = counter("mem_info_vram_total"), used = counter("mem_info_vram_used");
+        require(total>=used,"Invalid VRAM telemetry");
+        return total-used;
+    }
+
     void* map(Buffer buf) {
         void* p;
         VK_CHECK(vkMapMemory(device, buf.memory, 0, buf.size, 0, &p));
@@ -121,8 +133,9 @@ struct Runner : Compute {
         // Ten FP32 index tables, one 128-wide key per four KV rows.
         if (depth>short_depth) vector_bytes += (depth/4)*10*128*4 + (16<<20);
         if (chunk) {
-            // GDN, raw key rings and head, pooled keys, expanded KV, layer scratch.
-            vector_bytes = (80u<<20) + (depth/4)*10*128*4 + expanded_layers()*depth*gather_stride*4
+            // GDN state and key rings, pooled keys, one expanded KV layer, token scratch.
+            // The final vocabulary head reuses scratch after all token slices are dead.
+            vector_bytes = (72u<<20) + (depth/4)*10*128*4 + depth*gather_stride*4
                          + ((chunk+3)&~3u)*prefill_stride*4;
             VkPhysicalDeviceProperties props{};
             vkGetPhysicalDeviceProperties(physical,&props);
@@ -139,28 +152,20 @@ struct Runner : Compute {
             // Keep KV in mapped host RAM without resubmitting an imported user pointer.
             history = allocate(size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        }
+        if (with_cache && !chunk) {
             per_bank = 4;
             if (full) {
-                auto counter = [](const char* name) {
-                    uint64_t bytes;
-                    std::ifstream in(fs::path("/sys/class/drm/card1/device")/name);
-                    require(bool(in>>bytes),"Missing VRAM telemetry");
-                    return bytes;
-                };
-                uint64_t total = counter("mem_info_vram_total"), used = counter("mem_info_vram_used");
-                // Leave room for pipeline allocations and desktop activity above the 2048 MiB floor.
+                const uint64_t available = free_vram();
                 const uint64_t reserve = 2560ull<<20;
-                require(total>used+reserve,"Insufficient VRAM");
-                per_bank = std::min<uint64_t>(evict ? 64 : mtp ? 640 : 1024,(total-used-reserve)/(8*slot_bytes));
-                require(per_bank>=(chunk?32u:mtp?5u:1u),"Insufficient expert slots");
+                require(available>reserve,"Insufficient VRAM");
+                per_bank = std::min<uint64_t>(evict ? 64 : mtp ? 640 : 1024,(available-reserve)/(8*slot_bytes));
+                require(per_bank>=(mtp?5u:1u),"Insufficient expert slots");
             }
             for (auto& b : cache)
                 b = allocate(per_bank*slot_bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             std::printf("pool_slots=%u slot_bytes=%u\n",per_bank*8,slot_bytes);
-            if (chunk) std::printf("vectors_bytes=%llu local_buffer_bytes=%llu reserve_target_mib=2560\n",
-                (unsigned long long)vectors.size,
-                (unsigned long long)(vectors.size+weights.size+8ull*per_bank*slot_bytes));
         }
         if (!with_cache) bind_buffers(sizeof(Args));
         VkFenceCreateInfo fi{};
@@ -168,7 +173,6 @@ struct Runner : Compute {
         VK_CHECK(vkCreateFence(device,&fi,nullptr,&completed));
     }
 
-    u32 expanded_layers() const { return depth<=16384 ? 10 : 1; }
     Buffer history{};
     ~Runner() {
         if (queries) vkDestroyQueryPool(device,queries,nullptr);
@@ -335,9 +339,9 @@ struct Slice : Runner {
     u32 recurrent[40]{}, history_at[40]{}, routes[41]{}, selected[41]{};
     u32 pools[41]{}, raw_keys[41]{};
     u32 prompt_rows = 13, gather_at = 0, tiles_at = 0;
-    u32 group_at = 0, expand_rows = 0;
+    u32 group_at = 0;
+    u32 layer_slots[40]{}, layer_page[40]{};
     bool sparse = false;
-    Prefill::Math math = Prefill::Decode;
     bool checkpoint = false;
     u32 cpu_layers = 12;
     fs::path draft_dir;
@@ -422,11 +426,11 @@ struct Slice : Runner {
             u32 pair = (levels[i%16]&255) | ((levels[i/16]&255)<<8);
             data[iq4_pairs+i] = std::bit_cast<float>(pair);
         }
-        // Circular LRU links hold the previous slot, next slot and resident key.
+        // Decode uses circular LRU links. Prefill stores one ordered tag list per layer.
         const u32 slots = 8*per_bank;
         u32 bank_count = layers+speculative;
         table = alloc(256*bank_count);
-        links = alloc(1+3*slots);
+        links = chunk ? 0 : alloc(1+3*slots);
         counts = alloc(layers+(speculative?4:chunk?1:0));
         position = alloc(chunk ? chunk : speculative?9:1);
         if (chunk) group_at = alloc(9+512+3*256+8*chunk);
@@ -441,8 +445,10 @@ struct Slice : Runner {
         params("head_vocab_sizes",heads.head_sizes);
         params("head_offsets",heads.head_offsets);
         if (chunk) inputs = std::make_unique<PromptInputs>(root,chunk);
-        std::fill_n(data+table,256*bank_count,std::bit_cast<float>(UINT32_MAX));
-        data[links] = 0;
+        if (!chunk) {
+            std::fill_n(data+table,256*bank_count,std::bit_cast<float>(UINT32_MAX));
+            data[links] = 0;
+        }
         for (u32 slot=0; slot<slots; ++slot) {
             data[links+1+3*slot] = std::bit_cast<float>((slot+slots-1)%slots);
             data[links+2+3*slot] = std::bit_cast<float>((slot+1)%slots);
@@ -477,6 +483,7 @@ struct Slice : Runner {
             read_file(path,map(banks.back()),4096ull*vocab);
             vkUnmapMemory(device,banks.back().memory);
         }
+        if (chunk) init_prefill_cache();
         bind_buffers(sizeof(Args),history,&cache,banks);
         if (chunk) init_prefill();
         else restore();
@@ -485,6 +492,48 @@ struct Slice : Runner {
     u32 capacity() const { return layers==40 ? depth : 14; }
     u32 output_offset() const { return dense_size+(chunk ? chunk*(4096+2176) : speculative?12288:4096); }
     u32 ring_size() const { return (chunk+6)&~3u; }
+
+    void init_prefill_cache() {
+        // Stripe each layer across eight banks at its native 4 KiB-aligned stride.
+        // Layer 39 only runs eight final routes. It shares the transient slots.
+        // Leave 192 MiB for pipelines and desktop changes above the guard floor.
+        constexpr u32 reserve_mib = 2240;
+        const uint64_t available = free_vram();
+        require(available > (uint64_t(reserve_mib)<<20),"Insufficient VRAM");
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(physical,&props);
+        const uint64_t budget = std::min<uint64_t>(props.limits.maxStorageBufferRange,
+                                                   (available-(uint64_t(reserve_mib)<<20))/8);
+        const uint64_t row = std::accumulate(strides,strides+39,0ull);
+        // A layer may request all 256 experts, even if its persistent slice is full.
+        auto transient = [&](u32 rows) { return std::max(1u,32-rows)*slot_bytes; };
+        require(budget>=transient(0),"Insufficient expert slots");
+        u32 rows = 0;
+        while (rows<32 && (rows+1)*row+transient(rows+1)<=budget) ++rows;
+        uint64_t remaining = budget-rows*row-transient(rows);
+        u32 bytes = transient(rows), resident = 0;
+        for (u32 l=0; l<39; ++l) {
+            u32 n = rows;
+            if (n<32 && remaining>=strides[l]) {
+                ++n;
+                remaining -= strides[l];
+            }
+            layer_page[l] = bytes/4096;
+            layer_slots[l] = n*8;
+            resident += n*8;
+            bytes += n*strides[l];
+            // Low byte is the local slot. Expert 256 denotes an empty slot.
+            for (u32 s=0; s<n*8; ++s) put(table+256*l+s,(256u<<8)|s);
+        }
+        for (auto& b : cache)
+            b = allocate(bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        u32 streaming = 8*transient(rows)/slot_bytes;
+        std::printf("pool_slots=%u resident_slots=%u transient_slots=%u pool_bytes=%llu\n",
+                    resident+streaming,resident,streaming,8ull*bytes);
+        std::printf("vectors_bytes=%llu local_buffer_bytes=%llu reserve_target_mib=%u\n",
+                    (unsigned long long)vectors.size,
+                    (unsigned long long)(vectors.size+weights.size+8ull*bytes),reserve_mib);
+    }
 
     void init_prefill() {
         prompt_rows = 0;
@@ -499,7 +548,7 @@ struct Slice : Runner {
             pools[l] = alloc(depth/4*128);
             raw_keys[l] = alloc((ring_size()+3)*128);
         }
-        gather_at = alloc(expanded_layers()*depth*gather_stride);
+        gather_at = alloc(depth*gather_stride);
         initial = alloc(8192);
         require(initial+((chunk+3)&~3u)*prefill_stride<=vectors.size/4,"Prefill scratch exceeds buffer");
         scratch = cursor;
@@ -848,9 +897,8 @@ struct Slice : Runner {
         if (checkpoint || chunk) mark(Qsa);
         u32 gathered = gather_at ? gather_at : alloc(cells*gather_stride);
         if (chunk) {
-            gathered += (layer/4%expanded_layers())*depth*gather_stride;
-            dispatch("qsa",5,{gathered,0,0,0,0,0,expand_rows,base,depth,position+batch-1},
-                     (((expand_rows ? expand_rows : depth)+7)&~7u)*4);
+            // Rebuild this layer's live prefix before consuming the shared expansion.
+            dispatch("qsa",5,{gathered,0,0,0,0,0,0,base,depth,position+batch-1},((depth+7)&~7u)*4);
         } else launch(5,{gathered,selected[layer]},cells*4);
         if (checkpoint || chunk) mark(Gather);
         u32 out = alloc(4096);
@@ -878,19 +926,19 @@ struct Slice : Runner {
         dispatch("router",0,{ids,logits,table,links,layer,counts},1);
         note("ffn_moe_weights_norm",ids+8,8);
         bool resident = layer>=cpu_layers;
-        bool wide = resident && math==Prefill::Wide;
         if (chunk) {
-            bool paired = resident && index.at(name("ffn_down_exps.weight")).type==21;
-            dispatch("group",0,{group_at,ids,table,links,layer,counts,batch,paired ? 1024u : 2048u,wide},1);
+            dispatch("group",0,{group_at,ids,table+layer*256,layer_page[layer],layer,counts,batch,
+                                layer_slots[layer],strides[layer]/4096},1);
         }
         mark(Router);
         // Profiling isolates the fill. Normal execution overlaps shared projections.
-        dispatch(chunk?"group":"router",1,{chunk?group_at:ids,layer,strides[layer]/16,slot_bytes/16},
+        u32 unit = chunk ? 4096 : slot_bytes;
+        dispatch(chunk?"group":"router",1,{chunk?group_at:ids,layer,strides[layer]/16,unit/16},
                  8*64,0,bool(queries),group_at);
         mark(Dma);
         Args args{};
         args[7] = chunk ? group_at+9+512 : ids+16;
-        args[8] = slot_bytes;
+        args[8] = unit;
         u32 scale = matrix("ffn_gate_inp_shexp",0,x,2048,1,false);
         u32 gate = matrix("ffn_gate_shexp",8,x,2048,512,false);
         u32 up = matrix("ffn_up_shexp",8,x,2048,512);
@@ -1292,9 +1340,10 @@ struct Slice : Runner {
     struct PromptPass {
         std::vector<VkCommandBuffer> buffers;
         std::vector<Stage> marks;
+        std::vector<std::string> names;
     };
 
-    PromptPass record_prefill(u32 count, bool select, bool restore_prefix, bool last, Prefill::Math arithmetic) {
+    PromptPass record_prefill(u32 count, bool select, bool last) {
         PromptPass pass;
         auto flush = [&] {
             finish();
@@ -1303,10 +1352,8 @@ struct Slice : Runner {
         };
         // Keep each submission well under GPU TDR while minimizing vkQueueSubmit overhead.
         const u32 layers_per_submit = count<=256 ? 40 : count<=512 ? 20 : 8;
-        math = arithmetic;
         batch = count;
         sparse = select;
-        expand_rows = restore_prefix || expanded_layers()==1 ? 0 : count;
         dispatch("block",18,{initial,dense_size+chunk*2176},128);
         for (layer=0; layer<40; ++layer) {
             // The final residual write replaces this layer's input in each token slice.
@@ -1321,7 +1368,6 @@ struct Slice : Runner {
                 require(cursor-initial<=prefill_stride,"KV exceeds prefill stride");
                 continue;
             }
-            if (layer==39) expand_rows = 0;
             u32 attn = layer%4==3 ? qsa(x) : gdn(x);
             mark(layer%4==3 ? Qsa : Gdn);
             if (layer==39) {
@@ -1329,7 +1375,6 @@ struct Slice : Runner {
                 residual += offset;
                 attn += offset;
                 inject += offset;
-                math = Prefill::Decode;
                 batch = 1;
             }
             auto [y,scatter] = mixer(residual,attn,inject);
@@ -1345,6 +1390,7 @@ struct Slice : Runner {
         }
         flush();
         pass.marks.assign(stages.begin(),stages.begin()+stamps);
+        if (!labels.empty()) pass.names.assign(labels.begin(),labels.begin()+stamps);
         stamps = 0;
         return pass;
     }
@@ -1364,22 +1410,23 @@ struct Slice : Runner {
         }
         const u32 prefix = prompt_rows;
         require(!options.split || options.split>prefix,"Save position must follow the restored prefix");
-        using Shape = std::tuple<u32,bool,bool,bool,Prefill::Math>;
+        using Shape = std::tuple<u32,bool,bool,bool>;
         std::map<Shape,PromptPass> passes;
         std::vector<std::pair<u32,PromptPass*>> plan;
         for (u32 first=prefix; first<total;) {
             u32 end = std::min(first+chunk,first<options.split ? options.split : total);
             for (u32 i=first+1; i<end; ++i)
                 if (options.math[i]!=options.math[first]) { end=i; break; }
-            Shape key{end-first,end>2048,prefix && first==prefix,end==total,options.math[first]};
+            // The first restored chunk may need to seed a partial four-key ring.
+            Shape key{end-first,end>2048,prefix && first==prefix,end==total};
             auto [it,inserted] = passes.try_emplace(key);
-            if (inserted) it->second = std::apply([&](auto... args) { return record_prefill(args...); },key);
+            if (inserted) it->second = record_prefill(end-first,end>2048,end==total);
             plan.emplace_back(end,&it->second);
             first = end;
             prompt_rows = 0;
         }
 
-        uint64_t fills = 0, dma = 0;
+        uint64_t fills = 0, dma = 0, requests = 0;
         u32 winner = 0, invalid = 0;
         auto gather = [&](u32 first, u32 end) {
             auto start = Clock::now();
@@ -1390,6 +1437,7 @@ struct Slice : Runner {
         for (size_t step=0; step<plan.size(); ++step) {
             auto [end,pass] = plan[step];
             auto start = Clock::now();
+            require(free_vram()>=(2048ull<<20),"Prefill VRAM reserve below 2048 MiB");
             u32 first = step ? plan[step-1].first : prefix;
             double read_ms = pending.valid() ? pending.get() : gather(first,end);
             put(counts+39,0);
@@ -1406,18 +1454,25 @@ struct Slice : Runner {
                 cmd = buffer;
                 submit();
             }
-            u32 missed[41];
-            std::memcpy(missed,data+counts,sizeof missed);
-            if (missed[40]) {
-                std::printf("chunk_start=%u non_finite=%u\n",first,missed[40]);
+            u32 stats[41];
+            std::memcpy(stats,data+counts,sizeof stats);
+            if (stats[40]) {
+                std::printf("chunk_start=%u non_finite=%u\n",first,stats[40]);
                 exact = false;
                 return;
             }
+            u32 jobs = 0, missed = 0;
+            uint64_t transferred = 0;
             for (u32 l=0; l<40; ++l) {
-                require(missed[l]<=256,"Invalid prefill routing or nonfinite activation");
-                fills += missed[l];
-                dma += missed[l]*strides[l];
+                u32 active = stats[l]>>16, misses = stats[l]&65535;
+                require(active<=256 && misses<=active,"Invalid prefill routing or nonfinite activation");
+                jobs += active;
+                missed += misses;
+                transferred += uint64_t(misses)*strides[l];
             }
+            requests += jobs;
+            fills += missed;
+            dma += transferred;
             if (end==total) {
                 winner = bits(winner_at+1);
                 invalid = bits(winner_at+2);
@@ -1426,10 +1481,11 @@ struct Slice : Runner {
             double wall = elapsed(start);
             ms += wall;
             if (queries) {
-                if (!detail) std::printf("chunk_start=%u slab_read_ms=%.6f submits=%zu\n",first,read_ms,pass->buffers.size());
+                std::printf("chunk_start=%u slab_read_ms=%.6f submits=%zu expert_jobs=%u misses=%u dma_bytes=%llu\n",
+                            first,read_ms,pass->buffers.size(),jobs,missed,(unsigned long long)transferred);
                 stamps = pass->marks.size();
                 std::copy(pass->marks.begin(),pass->marks.end(),stages.begin());
-                profile(step,first,wall);
+                profile(step,first,wall,pass->names);
             }
             if (end==options.split && exact) {
                 auto save_start = Clock::now();
@@ -1451,9 +1507,10 @@ struct Slice : Runner {
         }
         std::printf("chunk=%u prompt_tokens=%u restored_tokens=%u saved_tokens=%u prefill_tokens=%u "
                     "prefill_ms=%.6f prefill_tok_s=%.4f ttft_ms=%.6f load_ms=%.6f save_ms=%.6f "
-                    "winner=%u non_finite=%u misses=%llu dma_bytes=%llu\n",
+                    "winner=%u non_finite=%u misses=%llu dma_bytes=%llu expert_jobs=%llu\n",
                     chunk,total,prefix,options.split,total-prefix,ms,1000*(total-prefix)/ms,load_ms+ms,
-                    load_ms,save_ms,winner,invalid,(unsigned long long)fills,(unsigned long long)dma);
+                    load_ms,save_ms,winner,invalid,(unsigned long long)fills,(unsigned long long)dma,
+                    (unsigned long long)requests);
     }
 
     struct Round {
@@ -1644,7 +1701,7 @@ struct Slice : Runner {
                 std::printf("pass=%u step=%u token=%u expected=%u non_finite=%u ms=%.6f "
                             "misses=%u dma_bytes=%u requested=%u stalled=%u\n",
                             pass,i,winner,expected[i],invalid,ms,misses,bytes,requested,stalled);
-                if (queries) profile(pass,i,ms);
+                if (queries) profile(pass,i,ms,labels);
                 std::fflush(stdout);
                 if (!timing && i==0) {
                     if (checkpoint) verify_checkpoint();
