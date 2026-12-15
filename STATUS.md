@@ -1,7 +1,7 @@
 # Status: `rdna-infer`
 
-- state: Phase 1a passed on the RX 6800 XT at decode position 13. Both Swift captures matched across 254 files. The live layer 0 and 37 expert checks matched all 47,104 FP32 values per bank.
-- summary: Layers 0 through 3 matched 2,233,927 FP32 values, all 32 route ranks, 14 selected rows and 15,232 KV bytes. The independent Q6_K head matched all 248,320 logits from Swift's captured `result_norm`. Validation errors and nonfinite counts were zero.
-- timing: Five processes replayed one position with validation enabled. Median wall time was 260.97 ms for four layers with 32 cold misses and 27.25 MiB transferred. The range was 169.11 to 341.62 ms. See `runs/phase1a/REPORT.md` for telemetry, ACO and commands.
-- next: Phase 1b. Extend the schedule to 40 layers and verify logits from the engine's own final mixer. Test cache reuse, eviction, 128K and 256K host KV, and MTP-4 before comparing end-to-end throughput.
+- state: Phase 1b matched Swift on the RX 6800 XT for 32 greedy steps from a 13-token checkpoint. The 40-layer engine computed its own final mixer. All 7,946,240 raw FP32 logits matched, including under forced eviction. Validation errors and nonfinite counts were zero. The four-layer regression passed.
+- timing: Three unvalidated runs averaged 24.43 tok/s (40.93 ms) starting empty and 57.40 tok/s (17.42 ms) repeating the same sequence with 100% cache hits. Timed runs left at least 4,850 MiB free. The warm mean missed the 58.8 tok/s target. See `runs/phase1b/REPORT.md` for the timings, hashes and commands.
+- depth: An isolated test with repeated Q8 rows took 53.95 ms across ten histories at 256K. Selection took 43.53 ms. Full-model long-context parity remains untested.
+- next: Reduce router waits and cold import costs, parallelize pool selection and verify real deep checkpoints. Test MTP-4 rollback and matched cold and edited 16K requests before claiming 2×.
 - hooks: `.githooks/commit-msg`
