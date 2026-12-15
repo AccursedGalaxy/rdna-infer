@@ -7,36 +7,52 @@ vec4 values(uint at) {
     return vec4(v[at], v[at+1], v[at+2], v[at+3]);
 }
 
+layout(binding=3, std430) readonly buffer Experts { uint words[]; } pool[8];
+uint bank;
+uint payload(uint at) {
+    return op==112 ? pool[bank].words[at] : w[at];
+}
+
 uint scale6(uint base, uint group, uint kind) {
     uint at = base/4+1;
-    uint a = w[at+kind] >> (8*(group%4));
+    uint a = payload(at+kind) >> (8*(group%4));
     if (group < 4) return a & 63;
-    return (((a >> 6)&3) << 4) | ((w[at+2] >> (8*(group%4)+4*kind)) & 15);
+    return (((a >> 6)&3) << 4) | ((payload(at+2) >> (8*(group%4)+4*kind)) & 15);
 }
 
 float q4k(uint row, uint lane) {
     uint side = (lane/8)%2;
     uint start = 4*(2*(lane%4) + (lane/4)%2);
+    uint src = p.x, weights = p.y;
+    if (op==112) {
+        uint rank = row/p.b;
+        uint slot = floatBitsToUint(v[p.d+rank])&0x7fffffffu;
+        bank = slot%8;
+        weights += (slot/8)*p.e;
+        row %= p.b;
+        if (columns==512) src += rank*512;
+    }
     float acc = 0;
     for (uint b = lane/16; b < columns/256; b += gl_WorkGroupSize.x/16) {
-        uint base = p.y + 144*(row*(columns/256) + b);
+        uint base = weights + 144*(row*(columns/256) + b);
         float sum = 0, offset = 0;
         for (int i = 3; i >= 0; --i) {
             uint g = side*2 + uint(i%2) + 4*uint(i/2);
             float part = 0;
-            uint word = w[(base+16+32*(g/2)+start)/4];
+            uint word = payload((base+16+32*(g/2)+start)/4);
             for (int k = 3; k >= 0; --k) {
                 uint q = (word >> (8*k+4*(g%2))) & 15;
-                part = fma(v[p.x+256*b+32*g+start+k], float(q), part);
+                part = fma(v[src+256*b+32*g+start+k], float(q), part);
             }
             sum = fma(part, float(scale6(base,g,0)), sum);
         }
         for (int k = 3; k >= 0; --k)
             for (int i = 3; i >= 0; --i) {
                 uint g = side*2 + uint(i%2) + 4*uint(i/2);
-                offset = fma(v[p.x+256*b+32*g+start+k], float(scale6(base,g,1)), offset);
+                offset = fma(v[src+256*b+32*g+start+k], float(scale6(base,g,1)), offset);
             }
-        acc = fma(fp16(base), sum, fma(-fp16(base+2), offset, acc));
+        vec2 dm = unpackHalf2x16(payload(base/4));
+        acc = fma(dm.x, sum, fma(-dm.y, offset, acc));
     }
     return acc;
 }
@@ -76,14 +92,14 @@ float q5_float(uint row, uint lane) {
 float q5k(uint row, uint lane) {
     float acc = 0;
     for (uint i = lane; i < columns/16; i += gl_WorkGroupSize.x) {
-        uint base = p.y + 176*(row*(columns/256) + i/16);
+        uint base = p.y + (op==113?144:176)*(row*(columns/256) + i/16);
         uint g = (i/2)%8, at = p.x + 9*(i/2);
         vec2 ds = unpackHalf2x16(floatBitsToUint(v[at]));
         int sum = 0;
         for (uint j = 0; j < 4; ++j) {
             uint k = j + 4*(i%2);
-            uint lo = w[(base+48)/4 + 8*(g/2) + k] >> (4*(g%2));
-            uint hi = w[(base+16)/4 + k] >> g;
+            uint lo = w[(base+(op==113?16:48))/4 + 8*(g/2) + k] >> (4*(g%2));
+            uint hi = op==113 ? 0 : w[(base+16)/4 + k] >> g;
             int word = int((lo & 0x0f0f0f0fu) | ((hi & 0x01010101u) << 4));
             sum += dotPacked4x8EXT(word,floatBitsToInt(v[at+1+k]));
         }
@@ -139,8 +155,8 @@ float iq4(uint row, uint lane) {
 void main() {
     uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
     float sum = 0;
-    if (op == 12) sum = q4k(row,lane);
-    else if (op == 13) sum = gl_WorkGroupSize.x==64 ? q5_float(row,lane) : q5k(row,lane);
+    if (op == 12 || op==112) sum = q4k(row,lane);
+    else if (op == 13 || op==113) sum = op==13 && gl_WorkGroupSize.x==64 ? q5_float(row,lane) : q5k(row,lane);
     else if (op == 23) sum = iq4(row,lane);
     else if (op == 8) {
         for (uint k = 8*lane; k < columns; k += 8*gl_WorkGroupSize.x) {

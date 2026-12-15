@@ -8,7 +8,12 @@ void main() {
     uint start = p.x + row*p.b;
     float sum = 0;
     vec4 values;
-    if (gl_WorkGroupSize.x == 512) {
+    if (op==4) {
+        for (uint j=0; j<16; ++j) {
+            float a = v[start+i+512*j];
+            sum += a*a;
+        }
+    } else if (gl_WorkGroupSize.x == 512) {
         float x0 = v[start+i], x1 = v[start+i+512];
         float x2 = v[start+i+1024], x3 = v[start+i+1536];
         values = vec4(x0,x1,x2,x3);
@@ -38,9 +43,9 @@ void main() {
     float eps = op == 1 ? 1e-6/128.0 : 1e-6;
     float factor = inversesqrt(fma(sum,1.0/float(p.a),eps));
     uint width = gl_WorkGroupSize.x==512 ? 2048 : gl_WorkGroupSize.x;
-    for (uint t=0; t<(gl_WorkGroupSize.x==512 ? 4 : 1); ++t) {
+    for (uint t=0; t<(op==4 ? 16 : gl_WorkGroupSize.x==512 ? 4 : 1); ++t) {
         uint j = i+512*t;
-        precise float a = (gl_WorkGroupSize.x==512 ? values[t] : v[start+j])*factor;
+        precise float a = (gl_WorkGroupSize.x==512 && op!=4 ? values[t] : v[start+j])*factor;
         if (op == 1) a *= uintBitsToFloat(0x3db504f3u);
         else a *= uintBitsToFloat(w[p.y/4 + row*p.c + j]);
         if (op == 2) a *= sigmoid(v[p.z+row*width+j]);

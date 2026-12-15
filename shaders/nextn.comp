@@ -1,0 +1,16 @@
+#version 460
+#include "slice.glsl"
+layout(local_size_x=64) in;
+layout(binding=4,std430) readonly buffer Source { uint words[]; } banks[42];
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (op==0) {
+        uint id = min(floatBitsToUint(v[p.x]),248319u);
+        uint word = banks[41].words[id*1024+i/2];
+        v[p.dst+i] = uintBitsToFloat((word >> (16*(i%2)))<<16);
+    } else if (op==1) {
+        uint stream = i/4096, j = i%4096;
+        v[p.dst+i] = j<2048 ? v[p.x+j] : v[p.y+2048*stream+j-2048];
+    }
+}

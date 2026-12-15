@@ -58,7 +58,7 @@ add_custom_command(TARGET vk_slice POST_BUILD
             ${CMAKE_CURRENT_BINARY_DIR}/rdna-infer VERBATIM)
 target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-foreach(kernel projection dense block norm router routed qsa)
+foreach(kernel projection dense block norm router routed qsa nextn)
     set(spv ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv)
     add_custom_command(OUTPUT ${spv}
         COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${kernel}.comp -o ${spv}
