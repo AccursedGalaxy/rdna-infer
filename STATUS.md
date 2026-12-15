@@ -1,6 +1,6 @@
 # Status: `rdna-infer`
 
-- state: Initialized standalone C++20 bare-metal Vulkan inference repo targeting consumer AMD GPUs (starting with RX 6800 XT / `gfx1030` and Qwen4-35B-A3B MoE). Live zero-copy `VK_EXT_external_memory_host` DMA probe verified at 27.28 GB/s sustained (`0.252 ms` for 4 MiB warm expert miss, `5.093 ms` for 130 MiB).
-- summary: Bare-metal, zero-`ggml` Vulkan inference engine built for consumer AMD GPUs (RDNA 2/3/4 and handhelds) using GPU-native packed weights, per-expert VRAM LRU caching, zero-copy host DMA, and ACO-tuned SPIR-V kernels.
-- next: Phase 0 + Kill-Switch 1 & 2 — build the offline GGUF-to-packed-slab converter for one real 4-layer Qwen4 group (3 GDN + 1 QSA), capture reference activations/logits from the pinned Swift build, and prove GPU-vs-reference expert parity + async `QF 1` compute/DMA overlap under the 17.01 ms decode budget.
+- state: Phase 0 expert probes passed on the RX 6800 XT with RADV 26.2.5. Layer 0 (IQ2_XXS and IQ3_S) and layer 37 (IQ3_XXS) round-tripped exactly. The Wave32 kernel matched all 57,344 FP32 fixture values with zero validation errors, nonfinite values or register spills.
+- summary: Two QF 1 queues overlapped imported host copies with expert compute. The 40-layer trace replay averaged 7.49 ms warm and 9.46 ms from an empty cache. The slower first cold step took 16.74 ms against a 17.01 ms budget. The replay reuses layer 37 with known routes and a fixed input. Full decode speed remains unmeasured. Local evidence lives in `runs/phase0/REPORT.md`.
+- next: Capture Swift activations and logits at the pinned CPU and GPU placements. Check the weighted expert sum and downstream logits, then measure late routing with real history traffic before committing to the four-layer slice.
 - hooks: `.githooks/commit-msg`
