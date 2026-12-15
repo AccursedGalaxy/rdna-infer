@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
     Slab slab(argv[1]);
     require(slab.h.layer == 37, "Replay needs the IQ3_XXS bank");
     Fixture fixture(slab, argv[1]);
-    Gpu gpu(slab, fixture, 40);
+    Gpu gpu(slab, fixture.input, 40);
     gpu.parity(slab, fixture);
     Replay replay(gpu, slab, fixture);
     Errors diff;

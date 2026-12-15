@@ -33,7 +33,7 @@ add_custom_command(OUTPUT ${SHADER}
     DEPENDS shaders/iq3_xxs_matvec.comp VERBATIM)
 add_custom_target(expert_shader DEPENDS ${SHADER})
 
-foreach(probe vk_expert_parity vk_async_overlap_probe)
+foreach(probe vk_expert_parity vk_async_overlap_probe vk_expert_bridge)
     add_executable(${probe} probes/${probe}.cpp)
     target_compile_definitions(${probe} PRIVATE EXPERT_SPV="${SHADER}")
     target_link_libraries(${probe} PRIVATE Vulkan::Vulkan)

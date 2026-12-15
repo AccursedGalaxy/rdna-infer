@@ -4,13 +4,15 @@
 // One Wave32 per row, eight adjacent weights per lane in each 256-value block.
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint format_id = 18;
-layout(constant_id = 1) const bool down = false;
+layout(constant_id = 1) const uint pass_id = 0;
+const bool down = pass_id == 1;
 layout(set = 0, binding = 0, std430) readonly buffer Slab { uint w[]; };
 layout(set = 0, binding = 1, std430) buffer Vectors { float v[]; };
 layout(push_constant) uniform Jobs {
     uint gate[8];  // Absolute word offsets, optionally in the incoming DMA slots.
     uint resident[8];
     uint output_base;
+    float weights[8];
 } pc;
 
 uint octet(uint word, uint at) {
@@ -78,6 +80,18 @@ float swiglu(float gate, float up) {
 }
 
 void main() {
+    if (pass_id == 2) {
+        uint i = gl_GlobalInvocationID.x;
+        uint dst = pc.output_base + 8 * 3584;
+        precise float sum = 0.0;
+        for (uint r = 0; r < 8; ++r) {
+            precise float term = v[pc.output_base + r * 3584 + 1536 + i] * pc.weights[r];
+            v[dst + r * 2048 + i] = term;
+            sum = r == 0 ? term : sum + term;
+        }
+        v[dst + 8 * 2048 + i] = sum;
+        return;
+    }
     uint row = gl_WorkGroupID.x;
     uint id = gl_WorkGroupID.y;
     uint y = pc.output_base + id * 3584;

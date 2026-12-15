@@ -9,7 +9,9 @@
 
 struct Jobs {
     u32 gate[8], resident[8], output_base;
+    std::array<float, 8> weights;
 };
+static_assert(sizeof(Jobs) == 100);
 
 struct Buffer {
     VkBuffer handle;
@@ -29,7 +31,7 @@ struct Gpu {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline[2];
+    VkPipeline pipeline[3]{};
     Buffer host, weights, vectors, readback;
     VkCommandBuffer download;
     const Output* mapped;
@@ -224,7 +226,7 @@ struct Gpu {
         VK_CHECK(vkQueueWaitIdle(compute));
     }
 
-    void pipelines(const Header& h) {
+    void pipelines(const Header& h, bool routed) {
         VkDescriptorSetLayoutBinding bindings[2]{};
         for (u32 i = 0; i < 2; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -276,8 +278,8 @@ struct Gpu {
         wave.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
         wave.requiredSubgroupSize = 32;
         VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}};
-        for (u32 down = 0; down < 2; ++down) {
-            u32 constants[] = {h.plane[2 * down].type, down};
+        for (u32 pass = 0; pass < (routed ? 3u : 2u); ++pass) {
+            u32 constants[] = {h.plane[pass == 1 ? 2 : 0].type, pass};
             VkSpecializationInfo spec{2, entries, sizeof constants, constants};
             VkComputePipelineCreateInfo ci{};
             ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -288,31 +290,33 @@ struct Gpu {
             ci.stage.module = module;
             ci.stage.pName = "main";
             ci.stage.pSpecializationInfo = &spec;
-            VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline[down]));
+            VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline[pass]));
         }
         vkDestroyShaderModule(device, module, nullptr);
     }
 
-    Gpu(const Slab& slab, const Fixture& fixture, u32 layers) {
+    Gpu(const Slab& slab, const std::array<float, input_size>& input, u32 layers, bool routed = false) {
+        require(!routed || layers == 1, "Routed probe expects one layer");
         init();
         constexpr auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         constexpr auto visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         host = allocate(slab.bytes + slot_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, slab.data.get());
         weights = allocate(slab.bytes + 16 * slot_size,
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local);
-        vectors = allocate((input_size + layers * 8 * output_size) * sizeof(float),
+        const auto results = layers * 8 * sizeof(Output) + (routed ? 9 * input_size * sizeof(float) : 0);
+        vectors = allocate(sizeof input + results,
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, local);
-        readback = allocate(layers * 8 * sizeof(Output), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        readback = allocate(results, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                             visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         void* ptr;
         VK_CHECK(vkMapMemory(device, readback.memory, 0, readback.size, 0, &ptr));
         mapped = static_cast<const Output*>(ptr);
-        pipelines(slab.h);
+        pipelines(slab.h, routed);
         auto cmd = begin();
         VkBufferCopy region{0, 0, slab.bytes};
         vkCmdCopyBuffer(cmd, host.handle, weights.handle, 1, &region);
-        vkCmdUpdateBuffer(cmd, vectors.handle, 0, sizeof fixture.input, fixture.input.data());
+        vkCmdUpdateBuffer(cmd, vectors.handle, 0, sizeof input, input.data());
         barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         VK_CHECK(vkEndCommandBuffer(cmd));
@@ -322,7 +326,7 @@ struct Gpu {
         download = begin();
         barrier(download, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        region = {sizeof fixture.input, 0, readback.size};
+        region = {sizeof input, 0, readback.size};
         vkCmdCopyBuffer(download, vectors.handle, readback.handle, 1, &region);
         barrier(download, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -346,6 +350,12 @@ struct Gpu {
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline[1]);
         vkCmdDispatch(cmd, 2048, 8, 1);
+        if (pipeline[2]) {
+            barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline[2]);
+            vkCmdDispatch(cmd, input_size / 32, 1, 1);
+        }
         if (queries)
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, index + 1);
         VK_CHECK(vkEndCommandBuffer(cmd));
