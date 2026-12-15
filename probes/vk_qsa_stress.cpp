@@ -9,7 +9,7 @@ constexpr auto coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPER
 constexpr u32 picked = 2048, limit = 262144, max_pools = limit/4;
 constexpr u32 query = 0, index_query = 4096, keys = index_query+512;
 constexpr u32 scores = keys+max_pools*128, rows = scores+max_pools;
-constexpr u32 gather = rows+picked, output = gather+picked*1024;
+constexpr u32 gather = rows+picked, output = gather+picked*2*(8*12+128);
 constexpr u32 scratch = output+4096, end = scratch+4096;
 
 struct Stress : Compute {

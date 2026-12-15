@@ -8,6 +8,7 @@
 
 namespace fs = std::filesystem;
 constexpr u32 vocab = 248320;
+constexpr u32 gather_stride = 2*(8*12+128);
 constexpr auto coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 using Args = std::array<u32, 12>;
 
@@ -457,7 +458,7 @@ struct Slice : Runner {
             }
         }
         if (depth>short_depth) {
-            gather_at = alloc(std::min(depth,2051u)*1024);
+            gather_at = alloc(std::min(depth,2051u)*gather_stride);
             tiles_at = alloc(65*4128);
         }
         scratch = cursor;
@@ -642,29 +643,39 @@ struct Slice : Runner {
         u32 val = matrix("attn_v",30,x,2048,512,false);
         u32 raw = matrix("indexer.k_proj",30,x,2048,128);
         note("indexer_k_raw",raw,128);
+        // The raw-key update also synchronizes the independent head norms.
+        u32 q = 0;
+        if (!kv_only) {
+            note("Qcur_full",full,8192);
+            note("Kcur",k,512);
+            q = norm(full,weight("attn_q_norm.weight"),256,16,512,0,0,0,false);
+            iq = norm(iq,weight("indexer.q_norm.weight"),128,4,128,0,0,0,false);
+        }
+        k = norm(k,weight("attn_k_norm.weight"),256,2,256,0,0,0,false);
         u32 tail = raw_keys[layer];
         if (layers==40 && prompt_rows%4)
             launch(9,{tail+(speculative?12*128:0),tail+(speculative?depth:4)*128,1,0,0,0,prompt_rows+1},
                    2*(prompt_rows%4),0,false);
         launch(9,{tail,raw,2},2);
+        if (!kv_only) {
+            q = apply(0,4096,q,256,0,false);
+            iq = apply(0,512,iq,128,0,false);
+        }
+        k = apply(0,512,k,256,0,layers!=40);
         if (layers==40) {
             u32 mean = apply(8,128,tail,0);
             u32 normalized = norm(mean,weight("indexer.k_norm.weight"),128,1,128,0);
             u32 rotated = alloc(128);
             launch(0,{rotated,normalized,0,0,128,
                       std::bit_cast<u32>(std::pow(1e7f,-2.0f/64))},2,3);
-            launch(9,{pools[layer],rotated,3},2,0,false);
+            launch(9,{pools[layer],rotated,3},2);
         }
         if (kv_only) {
-            k = norm(k,weight("attn_k_norm.weight"),256,2,256,0);
-            k = apply(0,512,k,256);
             k = apply(1,512,k,256,0,false);
             val = apply(1,512,val,64);
             launch(4,{0,k,val},1);
             return 0;
         }
-        iq = norm(iq,weight("indexer.q_norm.weight"),128,4,128,0);
-        iq = apply(0,512,iq,128);
         note("indexer_q",iq,512);
         u32 scores = alloc(capacity()/4);
         if (checkpoint) mark(Qsa);
@@ -677,13 +688,6 @@ struct Slice : Runner {
         if (depth>2048) select_rows(scores,depth/4);
         else launch(3,{selected[layer],scores},1,0,false);
         if (checkpoint) mark(Select);
-        note("Qcur_full",full,8192);
-        // Synchronize once per independent set of norms, rotations and transforms.
-        u32 q = norm(full,weight("attn_q_norm.weight"),256,16,512,0,0,0,false);
-        note("Kcur",k,512);
-        k = norm(k,weight("attn_k_norm.weight"),256,2,256,0);
-        q = apply(0,4096,q,256,0,false);
-        k = apply(0,512,k,256);
         note("Qcur",q,4096);
         note("Kcur",k,512,true);
         note("Vcur",val,512);
@@ -693,7 +697,7 @@ struct Slice : Runner {
         val = apply(1,512,val,64);
         launch(4,{0,k,val},1);
         if (checkpoint) mark(Qsa);
-        u32 gathered = gather_at ? gather_at : alloc(cells*1024);
+        u32 gathered = gather_at ? gather_at : alloc(cells*gather_stride);
         launch(5,{gathered,selected[layer]},cells*4);
         if (checkpoint) mark(Gather);
         u32 out = alloc(4096);

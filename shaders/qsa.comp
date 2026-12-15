@@ -3,6 +3,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_quad : require
 #define POSITIONAL
 #include "slice.glsl"
 layout(local_size_x=64) in;
@@ -39,6 +40,21 @@ vec4 load4(uint at) {
     return vec4(v[at],v[at+1],v[at+2],v[at+3]);
 }
 
+// Two heads, each with eight padded Q8 key blocks and 256 half values.
+const uint headStride = 224, cellStride = 2*headStride;
+uvec2 pack4(f16vec4 x) {
+    return uvec2(packFloat2x16(x.xy),packFloat2x16(x.zw));
+}
+
+f16vec4 unpack4(uvec2 x) {
+    return f16vec4(unpackFloat2x16(x.x),unpackFloat2x16(x.y));
+}
+
+f16vec4 load_value(uint base, uint cell) {
+    uint at = base+cellStride*cell;
+    return unpack4(floatBitsToUint(vec2(v[at],v[at+1])));
+}
+
 // Each stripe owns four columns of a 32-column tile.
 // The partially filled pool starts after the padded selection.
 void attention(uint head, uint lane) {
@@ -49,7 +65,7 @@ void attention(uint head, uint lane) {
     head /= slices;
     uint block = lane%8, stripe = lane/8;
     uint q = p.x + head*256 + block*32;
-    uint base = p.y + (head/8)*256;
+    uint base = p.y + (head/8)*headStride;
     float peak = 0;
     for (uint j=0; j<32; ++j) peak = max(peak,abs(v[q+j]));
     float d = peak*(0.0625/127.0);
@@ -77,7 +93,7 @@ void attention(uint head, uint lane) {
         float logits[4];
         for (uint c=0; c<4; ++c) {
             uint r = first + stripe + 8*c;
-            uint at = base + min(r,end-1)*1024 + block*32;
+            uint at = base + min(r,end-1)*cellStride + block*12;
             int acc = 0;
             for (uint j=0; j<8; ++j)
                 acc += dotPacked4x8EXT(packed[j],floatBitsToInt(v[at+j]));
@@ -99,11 +115,11 @@ void attention(uint head, uint lane) {
         denom = fma(l,add,prev);
         high = m;
         for (uint j=0; j<8/slices; ++j) {
-            uint at = base+512+4*(8*(start+j)+block);
-            f16vec4 x = f16vec4(load4(at+1024*min(first+stripe,end-1)));
-            f16vec4 y = f16vec4(load4(at+1024*min(first+stripe+8,end-1)));
-            f16vec4 u = f16vec4(load4(at+1024*min(first+stripe+16,end-1)));
-            f16vec4 t4 = f16vec4(load4(at+1024*min(first+stripe+24,end-1)));
+            uint at = base+96+2*(8*(start+j)+block);
+            f16vec4 x = load_value(at,min(first+stripe,end-1));
+            f16vec4 y = load_value(at,min(first+stripe+8,end-1));
+            f16vec4 u = load_value(at,min(first+stripe+16,end-1));
+            f16vec4 t4 = load_value(at,min(first+stripe+24,end-1));
             precise f16vec4 z = fma(f16vec4(b),y,float16_t(a)*x);
             z = fma(f16vec4(c),u,z);
             z = fma(f16vec4(d),t4,z)*float16_t(scale);
@@ -190,8 +206,13 @@ void main() {
         if (pool>=(p.f==0 ? p.a : pools)) return;
         precise float s = 0;
         [[dont_unroll]] for (uint base=0; base<128; base+=16) {
+            // Each quad loads one contiguous cache line for all four heads.
+            uvec2 keys = pack4(f16vec4(load4(p.y+pool*128+base+4*head)));
+            uvec2 stripe[4] = {subgroupQuadBroadcast(keys,0),subgroupQuadBroadcast(keys,1),
+                               subgroupQuadBroadcast(keys,2),subgroupQuadBroadcast(keys,3)};
+            [[unroll]]
             for (uint t=0; t<16; t+=4) {
-                f16vec4 k = f16vec4(load4(p.y+pool*128+base+t));
+                f16vec4 k = unpack4(stripe[t/4]);
                 f16vec4 q = f16vec4(load4(p.x+head*128+base+t));
                 precise float16_t pair = k.w*q.w + k.z*q.z;
                 s += float(fma(k.x,q.x,fma(k.y,q.y,pair)));
@@ -226,13 +247,19 @@ void main() {
         uint word = (addr+2)/4+lane8;
         uint packed = kv[word];
         if ((addr&2)==0) packed = (packed>>16) | (kv[word+1]<<16);
-        uint dst = p.dst+cell*1024+kind*512+head*256+block*32;
+        uint dst = p.dst+cell*cellStride+head*headStride;
         if (kind==0) {
+            dst += block*12;
             v[dst+lane8] = uintBitsToFloat(packed);
             if (lane8==0) v[dst+8] = d;
         } else {
+            vec4 value;
             for (int k=0; k<4; ++k)
-                v[dst+4*lane8+k] = float(bitfieldExtract(int(packed),8*k,8))*d;
+                value[k] = float(bitfieldExtract(int(packed),8*k,8))*d;
+            uvec2 pair = pack4(f16vec4(value));
+            dst += 96+block*16+2*lane8;
+            v[dst] = uintBitsToFloat(pair.x);
+            v[dst+1] = uintBitsToFloat(pair.y);
         }
     } else if (op == 6 || op == 10) {
         attention(row,lane);
