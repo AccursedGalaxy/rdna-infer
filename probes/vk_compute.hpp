@@ -120,6 +120,7 @@ struct Compute {
         VkPhysicalDeviceVulkan12Features features12{};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.timelineSemaphore = VK_TRUE;
+        features12.shaderFloat16 = VK_TRUE;
         features12.pNext = &features13;
         VkPhysicalDeviceFeatures features{};
         features.shaderFloat64 = VK_TRUE;

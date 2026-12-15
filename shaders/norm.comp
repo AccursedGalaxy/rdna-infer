@@ -1,0 +1,36 @@
+#version 460
+#include "slice.glsl"
+layout(local_size_x=512) in;
+shared float partials[8];
+
+void main() {
+    uint i = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
+    uint start = p.x + row*p.b;
+    float sum = 0;
+    if (p.a == 2048) {
+        float x0 = v[start+i], x1 = v[start+i+512];
+        float x2 = v[start+i+1024], x3 = v[start+i+1536];
+        sum = fma(x3,x3,fma(x2,x2,fma(x0,x0,x1*x1)));
+    } else if (i < p.a) {
+        float a = v[start+i];
+        sum = a*a;
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0) partials[gl_SubgroupID] = sum;
+    barrier();
+    uint lane = gl_SubgroupInvocationID;
+    if (p.a <= 256) {
+        precise float total = partials[0] + partials[1];
+        if (p.a == 256) total = (total + partials[2]) + partials[3];
+        sum = total;
+    } else sum = subgroupAdd(lane < 8 ? partials[lane] : 0.0);
+    float eps = op == 1 ? 1e-6/128.0 : 1e-6;
+    float factor = inversesqrt(fma(sum,1.0/float(p.a),eps));
+    for (uint j = i; j < p.a; j += 512) {
+        precise float a = v[start+j]*factor;
+        if (op == 1) a *= uintBitsToFloat(0x3db504f3u);
+        else a *= uintBitsToFloat(w[p.y/4 + row*p.c + j]);
+        if (op == 2) a *= sigmoid(v[p.z+row*p.a+j]);
+        v[p.dst+row*p.a+j] = a;
+    }
+}

@@ -1,0 +1,113 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#define MATRIX
+#include "slice.glsl"
+
+vec4 values(uint at) {
+    return vec4(v[at], v[at+1], v[at+2], v[at+3]);
+}
+
+uint scale6(uint base, uint group, uint kind) {
+    uint a = byte_at(base + 4 + 4*kind + group%4);
+    if (group < 4) return a & 63;
+    return ((a >> 6) << 4) | ((byte_at(base+8+group) >> (4*kind)) & 15);
+}
+
+float q4k(uint row, uint lane) {
+    uint side = (lane/8)%2;
+    uint start = 4*(2*(lane%4) + (lane/4)%2);
+    float acc = 0;
+    for (uint b = lane/16; b < p.a/256; b += gl_WorkGroupSize.x/16) {
+        uint base = p.y + 144*(row*(p.a/256) + b);
+        float sum = 0, offset = 0;
+        for (int i = 3; i >= 0; --i) {
+            uint g = side*2 + uint(i%2) + 4*uint(i/2);
+            float part = 0;
+            for (int k = 3; k >= 0; --k) {
+                uint q = (byte_at(base+16+32*(g/2)+start+k) >> (4*(g%2))) & 15;
+                part = fma(v[p.x+256*b+32*g+start+k], float(q), part);
+            }
+            sum = fma(part, float(scale6(base,g,0)), sum);
+        }
+        for (int k = 3; k >= 0; --k)
+            for (int i = 3; i >= 0; --i) {
+                uint g = side*2 + uint(i%2) + 4*uint(i/2);
+                offset = fma(v[p.x+256*b+32*g+start+k], float(scale6(base,g,1)), offset);
+            }
+        acc = fma(fp16(base), sum, fma(-fp16(base+2), offset, acc));
+    }
+    return acc;
+}
+
+// Q5_K uses two 16-value partials per Q8_1 activation block.
+float q5k(uint row, uint lane) {
+    float acc = 0;
+    for (uint i = lane; i < p.a/16; i += gl_WorkGroupSize.x) {
+        uint base = p.y + 176*(row*(p.a/256) + i/16);
+        uint g = (i/2)%8, at = p.x + 9*(i/2);
+        vec2 ds = unpackHalf2x16(floatBitsToUint(v[at]));
+        int sum = 0;
+        for (uint j = 0; j < 4; ++j) {
+            uint k = j + 4*(i%2);
+            uint lo = w[(base+48)/4 + 8*(g/2) + k] >> (4*(g%2));
+            uint hi = w[(base+16)/4 + k] >> g;
+            int word = int((lo & 0x0f0f0f0fu) | ((hi & 0x01010101u) << 4));
+            sum += dotPacked4x8EXT(word,floatBitsToInt(v[at+1+k]));
+        }
+        float scale = fp16(base)*float(scale6(base,g,0));
+        float off = fp16(base+2)*float(scale6(base,g,1));
+        acc += ds.x*scale*float(sum) - off*(0.5*ds.y);
+    }
+    return acc;
+}
+
+float iq4(uint row, uint lane) {
+    const int grid[16] = int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+    uint g = lane%8;
+    float acc = 0;
+    for (uint b = lane/8; b < p.a/256; b += 8) {
+        uint base = p.y + 136*(row*(p.a/256)+b);
+        uint lo = (byte_at(base+4+g/2) >> (4*(g%2))) & 15;
+        uint hi = (byte_at(base+2+g/4) >> (2*(g%4))) & 3;
+        float scale = fp16(base)*float(int(lo + 16*hi)-32);
+        float part = 0;
+        for (uint k = 0; k < 16; k += 4)
+            for (int i = 7; i >= 0; --i) {
+                uint j = k + uint(i%4);
+                uint q = byte_at(base+8+16*g+j) >> (4*(i/4));
+                part = fma(v[p.x+256*b+32*g+j+16*(i/4)], float(grid[q&15]), part);
+            }
+        acc = fma(scale, part, acc);
+    }
+    return acc;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
+    float sum = 0;
+    if (op == 12) sum = q4k(row,lane);
+    else if (op == 13) sum = q5k(row,lane);
+    else if (op == 23) sum = iq4(row,lane);
+    else if (op == 8) {
+        for (uint k = 8*lane; k < p.a; k += 8*gl_WorkGroupSize.x) {
+            uint base = p.y + 34*((row*p.a+k)/32);
+            uint j = base + 2 + k%32;
+            vec4 a, b;
+            for (uint t = 0; t < 4; ++t) {
+                a[t] = float(signed_byte(j+t));
+                b[t] = float(signed_byte(j+4+t));
+            }
+            sum += fp16(base)*(dot(a,values(p.x+k)) + dot(b,values(p.x+k+4)));
+        }
+    } else {
+        for (uint k = 4*lane; k < p.a; k += 256) {
+            vec4 a;
+            for (uint t = 0; t < 4; ++t) {
+                uint j = row*p.a + k+t;
+                a[t] = op == 0 ? uintBitsToFloat(w[p.y/4+j]) : bf16(p.y+2*j);
+            }
+            sum += dot(a,values(p.x+k));
+        }
+    }
+    store_sum(row,sum);
+}

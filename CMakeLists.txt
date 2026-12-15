@@ -37,7 +37,7 @@ set(LIVE_SHADER ${CMAKE_CURRENT_BINARY_DIR}/live_expert.spv)
 add_custom_command(OUTPUT ${LIVE_SHADER}
     COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror -DLIVE=1 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/iq3_xxs_matvec.comp -o ${LIVE_SHADER}
     COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${LIVE_SHADER}
-    DEPENDS shaders/iq3_xxs_matvec.comp shaders/live_expert.glsl VERBATIM)
+    DEPENDS shaders/iq3_xxs_matvec.comp shaders/live_expert.glsl shaders/q8k.glsl VERBATIM)
 add_custom_target(live_shader DEPENDS ${LIVE_SHADER})
 
 foreach(probe vk_expert_parity vk_async_overlap_probe vk_expert_bridge)
@@ -55,11 +55,11 @@ endforeach()
 add_executable(vk_slice probes/vk_slice.cpp)
 target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-foreach(kernel projection)
+foreach(kernel projection dense block norm router routed qsa)
     set(spv ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv)
     add_custom_command(OUTPUT ${spv}
         COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${kernel}.comp -o ${spv}
         COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${spv}
-        DEPENDS shaders/${kernel}.comp shaders/slice.glsl VERBATIM)
+        DEPENDS shaders/${kernel}.comp shaders/slice.glsl shaders/q8k.glsl VERBATIM)
     target_sources(vk_slice PRIVATE ${spv})
 endforeach()

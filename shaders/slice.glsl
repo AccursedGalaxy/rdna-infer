@@ -1,7 +1,12 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(constant_id=0) const uint op = 0;
+#ifdef MATRIX
+layout(local_size_x_id=1) in;
+shared float partials[4];
+#else
 layout(constant_id=1) const uint mode = 0;
+#endif
 layout(binding=0, std430) readonly buffer Slab { uint w[]; };
 layout(binding=1, std430) buffer State { float v[]; };
 layout(push_constant) uniform Args {
@@ -27,3 +32,29 @@ float bf16(uint offset) {
 
 float sigmoid(float a) { return 1.0 / (1.0 + exp(-a)); }
 float silu(float a) { return a / (1.0 + exp(-a)); }
+
+// Match the reference half stores even if packHalf2x16 lowers to RTZ.
+uint half_rne(float x) {
+    uint bits = floatBitsToUint(x);
+    uint signbit = (bits >> 16) & 0x8000;
+    uint mag = bits & 0x7fffffffu;
+    if (mag >= 0x47800000u) return signbit | 0x7c00;
+    if (mag < 0x38800000u)
+        return signbit | uint(roundEven(abs(x)*16777216.0));
+    return signbit | ((mag - 0x38000000u + 4095 + ((mag>>13)&1)) >> 13);
+}
+
+#ifdef MATRIX
+void store_sum(uint row, float acc) {
+    float sum = subgroupAdd(acc);
+    if (gl_WorkGroupSize.x > 64) {
+        if (gl_SubgroupInvocationID == 0) partials[gl_SubgroupID] = sum;
+        barrier();
+        if (gl_LocalInvocationID.x == 0) {
+            precise float total = 0;
+            for (uint j = 0; j < 4; ++j) total += partials[j];
+            v[p.dst+row] = total;
+        }
+    } else if (gl_LocalInvocationID.x == 0) v[p.dst+row] = sum;
+}
+#endif

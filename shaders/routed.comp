@@ -1,0 +1,102 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#include "slice.glsl"
+#include "q8k.glsl"
+layout(local_size_x=32) in;
+
+uint parity(uint s) {
+    s &= 127;
+    return s | ((bitCount(s) & 1u) << 7);
+}
+
+// Raw GGUF blocks from the selected slot. op is the quantization type.
+int term(uint q, uint i, int activation, out int correction) {
+    uint g = i/8, j = i/2, level, signs = 0, index;
+    correction = 0;
+    if (op == 29) { // IQ1_M
+        uint high = byte_at(q+32+j/2) >> (4*(j%2));
+        index = byte_at(q+j) | ((high&7)<<8);
+        uint s = byte_at(q+48+2*(g/2)) | (byte_at(q+49+2*(g/2))<<8);
+        level = (s >> (3*((i/4)%4))) & 7;
+        correction = dotPacked4x8EXT(0x01010101,activation)*int(2*level+1);
+        if ((high&8)!=0) correction = -correction;
+    } else if (op == 21) { // IQ3_S
+        index = byte_at(q+2+i) | (((byte_at(q+66+g) >> (i%8)) & 1)<<8);
+        signs = byte_at(q+74+j);
+        level = (byte_at(q+106+g/2) >> (4*(g%2))) & 15;
+    } else if (op == 16) {
+        uint meta = 0;
+        for (uint k = 0; k < 4; ++k) meta |= byte_at(q+6+8*g+k) << (8*k);
+        signs = parity(meta >> (7*(j%4)));
+        level = meta >> 28;
+        index = byte_at(q+2+8*g+j%4);
+    } else if (op == 17) { // IQ2_XS
+        uint word = byte_at(q+2+2*j) | (byte_at(q+3+2*j)<<8);
+        index = word&511;
+        signs = parity(word>>9);
+        level = (byte_at(q+66+g) >> (4*((i/4)%2))) & 15;
+    } else { // IQ2_S
+        index = byte_at(q+2+j) | (((byte_at(q+66+g) >> (2*(j%4)))&3)<<8);
+        signs = byte_at(q+34+j);
+        level = (byte_at(q+74+g) >> (4*((i/4)%2))) & 15;
+    }
+    uint mag = w[p.z/4 + (op == 21 ? index : 2*index+i%2)];
+    uint packed = 0;
+    for (uint k = 0; k < 4; ++k) {
+        int val = bitfieldExtract(int(mag),int(k*8),8);
+        if (((signs >> (4*(i%2)+k))&1) != 0) val = -val;
+        packed |= (uint(val)&255) << (8*k);
+    }
+    return dotPacked4x8EXT(int(packed),activation)*int(2*level+1);
+}
+
+float fold(float sum) {
+    precise float a = sum;
+    for (uint delta = 4; delta > 0; delta >>= 1) a += subgroupShuffleXor(a,delta);
+    return a;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    if (op == 0) {
+        quantize(p.x+256*row,p.dst+65*row);
+        return;
+    }
+    if (op == 1) {
+        uint i = row*32+lane;
+        v[p.dst+i] = cpu_swiglu(v[p.x+i], v[p.y+i]);
+        return;
+    }
+    uint rank = row / p.b;
+    uint blocks = p.a/256;
+    uint base = p.slots[rank]+p.y+(row%p.b)*blocks*p.c;
+    precise float sum = 0, adjust = 0;
+    for (uint b = 0; b < blocks; ++b) {
+        uint x = p.x + 65*(b + (mode == 1 ? rank*blocks : 0));
+        float inv = v[x];
+        float a = inv == 0 ? 0 : float(1.0lf/double(inv));
+        uint q = base+b*p.c;
+        float d;
+        if (op == 29) {
+            uint bits = 0;
+            for (uint j = 0; j < 4; ++j) bits |= (byte_at(q+49+2*j)>>4) << (4*j);
+            d = unpackHalf2x16(bits).x;
+        } else d = fp16(q);
+        int part = 0, bias = 0;
+        for (uint i = lane; i < 64; i += 32) {
+            int corr;
+            part += term(q,i,floatBitsToInt(v[x+1+i]),corr);
+            bias += corr;
+        }
+        part += subgroupShuffleXor(part,16);
+        part += subgroupShuffleXor(part,8);
+        bias += subgroupShuffleXor(bias,16);
+        bias += subgroupShuffleXor(bias,8);
+        sum = fma(d*a,float(part),sum);
+        adjust = fma(d*a,float(bias),adjust);
+    }
+    float result = fold(sum);
+    if (op == 29) result += 0.125*fold(adjust);
+    else if (op != 21) result *= 0.125;
+    if (lane == 0) v[p.dst+row] = result;
+}

@@ -1,16 +1,16 @@
 #version 460
+#define MATRIX
 #include "slice.glsl"
-layout(local_size_x=64) in;
 
 // Each group of 16 lanes decodes one Q6_K block, four quads per lane.
 void main() {
     uint row = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
-    uint lane = gl_SubgroupInvocationID;
+    uint lane = gl_LocalInvocationID.x;
     uint side = (lane / 8) & 1;
     uint first = 4*(lane % 8);
     uint blocks = p.a/256;
     precise float acc = 0.0;
-    for (uint b = lane/16; b < blocks; b += 4) {
+    for (uint b = lane/16; b < blocks; b += gl_WorkGroupSize.x/16) {
         uint base = p.y + 210*(row*blocks+b);
         precise float partial = 0.0;
         for (int j = 3; j >= 0; --j) {
@@ -27,6 +27,5 @@ void main() {
         }
         acc = fma(partial, fp16(base+208), acc);
     }
-    float result = subgroupAdd(acc);
-    if (lane == 0) v[p.dst+row] = result;
+    store_sum(row,acc);
 }

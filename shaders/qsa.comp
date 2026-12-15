@@ -1,0 +1,181 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "slice.glsl"
+layout(local_size_x=64) in;
+layout(binding=2,std430) buffer HostCache { uint kv[]; };
+
+// The capture has 13 prior tokens, three complete pools and a two-token tail.
+const uint positions = 14;
+const uint pools = positions / 4;
+
+uint address(uint kind, uint head, uint pos) {
+    return ((2*kind+head)*positions+pos)*272;
+}
+
+uint cache_byte(uint addr) {
+    return (kv[addr/4] >> (8*(addr%4))) & 255;
+}
+
+void store_pair(uint base, uint src) {
+    uint packed[17];
+    for (uint j = 0; j < 17; ++j) packed[j] = 0;
+    for (uint block = 0; block < 2; ++block) {
+        uint at = src + block*32;
+        float peak = 0;
+        for (uint j = 0; j < 32; ++j) peak = max(peak,abs(v[at+j]));
+        float d = peak/127.0, inv = d == 0 ? 0 : 1.0/d;
+        packed[block*8] |= half_rne(d) << (16*block);
+        for (uint j = 0; j < 32; ++j) {
+            uint offset = block*34+2+j;
+            packed[offset/4] |= (uint(int(round(v[at+j]*inv)))&255) << (8*(offset%4));
+        }
+    }
+    for (uint j = 0; j < 17; ++j) kv[base/4+j] = packed[j];
+}
+
+vec4 load4(uint at) {
+    return vec4(v[at],v[at+1],v[at+2],v[at+3]);
+}
+
+// Each stripe owns up to two columns of a 32-column tile.
+// The partially filled pool starts a separate split at column 256.
+void attention(uint head, uint lane) {
+    uint block = lane%8, stripe = lane/8;
+    uint q = p.x + head*256 + block*32;
+    uint base = p.y + (head/8)*256;
+    float peak = 0;
+    for (uint j=0; j<32; ++j) peak = max(peak,abs(v[q+j]));
+    float d = peak*(0.0625/127.0);
+    float inv = d == 0 ? 0 : 1.0/d;
+    // Keep the stored half scale even when ACO eliminates a cast pair.
+    float qscale = unpackHalf2x16(half_rne(d)).x;
+    int packed[8];
+    for (uint j=0; j<8; ++j) {
+        ivec4 x = ivec4(round((load4(q+4*j)*0.0625)*inv)) & 255;
+        packed[j] = x.x | (x.y<<8) | (x.z<<16) | (x.w<<24);
+    }
+    float high = -1e30, denom = 0;
+    vec4 result[8];
+    for (uint j=0; j<8; ++j) result[j] = vec4(0);
+    for (uint part=0; part<2; ++part) {
+        uint first = part*12, end = part==0 ? 12 : positions;
+        float logits[2];
+        for (uint c=0; c<2; ++c) {
+            uint r = first + stripe + 8*c;
+            uint at = base + min(r,end-1)*1024 + block*32;
+            int acc = 0;
+            for (uint j=0; j<8; ++j)
+                acc += dotPacked4x8EXT(packed[j],floatBitsToInt(v[at+j]));
+            precise float score = float(acc)*qscale*v[at+8];
+            for (uint t=4; t>0; t>>=1) score += subgroupShuffleXor(score,t);
+            logits[c] = r < end ? score : -1e30;
+        }
+        float local = max(logits[0],logits[1]) + 3.0*0.6931;
+        float top = subgroupMax(local);
+        float a = unpackHalf2x16(half_rne(exp(logits[0]-local))).x;
+        float b = unpackHalf2x16(half_rne(exp(logits[1]-local))).x;
+        float scale = exp(local-top);
+        precise float l = (a+b)*scale;
+        for (uint t=8; t<64; t*=2) l += subgroupShuffleXor(l,t);
+        float m = max(high,top), old = exp(high-m), add = exp(top-m);
+        precise float prev = denom*old;
+        denom = fma(l,add,prev);
+        high = m;
+        for (uint j=0; j<8; ++j) {
+            uint at = base+512+4*(8*j+block);
+            f16vec4 x = f16vec4(load4(at+1024*min(first+stripe,end-1)));
+            f16vec4 y = f16vec4(load4(at+1024*min(first+stripe+8,end-1)));
+            precise f16vec4 z = fma(f16vec4(b),y,float16_t(a)*x)*float16_t(scale);
+            for (uint t=8; t<64; t*=2) z += f16vec4(subgroupShuffleXor(vec4(z),t));
+            precise vec4 before = result[j]*old;
+            result[j] = fma(vec4(z),vec4(add),before);
+        }
+    }
+    if (stripe==0) {
+        for (uint j=0; j<8; ++j)
+            for (uint k=0; k<4; ++k)
+                v[p.dst+256*head+4*(8*j+block)+k] = result[j][k]*(1.0/denom);
+    }
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID, i = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    if (op == 0) { // Text positions are equal across the three RoPE sections.
+        uint k = i%p.a, j = k%32;
+        if (k < 32) {
+            precise float theta = float(positions-1)*pow(uintBitsToFloat(p.b),float(j));
+            float x = v[p.x+i], y = v[p.x+i+32];
+            float c = cos(theta), s = sin(theta);
+            // Keep the first product rounded and the subtraction fused.
+            precise float xc = x*c;
+            precise float lo = float(double(xc)-double(y)*double(s)), hi = fma(y,c,x*s);
+            v[p.dst+i] = lo;
+            v[p.dst+i+32] = hi;
+        } else if (k >= 64) v[p.dst+i] = v[p.x+i];
+    } else if (op == 1) { // Orthogonal rotation for Q8 keys and values
+        uint start = (row/p.a)*p.a;
+        float sum = 0;
+        if (lane < p.a/4) {
+            vec4 signs;
+            for (uint j=0; j<4; ++j)
+                signs[j] = (bitCount(row&(4*lane+j))&1)==0 ? 1.0 : -1.0;
+            vec4 t = signs*load4(p.x+start+4*lane);
+            precise float partial = (t.x+t.y) + (t.z+t.w);
+            sum = partial;
+        }
+        sum = subgroupAdd(sum);
+        if (lane==0) v[p.dst+row] = sum*inversesqrt(float(p.a));
+    } else if (op == 2 && lane == 0) {
+        float score = 0;
+        for (uint h = 0; h < 4; ++h) {
+            precise float s = 0;
+            for (uint j = 0; j < 128; j += 4) {
+                f16vec4 k = f16vec4(load4(p.y+row*128+j));
+                f16vec4 q = f16vec4(load4(p.x+h*128+j));
+                precise float16_t pair = k.w*q.w + k.z*q.z;
+                s += float(fma(k.x,q.x,fma(k.y,q.y,pair)));
+            }
+            precise float weighted = max(s,0.0)*uintBitsToFloat(0x3db504f3u);
+            score += weighted;
+        }
+        v[p.dst+row] = score;
+    } else if (op == 3) {
+        // Rank valid pools. All three fit below the selection cap.
+        float s = lane < pools ? v[p.x+lane] : -1;
+        for (uint r = 0; r < min(512u,pools); ++r) {
+            float best = subgroupMax(s);
+            uint id = subgroupMin(s == best ? lane : 64u);
+            if (lane == id) s = -1;
+            if (lane < 4) v[p.dst+4*r+lane] = uintBitsToFloat(4*id+lane);
+        }
+        if (lane < positions%4) v[p.dst+pools*4+lane] = uintBitsToFloat(positions-1-lane);
+    } else if (op == 4) {
+        if (lane < 16) {
+            uint addr = address(lane/8,(lane/4)%2,positions-1);
+            store_pair(addr+68*(lane%4),(lane < 8 ? p.x : p.y)+64*(lane%8));
+        }
+    } else if (op == 5) { // Gather only selected cells from imported RAM.
+        uint j = i%256, head = (i/256)%2, kind = (i/512)%2;
+        uint pos = floatBitsToUint(v[p.x+i/1024]);
+        if (pos>=positions) return;
+        uint addr = address(kind,head,pos)+34*(j/32);
+        float d = unpackHalf2x16(kv[addr/4])[(addr/2)%2];
+        if (kind==0) {
+            if (j%32<8) {
+                uint word = 0;
+                for (uint k=0; k<4; ++k) word |= cache_byte(addr+2+4*(j%32)+k) << (8*k);
+                v[p.dst+i] = uintBitsToFloat(word);
+            } else if (j%32==8) v[p.dst+i] = d;
+        } else {
+            int q = int(cache_byte(addr+2+j%32));
+            v[p.dst+i] = float(q < 128 ? q : q-256)*d;
+        }
+    } else if (op == 6) {
+        attention(row,lane);
+    } else if (op == 7) {
+        v[p.dst+i] = v[p.x+i]*sigmoid(v[p.y+(i/256)*512+256+i%256]);
+    }
+}
