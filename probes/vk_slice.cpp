@@ -590,9 +590,9 @@ struct Slice : Runner {
             args[2] = t.offset;
             args[3] = index.at(fmt.grid).offset;
             args[4] = down?512:2048;
-            args[5] = rows;
             args[6] = t.size/4096;
-            dispatch("routed",fmt.type,args,rows*8,2*resident+down);
+            bool paired = resident && down && fmt.type==21;
+            dispatch("routed",fmt.type,args,rows*(paired ? 4 : 8),2*resident+down,plane!="gate");
             note("ffn_moe_"+plane,args[0],rows*8);
             return args[0];
         };

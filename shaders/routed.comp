@@ -25,6 +25,12 @@ float scale16(uint offset) {
     return unpackHalf2x16(pool[bank].words[offset/4])[(offset/2)&1];
 }
 
+// Grid magnitudes are strictly positive. Negation cannot carry across bytes.
+uint signed_grid(uint mag, uint signs) {
+    uint flip = ((signs&15)*0x00204081u) & 0x01010101u;
+    return (mag ^ (flip*255)) + flip;
+}
+
 // Raw GGUF blocks from the selected slot. op is the quantization type.
 uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
     uint g = i/8, j = i/2, signs = 0, index;
@@ -60,17 +66,52 @@ uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
         level = (read8(q+74+g) >> (4*((i/4)%2))) & 15;
     }
     uint mag = w[p.z/4 + (op == 21 || op == 18 ? index : 2*index+i%2)];
-    // IQ2/IQ3 grids contain strictly positive magnitudes. Byte negation
-    // cannot carry into a neighbor. IQ1_M already has signed grid values.
-    if (op==29) return mag;
-    uint sign4 = (signs >> (4*(i%2))) & 15;
-    uint flip = (sign4*0x00204081u) & 0x01010101u;
-    return (mag ^ (flip*255)) + flip;
+    return op==29 ? mag : signed_grid(mag,signs>>(4*(i%2)));
+}
+
+// IQ3_S uses eight lanes per 256 weights. A down row occupies half a wave.
+float iq3s(uint base, uint src, uint lane) {
+    uint g = lane%8;
+    precise vec2 sums = vec2(0);
+    for (uint halfwave=0; halfwave<(mode==3 ? 1 : 2); ++halfwave) {
+        uint b = lane/8+4*halfwave;
+        uint q = base+110*b;
+        uvec2 low = uvec2(read32(q+2+8*g),read32(q+6+8*g));
+        uint high = read8(q+66+g);
+        uint signs = read32(q+74+4*g);
+        uint level = (read8(q+106+g/2) >> (4*(g%2))) & 15;
+        float scale = scale16(q)*float(2*level+1);
+        precise float acc = 0;
+        for (int j=0; j<4; ++j) {
+            uint word = low[j/2] >> (16*(j%2));
+            uint idx = (word&255) | (((high>>(2*j))&1)<<8);
+            uint idy = ((word>>8)&255) | (((high>>(2*j+1))&1)<<8);
+            uint lo = signed_grid(w[p.z/4+idx],signs>>(8*j));
+            uint hi = signed_grid(w[p.z/4+idy],signs>>(8*j+4));
+            precise float dot8 = 0;
+            for (int k=7; k>=0; --k) {
+                int m = bitfieldExtract(int(k<4 ? lo : hi),8*(k%4),8);
+                dot8 = fma(float(m),v[src+256*b+32*g+8*j+k],dot8);
+            }
+            // Distinct exact power-of-two scales prevent factoring the four FMAs.
+            uint bits = floatBitsToUint(scale);
+            float factor = scale==0 ? scale : uintBitsToFloat(bits+(uint(j)<<23));
+            acc = fma(factor,dot8*uintBitsToFloat(uint(127-j)<<23),acc);
+        }
+        sums[halfwave] = acc;
+    }
+    if (mode==3) {
+        precise float value = sums.x;
+        for (uint t=1; t<=8; t*=2) value += subgroupShuffleXor(value,t);
+        return value;
+    }
+    vec2 total = subgroupAdd(sums);
+    return total.x+total.y;
 }
 
 // Reproduce the two Wave64 halves with separate Wave32 accumulators.
 float resident(uint base, uint src, uint blocks, uint lane) {
-    uint groups = op == 21 ? 8 : 16;
+    const uint groups = 16;
     precise vec2 acc = vec2(0);
     for (uint b=lane/groups; b<blocks; b+=32/groups) {
         uint q = base+b*p.c;
@@ -82,7 +123,7 @@ float resident(uint base, uint src, uint blocks, uint lane) {
             bool neg;
             uint lo = unpack_weight(q,i,level,neg);
             uint hi = unpack_weight(q,i+1,level,neg);
-            float scale = scale16(q)*float(2*level+1)*(op==21 ? 1.0 : op==18 ? 0.25 : 0.125);
+            float scale = scale16(q)*float(2*level+1)*(op==18 ? 0.25 : 0.125);
             precise float dot8 = 0;
             for (int k=7; k>=0; --k) {
                 int m = bitfieldExtract(int(k<4 ? lo : hi),8*(k%4),8);
@@ -91,7 +132,7 @@ float resident(uint base, uint src, uint blocks, uint lane) {
             if (op==17) {
                 pair += dot8;
                 if (j==1) acc[halfwave] = fma(scale,pair,acc[halfwave]);
-            } else if (mode==3 && j!=0 && op!=21)
+            } else if (mode==3 && j!=0)
                 acc.x = float(fma(double(scale),double(dot8),double(acc.x)));
             else acc[halfwave] = fma(scale,dot8,acc[halfwave]);
         }
@@ -117,14 +158,19 @@ void main() {
         v[p.dst+i] = mode==0 ? cpu_swiglu(v[p.x+i], v[p.y+i]) : silu(v[p.x+i])*v[p.y+i];
         return;
     }
-    uint rank = row / p.b;
-    uint blocks = p.a/256;
+    bool paired = op==21 && mode==3;
+    if (paired) row = 2*row+lane/16;
+    uint rows = (mode&1)==0 ? 512 : 2048;
+    uint rank = row / rows;
+    uint blocks = (mode&1)==0 ? 8 : 2;
     uint slot = floatBitsToUint(v[p.d+rank]) & 0x7fffffffu;
     bank = slot%8;
-    uint base = (slot/8)*p.e+p.y+(row%p.b)*blocks*p.c;
+    uint base = (slot/8)*p.e+p.y+(row%rows)*blocks*p.c;
     if (mode >= 2) {
-        float result = resident(base,p.x+(mode==3 ? rank*p.a : 0),blocks,lane);
-        if (lane==0) v[p.dst+row] = result;
+        uint src = p.x+(mode==3 ? rank*p.a : 0);
+        float result = op==21 ? iq3s(base,src,paired ? lane%16 : lane) :
+                                resident(base,src,blocks,lane);
+        if (lane==0 || (paired && lane==16)) v[p.dst+row] = result;
         return;
     }
     precise float sum = 0, adjust = 0;
