@@ -199,10 +199,10 @@ void main() {
         }
         float scale = uintBitsToFloat(p.z);
         precise float score = 0;
-        for (uint h=0; h<4; ++h) {
+        // Keep the FP32 rounding after each head. Unrolling can factor out scale.
+        [[dont_unroll]] for (uint h=0; h<4; ++h) {
             float a = max(subgroupShuffle(s,(lane&~3u)+h),0.0);
-            // Force a single rounding per head even under contraction lowering.
-            score = float(fma(double(a),double(scale),double(score)));
+            score = fma(a,scale,score);
         }
         if (head==0) v[p.dst+pool] = score;
     } else if (op == 3) {
