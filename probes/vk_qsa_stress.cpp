@@ -10,11 +10,12 @@ constexpr u32 picked = 2048, limit = 262144, max_pools = limit/4;
 constexpr u32 query = 0, index_query = 4096, keys = index_query+512;
 constexpr u32 scores = keys+max_pools*128, rows = scores+max_pools;
 constexpr u32 gather = rows+picked, output = gather+picked*1024;
-constexpr u32 scratch = output+4096, end = scratch+258+2*(max_pools/64);
+constexpr u32 scratch = output+4096, end = scratch+4096;
 
 struct Stress : Compute {
     VkQueryPool times{};
-    VkPipeline score, load, attention;
+    VkPipeline score, load, attention, control;
+    static constexpr u32 slices = 8;
     std::array<VkPipeline,6> select;
     float* data;
     Buffer cache{};
@@ -55,14 +56,15 @@ struct Stress : Compute {
         std::ifstream in(dir/"indexer_k-3.bin",std::ios::binary);
         require(bool(in.read(reinterpret_cast<char*>(sample.data()),sizeof sample)),"Missing index keys");
         bind_buffers(sizeof(Args),cache);
-        auto kernel = [&](const char* name, u32 op) {
-            std::fprintf(stderr,"kernel %s %u 0\n",name,op);
-            return make_pipeline((fs::path(SHADER_DIR)/(std::string(name)+".spv")).c_str(),op,0,64);
+        auto kernel = [&](const char* name, u32 op, u32 mode=0) {
+            std::fprintf(stderr,"kernel %s %u %u\n",name,op,mode);
+            return make_pipeline((fs::path(SHADER_DIR)/(std::string(name)+".spv")).c_str(),op,mode,64);
         };
         score=kernel("qsa",2);
         for (u32 j=0; j<select.size(); ++j) select[j]=kernel("select",j);
         load=kernel("qsa",5);
-        attention=kernel("qsa",6);
+        control=kernel("qsa",6);
+        attention=kernel("qsa",6,slices);
         VkQueryPoolCreateInfo info{};
         info.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         info.queryType=VK_QUERY_TYPE_TIMESTAMP;
@@ -73,7 +75,7 @@ struct Stress : Compute {
 
     ~Stress() {
         for (auto kernel : select) vkDestroyPipeline(device,kernel,nullptr);
-        for (auto kernel : {score,load,attention}) vkDestroyPipeline(device,kernel,nullptr);
+        for (auto kernel : {score,load,attention,control}) vkDestroyPipeline(device,kernel,nullptr);
         vkDestroyQueryPool(device,times,nullptr);
         vkUnmapMemory(device,vectors.memory);
         release(cache);
@@ -139,16 +141,17 @@ struct Stress : Compute {
         auto stamp = [&](u32 k) { vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,times,k); };
         for (u32 l=0; l<layers; ++l) {
             stamp(l*5);
-            for (u32 j=0; j<count; j+=32768)
-                dispatch(cmd,score,{scores+j,index_query,keys+j*128,0x3db504f3u},std::min(count-j,32768u));
+            dispatch(cmd,score,{scores,index_query,keys,0x3db504f3u,count},(count+15)/16);
             stamp(l*5+1);
             select_rows(cmd,count);
             stamp(l*5+2);
-            dispatch(cmd,load,{gather,rows,0,0,0,0,depth,l*limit*1088,limit},picked*16);
+            dispatch(cmd,load,{gather,rows,0,0,0,0,depth,l*limit*1088,limit},picked*4);
             stamp(l*5+3);
-            dispatch(cmd,attention,{output,query,gather,0,0,0,picked},16);
+            dispatch(cmd,attention,{output,query,gather,0,0,0,picked},16*slices);
             stamp(l*5+4);
         }
+        if (depth==picked)
+            dispatch(cmd,control,{scratch,query,gather,0,0,0,picked},16);
         barrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
         VK_CHECK(vkEndCommandBuffer(cmd));
@@ -170,7 +173,7 @@ struct Stress : Compute {
             score_diff.add(reference[pattern(i)],data[scores+i]);
         for (u32 i=0; i<picked; ++i)
             require(std::bit_cast<u32>(data[rows+i])==4*((i/4+1)*stride-1)+i%4,"Wrong selected row");
-        if (depth==picked) std::memcpy(baseline.data(),data+output,sizeof baseline);
+        if (depth==picked) std::memcpy(baseline.data(),data+scratch,sizeof baseline);
         for (u32 i=0; i<4096; ++i) attention_diff.add(baseline[i],data[output+i]);
         require(score_diff.report(3,"scores") && attention_diff.report(3,"attention_vs_2k"),
                 "QSA stress mismatch");

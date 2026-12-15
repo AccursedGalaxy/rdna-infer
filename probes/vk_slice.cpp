@@ -485,7 +485,7 @@ struct Slice : Runner {
         auto apply = [&](u32 op, u32 n, u32 src, u32 width, u32 other = 0) {
             u32 out = alloc(n);
             const auto theta = std::bit_cast<u32>(std::pow(1e7f,-2.0f/64));
-            launch(op,{out,src,other,0,width,theta},op==1 ? n : n/64);
+            launch(op,{out,src,other,0,width,theta},op==1 ? n : op==5 ? n/256 : n/64);
             return out;
         };
         auto rope = [&](u32 src, const std::string& field, u32 width, u32 rows, u32 stride) {
@@ -509,7 +509,7 @@ struct Slice : Runner {
         iq = rope(iq,"indexer.q",128,4,128);
         note("indexer_q",iq,512);
         u32 scores = alloc(capacity()/4);
-        launch(2,{scores,iq,pools[layer],0x3db504f3u},capacity()/4);
+        launch(2,{scores,iq,pools[layer],0x3db504f3u},(capacity()/4+15)/16);
         note("indexer_score",scores,count);
         selected[layer] = alloc(capacity());
         launch(3,{selected[layer],scores},1);

@@ -2,6 +2,7 @@
 #extension GL_ARB_gpu_shader_fp64 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
 #include "slice.glsl"
 layout(local_size_x=64) in;
 layout(binding=2,std430) buffer HostCache { uint kv[]; };
@@ -12,10 +13,6 @@ layout(binding=2,std430) buffer HostCache { uint kv[]; };
 
 uint address(uint kind, uint head, uint pos) {
     return p.d+((2*kind+head)*p.e+pos)*272;
-}
-
-uint cache_byte(uint addr) {
-    return (kv[addr/4] >> (8*(addr%4))) & 255;
 }
 
 void store_pair(uint base, uint src) {
@@ -42,6 +39,9 @@ vec4 load4(uint at) {
 // Each stripe owns four columns of a 32-column tile.
 // The partially filled pool starts a separate split at column 256.
 void attention(uint head, uint lane) {
+    uint slices = mode==0 ? 1 : mode;
+    uint start = (head%slices)*(8/slices);
+    head /= slices;
     uint block = lane%8, stripe = lane/8;
     uint q = p.x + head*256 + block*32;
     uint base = p.y + (head/8)*256;
@@ -58,7 +58,7 @@ void attention(uint head, uint lane) {
     }
     float high = -1e30, denom = 0;
     vec4 result[8];
-    for (uint j=0; j<8; ++j) result[j] = vec4(0);
+    for (uint j=0; j<8/slices; ++j) result[j] = vec4(0);
     uint completed = 4*pools;
     // The tail starts at column 256, in the same reduction part as tile zero.
     uint tiles = (completed+31)/32;
@@ -90,8 +90,8 @@ void attention(uint head, uint lane) {
         precise float prev = denom*old;
         denom = fma(l,add,prev);
         high = m;
-        for (uint j=0; j<8; ++j) {
-            uint at = base+512+4*(8*j+block);
+        for (uint j=0; j<8/slices; ++j) {
+            uint at = base+512+4*(8*(start+j)+block);
             f16vec4 x = f16vec4(load4(at+1024*min(first+stripe,end-1)));
             f16vec4 y = f16vec4(load4(at+1024*min(first+stripe+8,end-1)));
             f16vec4 u = f16vec4(load4(at+1024*min(first+stripe+16,end-1)));
@@ -105,9 +105,9 @@ void attention(uint head, uint lane) {
         }
     }
     if (stripe==0) {
-        for (uint j=0; j<8; ++j)
+        for (uint j=0; j<8/slices; ++j)
             for (uint k=0; k<4; ++k)
-                v[p.dst+256*head+4*(8*j+block)+k] = result[j][k]*(1.0/denom);
+                v[p.dst+256*head+4*(8*(start+j)+block)+k] = result[j][k]*(1.0/denom);
     }
 }
 
@@ -139,22 +139,28 @@ void main() {
         }
         sum = subgroupAdd(sum);
         if (lane==0) v[p.dst+row] = sum*inversesqrt(float(p.a));
-    } else if (op == 2 && lane == 0 && (p.f==0 || row<pools)) {
-        precise float score = 0;
-        for (uint h = 0; h < 4; ++h) {
-            precise float s = 0;
-            for (uint j = 0; j < 128; j += 4) {
-                f16vec4 k = f16vec4(load4(p.y+row*128+j));
-                f16vec4 q = f16vec4(load4(p.x+h*128+j));
+    } else if (op == 2) {
+        // Four adjacent lanes share a key. Accumulate each head in column order.
+        uint pool = i/4, head = lane%4;
+        if (pool>=(p.f==0 ? p.a : pools)) return;
+        precise float s = 0;
+        [[dont_unroll]] for (uint base=0; base<128; base+=16) {
+            for (uint t=0; t<16; t+=4) {
+                f16vec4 k = f16vec4(load4(p.y+pool*128+base+t));
+                f16vec4 q = f16vec4(load4(p.x+head*128+base+t));
                 precise float16_t pair = k.w*q.w + k.z*q.z;
                 s += float(fma(k.x,q.x,fma(k.y,q.y,pair)));
             }
-            // Prevent reassociation of the per-head scale across the reduction.
-            precise float term = max(s,0.0)*uintBitsToFloat(p.z);
-            if (h==2) score = float(fma(double(max(s,0.0)),double(uintBitsToFloat(p.z)),double(score)));
+        }
+        float scale = uintBitsToFloat(p.z);
+        precise float score = 0;
+        for (uint h=0; h<4; ++h) {
+            float a = max(subgroupShuffle(s,(lane&~3u)+h),0.0);
+            precise float term = a*scale;
+            if (h==2) score = float(fma(double(a),double(scale),double(score)));
             else score += term;
         }
-        v[p.dst+row] = score;
+        if (head==0) v[p.dst+pool] = score;
     } else if (op == 3) {
         // Swift keeps pool order when all complete pools fit.
         for (uint j=lane; j<4*pools; j+=64) v[p.dst+j] = uintBitsToFloat(j);
@@ -165,21 +171,24 @@ void main() {
             store_pair(addr+68*(lane%4),(lane < 8 ? p.x : p.y)+64*(lane%8));
         }
     } else if (op == 5) { // Gather only selected cells from imported RAM.
-        if (p.f!=0 && i/1024>=positions) return;
-        uint j = i%256, head = (i/256)%2, kind = (i/512)%2;
-        uint pos = floatBitsToUint(v[p.x+i/1024]);
+        uint cell = i/256;
+        if (p.f!=0 && cell>=positions) return;
+        uint head = (i/64)%2, kind = (i/128)%2;
+        uint pos = floatBitsToUint(v[p.x+cell]);
         if (pos>=positions) return;
-        uint addr = address(kind,head,pos)+34*(j/32);
+        uint block = (i/8)%8, lane8 = i%8;
+        uint addr = address(kind,head,pos)+34*block;
         float d = unpackHalf2x16(kv[addr/4])[(addr/2)%2];
+        uint word = (addr+2)/4+lane8;
+        uint packed = kv[word];
+        if ((addr&2)==0) packed = (packed>>16) | (kv[word+1]<<16);
+        uint dst = p.dst+cell*1024+kind*512+head*256+block*32;
         if (kind==0) {
-            if (j%32<8) {
-                uint word = 0;
-                for (uint k=0; k<4; ++k) word |= cache_byte(addr+2+4*(j%32)+k) << (8*k);
-                v[p.dst+i] = uintBitsToFloat(word);
-            } else if (j%32==8) v[p.dst+i] = d;
+            v[dst+lane8] = uintBitsToFloat(packed);
+            if (lane8==0) v[dst+8] = d;
         } else {
-            int q = int(cache_byte(addr+2+j%32));
-            v[p.dst+i] = float(q < 128 ? q : q-256)*d;
+            for (int k=0; k<4; ++k)
+                v[dst+4*lane8+k] = float(bitfieldExtract(int(packed),8*k,8))*d;
         }
     } else if (op == 6) {
         attention(row,lane);
