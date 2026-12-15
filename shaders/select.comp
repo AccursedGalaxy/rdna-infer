@@ -30,7 +30,7 @@ void main() {
         for (uint j=lane; j<256; j+=64)
             if (bins[j]!=0) atomicAdd(u[p.y+j],bins[j]);
     } else if (op==2) {
-        uint prefix = u[key], target = u[rank], total = 0;
+        uint target = subgroupShuffle(lane==0 ? u[rank] : 0,0), total = 0;
         uint counts[4];
         for (uint j=0; j<4; ++j) {
             uint at = p.y+255-4*lane-j;
@@ -39,13 +39,16 @@ void main() {
             u[at] = 0;
         }
         uint before = subgroupExclusiveAdd(total);
-        barrier();
+        uvec2 winner = uvec2(0);
         for (uint j=0; j<4; ++j) {
-            if (before<target && target<=before+counts[j]) {
-                u[key] = prefix | ((255-4*lane-j)<<p.b);
-                u[rank] = target-before;
-            }
+            if (before<target && target<=before+counts[j])
+                winner = uvec2(255-4*lane-j,target-before);
             before += counts[j];
+        }
+        winner = subgroupMax(winner);
+        if (lane==0) {
+            u[key] |= winner.x<<p.b;
+            u[rank] = winner.y;
         }
     } else if (op==3) {
         uint s = i<p.a ? u[p.x+i] : 0;
