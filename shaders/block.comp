@@ -139,12 +139,23 @@ void main() {
         for (uint step = 1; step <= 4; step *= 2)
             peak = max(peak,subgroupShuffleXor(peak,step));
         float d = peak/127.0;
-        ivec4 q = ivec4(round(a*(d == 0 ? 0 : 1.0/d)));
+        // The reference multiplies the reciprocal peak by 127 before rounding.
+        ivec4 q = ivec4(round(a*(d == 0 ? 0 : 127.0*(1.0/peak))));
         int total = q.x+q.y+q.z+q.w;
         for (uint step = 1; step <= 4; step *= 2)
             total += subgroupShuffleXor(total,step);
         uint dst = p.dst+9*block;
-        if (lane%8 == 0) v[dst] = uintBitsToFloat(half_rne(d) | (half_rne(float(total)*d)<<16));
+        if (lane%8 == 0) {
+            // The packed high half rounds the exact product directly to FP16.
+            precise float s = float(total)*d;
+            uint bits = floatBitsToUint(s);
+            if ((bits&8191)==4096) {
+                double product = double(total)*double(d);
+                if (abs(product)>abs(double(s))) ++bits;
+                if (abs(product)<abs(double(s))) --bits;
+            }
+            v[dst] = uintBitsToFloat(half_rne(d) | (half_rne(uintBitsToFloat(bits))<<16));
+        }
         uint packed = 0;
         for (uint j = 0; j < 4; ++j) packed |= (uint(q[j])&255) << (8*j);
         v[dst+1+lane%8] = uintBitsToFloat(packed);

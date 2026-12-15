@@ -79,7 +79,6 @@ struct Capture {
             if (!ask) c.save("prompt_" + name,t);
             return true;
         }
-        if (c.positions > 14) return false;
         const bool flash = t->op == GGML_OP_FLASH_ATTN_EXT && (trunk || !c.got_kv);
         const bool group = name.ends_with("-0") || name.ends_with("-1") ||
                            name.ends_with("-2") || name.ends_with("-3");
@@ -134,7 +133,8 @@ struct Capture {
 };
 
 int main(int argc, char** argv) {
-    check(argc == 5, "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain|trunk|greedy");
+    check(argc == 5 || (argc==6 && std::string(argv[4])=="trunk"),
+          "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain|trunk|greedy [steps]");
     check(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
     Capture capture(argv[3], argv[4]);
     check(capture.mode == "plain" || capture.mode == "group" || capture.mode == "full" ||
@@ -201,6 +201,22 @@ int main(int argc, char** argv) {
     write_bytes(capture.dir / "tokens.bin", ids.data(), ids.size() * sizeof(llama_token));
     std::printf("seed=13 greedy prompt=%d input=%d winner=%d\n", n, next, winner);
     if (capture.mode == "trunk") check(capture.attention == 10, "Incomplete KV capture");
+    if (argc==6) {
+        int steps = std::stoi(argv[5]);
+        check(steps>0 && steps<=64,"Expected 1 to 64 steps");
+        auto root = capture.dir;
+        for (int step=1; step<steps; ++step) {
+            capture.dir = root/std::to_string(step);
+            check(fs::create_directory(capture.dir),"Need a new capture directory");
+            capture.manifest.close();
+            capture.manifest.open(capture.dir/"tensors.tsv");
+            capture.counts.clear();
+            capture.attention = 0;
+            ++capture.positions;
+            winner = decode(&winner,1,"logits.bin");
+            check(capture.attention==10,"Incomplete KV capture");
+        }
+    }
     if (capture.mode == "greedy") {
         std::vector<llama_token> generated{winner};
         for (int step = 1; step < 64; ++step) {

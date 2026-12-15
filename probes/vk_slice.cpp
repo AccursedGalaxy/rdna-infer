@@ -3,7 +3,6 @@
 #include <chrono>
 #include <map>
 #include <list>
-#include <span>
 #include <numeric>
 #include <string>
 #include <tuple>
@@ -27,6 +26,54 @@ struct Runner : Compute {
     VkCommandBuffer work{};
     VkFence completed{};
     bool timing;
+    using Clock = std::chrono::steady_clock;
+    enum Stage { Start, Dense, Gdn, Qsa, Router, Shared, Routed, Output, Sample, Dma, StageCount };
+    VkQueryPool queries{};
+    std::array<Stage,512> stages{};
+    u32 stamps = 0;
+    double submit_ms = 0, dma_submit_ms = 0, wait_ms = 0, lookup_ms = 0, import_ms = 0;
+
+    void enable_profile() {
+        VkQueryPoolCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = stages.size();
+        VK_CHECK(vkCreateQueryPool(device,&info,nullptr,&queries));
+    }
+
+    void mark(Stage stage, VkCommandBuffer buffer = {}) {
+        if (!queries || preparing) return;
+        require(stamps<stages.size(),"Too many timestamps");
+        VkCommandBuffer target = buffer ? buffer : cmd;
+        if (!stamps) vkCmdResetQueryPool(target,queries,0,stages.size());
+        auto start = buffer ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        vkCmdWriteTimestamp(target,stage==Start ? start : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            queries,stamps);
+        stages[stamps++] = stage;
+    }
+
+    static double elapsed(Clock::time_point start) {
+        return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    }
+
+    void profile(u32 pass, u32 step, double ms) {
+        std::array<uint64_t,512> ticks;
+        VK_CHECK(vkGetQueryPoolResults(device,queries,0,stamps,sizeof ticks,ticks.data(),
+                                       sizeof(uint64_t),VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        double totals[StageCount]{};
+        for (u32 j=1; j<stamps; ++j) {
+            if (stages[j]==Start) continue;
+            require(ticks[j]>=ticks[j-1],"Unordered timestamps");
+            totals[stages[j]] += (ticks[j]-ticks[j-1])*timestamp_ns*1e-6;
+        }
+        double gpu = std::accumulate(totals,totals+StageCount,0.0);
+        std::printf("profile=%u index=%u dense=%.6f gdn=%.6f qsa=%.6f router=%.6f shared=%.6f "
+                    "routed=%.6f output=%.6f sample=%.6f dma=%.6f residual=%.6f "
+                    "submit=%.6f dma_submit=%.6f wait=%.6f lookup=%.6f imports=%.6f\n",pass,step,
+                    totals[Dense],totals[Gdn],totals[Qsa],totals[Router],totals[Shared],
+                    totals[Routed],totals[Output],totals[Sample],totals[Dma],ms-gpu,
+                    submit_ms,dma_submit_ms,wait_ms,lookup_ms,import_ms);
+    }
     static constexpr u32 depth = 80;
     static constexpr u32 kv_bytes = depth*1088;
 
@@ -37,7 +84,7 @@ struct Runner : Compute {
     }
 
     Runner(const fs::path& dir, const fs::path& slab, u32 extra = 0, void* kv = nullptr,
-           bool full = false, bool timed = false)
+           bool full = false, bool timed = false, bool evict = false)
         : Compute(timed), fixtures(dir), timing(timed) {
         std::printf("validation=%s\n",timed?"off":"on");
         const auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | coherent;
@@ -63,7 +110,7 @@ struct Runner : Compute {
                 // Leave room for pipeline allocations and desktop activity above the guard floor.
                 constexpr uint64_t reserve = 2560ull<<20;
                 require(total>used+reserve,"Insufficient VRAM");
-                per_bank = std::min<uint64_t>(768,(total-used-reserve)/(8*slot_size));
+                per_bank = std::min<uint64_t>(evict ? 64 : 768,(total-used-reserve)/(8*slot_size));
                 require(per_bank>=1,"No expert slots");
             }
             for (auto& b : cache)
@@ -77,15 +124,12 @@ struct Runner : Compute {
         VK_CHECK(vkCreateFence(device,&fi,nullptr,&completed));
     }
 
-    Buffer history{}, readback{};
+    Buffer history{};
     ~Runner() {
+        if (queries) vkDestroyQueryPool(device,queries,nullptr);
         for (auto& entry : kernels)
             vkDestroyPipeline(device, entry.second, nullptr);
         vkUnmapMemory(device, vectors.memory);
-        if (readback.handle) {
-            vkUnmapMemory(device,readback.memory);
-            release(readback);
-        }
         if (history.handle) {
             release(history);
             for (auto b : cache) release(b);
@@ -112,6 +156,7 @@ struct Runner : Compute {
             if (!work) work = begin();
             else restart(work);
             cmd = work;
+            mark(Start);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel(name, op, mode));
@@ -143,8 +188,12 @@ struct Runner : Compute {
         info.pWaitSemaphores = &copied;
         info.pWaitDstStageMask = &stage;
         info.pCommandBuffers = &cmd;
+        auto start = Clock::now();
         VK_CHECK(vkQueueSubmit(compute,1,&info,completed));
+        submit_ms += elapsed(start);
+        start = Clock::now();
         VK_CHECK(vkWaitForFences(device,1,&completed,VK_TRUE,UINT64_MAX));
+        wait_ms += elapsed(start);
         VK_CHECK(vkResetFences(device,1,&completed));
         pending = false;
         cmd = VK_NULL_HANDLE;
@@ -188,7 +237,8 @@ struct Slice : Runner {
     std::list<u32> lru;
     std::vector<std::list<u32>::iterator> locations;
     std::vector<u32> keys;
-    std::array<Buffer,40> sources{};
+    std::array<Buffer,8> sources{};
+    u32 imports = 0;
     std::vector<std::unique_ptr<uint8_t,decltype(&std::free)>> banks;
     u32 layer = 0, cursor = 0, misses = 0, bytes = 0, requested = 0, stalled = 0;
     u32 dense_size, initial, ple_history, scratch, logits_at = 0, winner_at = 0;
@@ -222,8 +272,8 @@ struct Slice : Runner {
     }
 
     Slice(const fs::path& root, const fs::path& dir, uint8_t* history_ptr,
-          bool full=false, bool timed=false)
-        : Runner(dir,root/"dense.slab",4096+(full?417177600:0),history_ptr,full,timed),
+          bool full=false, bool timed=false, bool evict=false)
+        : Runner(dir,root/"dense.slab",4096+(full?417177600:0),history_ptr,full,timed,evict),
           dense_size(fs::file_size(root/"dense.slab")), layers(full?40:4), tokens(14),
           embedding(root/"embedding.slab",std::ios::binary), lookup(root/"lookup.slab",std::ios::binary),
           kv(history_ptr) {
@@ -250,12 +300,11 @@ struct Slice : Runner {
         for (layer = 0; layer < layers; ++layer) {
             auto path = root/("bank"+std::to_string(layer)+".slab");
             size_t length = fs::file_size(path);
-            require(length == index.at(name("ffn_gate_exps.weight")).stride*256 && length%4096==0,
+            require(length == index.at(name("ffn_gate_exps.weight")).stride*256 && length%(256*4096)==0,
                     "Invalid expert bank");
             banks.emplace_back(static_cast<uint8_t*>(std::aligned_alloc(4096,length)),std::free);
             require(bool(banks[layer]),"Cannot allocate bank");
             read_file(path,banks[layer].get(),length);
-            sources[layer] = allocate(length,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,coherent,banks[layer].get());
         }
         restore();
     }
@@ -278,11 +327,11 @@ struct Slice : Runner {
             pools[l] = alloc(capacity()/4*128);
             std::ifstream keys_in(fixtures/("indexer_k"+suffix+".bin"),std::ios::binary);
             require(bool(keys_in.read(reinterpret_cast<char*>(data+pools[l]),3*128*4)),"Missing index pools");
-            raw_keys[l] = alloc(4*128);
+            raw_keys[l] = alloc(5*128);
             if (layers==40) {
                 std::ifstream raw(fixtures/("prompt_indexer_k_raw"+suffix+".bin"),std::ios::binary);
                 raw.seekg(12*128*4);
-                require(bool(raw.read(reinterpret_cast<char*>(data+raw_keys[l]),128*4)),"Missing tail key");
+                require(bool(raw.read(reinterpret_cast<char*>(data+raw_keys[l]+512),128*4)),"Missing tail key");
             }
             for (u32 k=0; k<2; ++k) {
                 std::ifstream file(fixtures/((k?"cache_v":"cache_k")+suffix+".bin"),std::ios::binary);
@@ -299,7 +348,7 @@ struct Slice : Runner {
     ~Slice() {
         VK_CHECK(vkDeviceWaitIdle(device));
         vkUnmapMemory(device,weights.memory);
-        for (auto buf : sources) if (buf.handle) release(buf);
+        release_imports();
         vkDestroySemaphore(device,copied,nullptr);
     }
 
@@ -341,6 +390,7 @@ struct Slice : Runner {
 
     u32 ple(u32 residual) {
         if (!preparing) {
+            auto start = Clock::now();
             auto param = [&](const char* key, u32 i) {
                 uint64_t value;
                 const auto& entry = index.at(key);
@@ -363,6 +413,7 @@ struct Slice : Runner {
                             "Missing lookup row");
                 }
             }
+            lookup_ms = elapsed(start);
         }
         u32 emb = element(6,2048,dense_size);
         note("ple_embd",emb,2048);
@@ -442,12 +493,15 @@ struct Slice : Runner {
         u32 raw = matrix("indexer.k_proj",30,x,2048,128);
         note("indexer_k_raw",raw,128);
         u32 tail = raw_keys[layer];
+        if (npos==14 && layers==40) launch(9,{tail,tail+512},2);
         launch(9,{tail+128*((npos-1)%4),raw},2);
         if (npos%4==0) {
             u32 mean = apply(8,128,tail,0);
             u32 normalized = norm(mean,weight("indexer.k_norm.weight"),128,1,128,0);
-            launch(0,{pools[layer]+(count-1)*128,normalized,0,0,128,
+            u32 rotated = alloc(128);
+            launch(0,{rotated,normalized,0,0,128,
                       std::bit_cast<u32>(std::pow(1e7f,-2.0f/64))},2,npos-3);
+            launch(9,{pools[layer]+(count-1)*128,rotated},2);
         }
         u32 iq = matrix("indexer.q_proj",30,x,2048,512);
         iq = rope(iq,"indexer.q",128,4,128);
@@ -485,6 +539,12 @@ struct Slice : Runner {
         return result;
     }
 
+    void release_imports() {
+        auto start = Clock::now();
+        while (imports) release(sources[--imports]);
+        import_ms += elapsed(start);
+    }
+
     Args stream(u32 ids) {
         Args args{};
         if (preparing) return args;
@@ -509,22 +569,32 @@ struct Slice : Runner {
                 if (!count++) {
                     if (dma) restart(dma);
                     else dma = begin();
+                    mark(Start,dma);
                 }
-                VkBufferCopy copy{id*stride,dest,stride};
-                vkCmdCopyBuffer(dma,sources[layer].handle,cache[slot%8].handle,1,&copy);
+                // Import just the missed record. The compute fence retires the DMA wait.
+                auto& source = sources[imports++];
+                auto start = Clock::now();
+                source = allocate(stride,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,coherent,
+                                  banks[layer].get()+id*stride);
+                import_ms += elapsed(start);
+                VkBufferCopy copy{0,dest,stride};
+                vkCmdCopyBuffer(dma,source.handle,cache[slot%8].handle,1,&copy);
             }
         }
         if (count) {
             ++stalled;
             misses += count;
             bytes += count*stride;
+            mark(Dma,dma);
             VK_CHECK(vkEndCommandBuffer(dma));
             VkSubmitInfo info{};
             info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             info.commandBufferCount = info.signalSemaphoreCount = 1;
             info.pCommandBuffers = &dma;
             info.pSignalSemaphores = &copied;
+            auto start = Clock::now();
             VK_CHECK(vkQueueSubmit(transfer,1,&info,VK_NULL_HANDLE));
+            dma_submit_ms += elapsed(start);
             pending = true;
         }
         return args;
@@ -536,7 +606,9 @@ struct Slice : Runner {
         u32 ids = routes[layer] = alloc(16);
         dispatch("router",0,{ids,logits},1);
         note("ffn_moe_weights_norm",ids+8,8);
+        mark(Router);
         submit();
+        release_imports();
         Args args = stream(ids);
         u32 gate = matrix("ffn_gate_shexp",8,x,2048,512);
         u32 up = matrix("ffn_up_shexp",8,x,2048,512);
@@ -548,6 +620,7 @@ struct Slice : Runner {
         u32 scale = matrix("ffn_gate_inp_shexp",0,x,2048,1);
         shared = element(11,2048,shared,scale);
         note("ffn_shexp_gated",shared,2048);
+        mark(Shared);
 
         auto quantize = [&](u32 src, u32 blocks) {
             u32 at = alloc(blocks*65);
@@ -596,6 +669,8 @@ struct Slice : Runner {
     }
 
     void step() {
+        stamps = 0;
+        submit_ms = dma_submit_ms = wait_ms = lookup_ms = import_ms = 0;
         cursor = scratch;
         u32 residual = initial;
         misses = bytes = requested = stalled = 0;
@@ -614,12 +689,16 @@ struct Slice : Runner {
         for (layer=0; layer<layers; ++layer) {
             if (layer==1) residual = ple(residual);
             auto [x,inject] = mixer(residual,false);
+            mark(Dense);
             u32 attn = layer%4==3 ? qsa(x) : gdn(x);
+            mark(layer%4==3 ? Qsa : Gdn);
             residual = element(2,8192,residual,attn,inject);
             note("hc_combine",residual,8192);
             auto [y,scatter] = mixer(residual,true);
+            mark(Dense);
             u32 result = ffn(y);
             residual = element(2,8192,residual,result,scatter);
+            mark(Routed);
             note("l_last",residual,8192);
         }
         if (layers==40) {
@@ -630,22 +709,25 @@ struct Slice : Runner {
             note("hc_gate",gate,8192);
             auto mixed = element(16,2048,normalized,gate);
             note("result_norm",mixed,2048);
+            mark(Dense);
             logits_at = alloc(vocab);
             dispatch("projection",0,{logits_at,mixed,dense_size+4096,0,2048},vocab,64);
             note("logits",logits_at,vocab);
+            mark(Output);
             auto partial = alloc(3*256);
             winner_at = alloc(3);
             dispatch("block",17,{partial,logits_at,0,0,vocab},256);
             dispatch("block",17,{winner_at,partial,0,0,256},1,1);
+            mark(Sample);
         }
         submit();
+        release_imports();
     }
 
-    void verify() {
+    void verify(u32 positions = 14) {
         // Bulk readback avoids uncached scalar reads from the device aperture.
-        if (!readback.handle)
-            readback = allocate(vectors.size,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        auto readback = allocate(cursor*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         auto copy = begin();
         barrier(copy,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
@@ -686,29 +768,29 @@ struct Slice : Runner {
             std::printf(" rank_matches=%u/8\n",matches);
             exact &= matches==8;
         }
-        for (u32 l=3; l<layers; l+=4) verify_kv(l);
+        for (u32 l=3; l<layers; l+=4) verify_kv(l,positions);
         data = mapped;
         vkUnmapMemory(device,readback.memory);
         release(readback);
-        readback = {};
     }
 
-    void verify_kv(u32 l) {
+    void verify_kv(u32 l, u32 positions) {
         auto suffix = "-"+std::to_string(l)+".bin";
         int32_t rows[512];
         read_file(fixtures/("indexer_sel_rows"+suffix),rows,sizeof rows);
         u32 n = 0, row_diffs = 0;
         for (auto row : rows) if (row>=0) {
-            require(n<14,"Unexpected selection length");
+            require(n<positions,"Unexpected selection length");
             row_diffs += row != std::bit_cast<int32_t>(data[selected[l]+n]);
             ++n;
         }
-        require(n==14,"Short selection");
+        require(n==positions,"Short selection");
         u32 mismatch = 0;
         for (u32 kind=0; kind<2; ++kind) {
-            uint8_t expected[14*544];
-            read_file(fixtures/((kind?"cache_v":"cache_k")+suffix),expected,sizeof expected);
-            for (u32 i=0; i<sizeof expected; ++i) mismatch += expected[i]!=kv[((l/4)*4+2*kind+i/(14*272))*capacity()*272+i%(14*272)];
+            std::vector<uint8_t> expected(positions*544);
+            read_file(fixtures/((kind?"cache_v":"cache_k")+suffix),expected.data(),expected.size());
+            for (u32 i=0; i<expected.size(); ++i)
+                mismatch += expected[i]!=kv[((l/4)*4+2*kind+i/(positions*272))*capacity()*272+i%(positions*272)];
         }
         exact &= !mismatch && !row_diffs;
         std::printf("selected=%u row_diffs=%u kv_byte_diffs=%u\n",n,row_diffs,mismatch);
@@ -741,7 +823,6 @@ struct Slice : Runner {
         std::array<u32,64> expected;
         read_file(reference/"greedy.bin",expected.data(),sizeof expected);
         prepare();
-        using Clock = std::chrono::steady_clock;
         for (u32 pass=0; pass<repeats; ++pass) {
             if (pass) restore();
             for (u32 i=0; i<steps; ++i) {
@@ -754,7 +835,29 @@ struct Slice : Runner {
                 std::printf("pass=%u step=%u token=%u expected=%u non_finite=%u ms=%.6f "
                             "misses=%u dma_bytes=%u requested=%u stalled=%u\n",
                             pass,i,winner,expected[i],invalid,ms,misses,bytes,requested,stalled);
+                if (queries) profile(pass,i,ms);
+                std::fflush(stdout);
                 if (!timing && i==0) verify();
+                if (!timing && i>0) {
+                    std::vector<float> raw(vocab);
+                    read_file(reference/("logits-"+std::to_string(i)+".bin"),raw.data(),vocab*4);
+                    Diff d;
+                    std::vector<float> computed(vocab);
+                    std::memcpy(computed.data(),data+logits_at,vocab*4);
+                    for (u32 j=0; j<vocab; ++j) d.add(raw[j],computed[j]);
+                    if (!d.report(40,"greedy_logits")) {
+                        exact = false;
+                        if (!fs::exists(fixtures/std::to_string(i))) return;
+                        fixtures /= std::to_string(i);
+                        tokens.pop_back();
+                        preparing = true;
+                        checks.clear();
+                        step();
+                        preparing = false;
+                        verify(i+14);
+                        return;
+                    }
+                }
                 if (invalid || winner!=expected[i]) exact=false;
                 if (!exact) return;
             }
@@ -763,12 +866,14 @@ struct Slice : Runner {
 };
 
 int main(int argc, char** argv) {
-    if (argc==6 && (std::string(argv[1])=="greedy" || std::string(argv[1])=="bench")) {
+    if ((argc==6 || (argc==7 && std::string(argv[6])=="--profile")) &&
+        (std::string(argv[1])=="greedy" || std::string(argv[1])=="evict" || std::string(argv[1])=="bench")) {
         bool timed = std::string(argv[1])=="bench";
         u32 steps = std::stoul(argv[5]);
         require(steps>0 && steps<=64,"Expected 1 to 64 greedy steps");
         alignas(4096) uint8_t history[(10*Runner::kv_bytes+4095)&~4095]{};
-        Slice runner(argv[2],argv[3],history,true,timed);
+        Slice runner(argv[2],argv[3],history,true,timed,std::string(argv[1])=="evict");
+        if (argc==7) runner.enable_profile();
         runner.greedy(argv[4],steps,timed ? 3 : 1);
         return runner.exact ? 0 : 1;
     }
@@ -778,7 +883,8 @@ int main(int argc, char** argv) {
         runner.decode();
         return runner.exact ? 0 : 1;
     }
-    require(argc == 4, "Usage: vk_slice projection|decode slab_dir fixture_dir");
+    require(argc == 4, "Usage: rdna-infer projection|decode|full slabs fixtures, "
+                       "or greedy|evict|bench slabs fixtures reference steps [--profile]");
     fs::path root(argv[2]);
     if (std::string(argv[1])=="decode") {
         alignas(4096) uint8_t history[16384]{};

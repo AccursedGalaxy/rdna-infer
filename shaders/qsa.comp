@@ -24,7 +24,7 @@ void store_pair(uint base, uint src) {
         uint at = src + block*32;
         float peak = 0;
         for (uint j = 0; j < 32; ++j) peak = max(peak,abs(v[at+j]));
-        float d = peak/127.0, inv = d == 0 ? 0 : 1.0/d;
+        float d = peak/127.0, inv = d == 0 ? 0 : 127.0*(1.0/peak);
         packed[block*8] |= half_rne(d) << (16*block);
         for (uint j = 0; j < 32; ++j) {
             uint offset = block*34+2+j;
@@ -38,7 +38,7 @@ vec4 load4(uint at) {
     return vec4(v[at],v[at+1],v[at+2],v[at+3]);
 }
 
-// Each stripe owns up to two columns of a 32-column tile.
+// Each stripe owns four columns of a 32-column tile.
 // The partially filled pool starts a separate split at column 256.
 void attention(uint head, uint lane) {
     uint block = lane%8, stripe = lane/8;
@@ -47,7 +47,7 @@ void attention(uint head, uint lane) {
     float peak = 0;
     for (uint j=0; j<32; ++j) peak = max(peak,abs(v[q+j]));
     float d = peak*(0.0625/127.0);
-    float inv = d == 0 ? 0 : 1.0/d;
+    float inv = d == 0 ? 0 : 2032.0*(1.0/peak);
     // Keep the stored half scale even when ACO eliminates a cast pair.
     float qscale = unpackHalf2x16(half_rne(d)).x;
     int packed[8];
@@ -59,10 +59,14 @@ void attention(uint head, uint lane) {
     vec4 result[8];
     for (uint j=0; j<8; ++j) result[j] = vec4(0);
     uint completed = 4*pools;
-    for (uint first=0; first<positions; ) {
-        uint end = first<completed ? min(first+16,completed) : positions;
-        float logits[2];
-        for (uint c=0; c<2; ++c) {
+    // The tail starts at column 256, in the same reduction part as tile zero.
+    uint tiles = (completed+31)/32;
+    bool tail = positions>completed;
+    for (uint part=0; part<tiles+uint(tail); ++part) {
+        uint first = tail && part==1 ? completed : 32*(part-uint(tail && part>1));
+        uint end = first<completed ? min(first+32,completed) : positions;
+        float logits[4];
+        for (uint c=0; c<4; ++c) {
             uint r = first + stripe + 8*c;
             uint at = base + min(r,end-1)*1024 + block*32;
             int acc = 0;
@@ -72,12 +76,14 @@ void attention(uint head, uint lane) {
             for (uint t=4; t>0; t>>=1) score += subgroupShuffleXor(score,t);
             logits[c] = r < end ? score : -1e30;
         }
-        float local = max(logits[0],logits[1]) + 3.0*0.6931;
+        float local = max(max(logits[0],logits[1]),max(logits[2],logits[3])) + 3.0*0.6931;
         float top = subgroupMax(local);
         float a = unpackHalf2x16(half_rne(exp(logits[0]-local))).x;
         float b = unpackHalf2x16(half_rne(exp(logits[1]-local))).x;
+        float c = unpackHalf2x16(half_rne(exp(logits[2]-local))).x;
+        float d = unpackHalf2x16(half_rne(exp(logits[3]-local))).x;
         float scale = exp(local-top);
-        precise float l = (a+b)*scale;
+        precise float l = (a+b+c+d)*scale;
         for (uint t=8; t<64; t*=2) l += subgroupShuffleXor(l,t);
         float m = max(high,top), old = exp(high-m), add = exp(top-m);
         precise float prev = denom*old;
@@ -87,12 +93,15 @@ void attention(uint head, uint lane) {
             uint at = base+512+4*(8*j+block);
             f16vec4 x = f16vec4(load4(at+1024*min(first+stripe,end-1)));
             f16vec4 y = f16vec4(load4(at+1024*min(first+stripe+8,end-1)));
-            precise f16vec4 z = fma(f16vec4(b),y,float16_t(a)*x)*float16_t(scale);
+            f16vec4 u = f16vec4(load4(at+1024*min(first+stripe+16,end-1)));
+            f16vec4 t4 = f16vec4(load4(at+1024*min(first+stripe+24,end-1)));
+            precise f16vec4 z = fma(f16vec4(b),y,float16_t(a)*x);
+            z = fma(f16vec4(c),u,z);
+            z = fma(f16vec4(d),t4,z)*float16_t(scale);
             for (uint t=8; t<64; t*=2) z += f16vec4(subgroupShuffleXor(vec4(z),t));
             precise vec4 before = result[j]*old;
             result[j] = fma(vec4(z),vec4(add),before);
         }
-        first = end;
     }
     if (stripe==0) {
         for (uint j=0; j<8; ++j)
@@ -179,6 +188,10 @@ void main() {
         for (uint j=1; j<4; ++j) sum += v[p.x+128*j+i];
         v[p.dst+i] = sum*0.25;
     } else if (op == 9) {
-        v[p.dst+i] = v[p.x+i];
+        // Both raw and pooled index keys pass through a Q8_0 cache row.
+        float a = v[p.x+i], peak = abs(a);
+        for (uint j=1; j<32; j*=2) peak = max(peak,subgroupShuffleXor(peak,j));
+        float d = peak/127.0;
+        v[p.dst+i] = round(a*(d==0 ? 0 : 127.0*(1.0/peak)))*unpackHalf2x16(half_rne(d)).x;
     }
 }
