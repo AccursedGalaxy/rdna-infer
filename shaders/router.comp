@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
 #include "slice.glsl"
 layout(local_size_x=64) in;
 
@@ -8,7 +9,7 @@ layout(binding=4,std430) readonly buffer Source { uvec4 data[]; } banks[42];
 uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }
 
-// One lane updates the global LRU in rank order. The list survives prompt restore.
+// Misses and batched requests update the global LRU in rank order.
 shared uint owner[256];
 void resolve(uint ids, uint token) {
     uint head = get(p.z);
@@ -53,6 +54,47 @@ void resolve(uint ids, uint token) {
     put(p.b+p.a,misses);
 }
 
+// On eight interior hits, detach each contiguous run and append in rank order.
+// Head and tail hits use the serial path so neither splice can cross the seam.
+bool touch_hits(uint ids, uint rank, uint id) {
+    uint head = get(p.z);
+    uint tail = get(p.z+1+3*head);
+    uint slot = get(p.y+p.a*256+id);
+    if (subgroupMax(uint(slot==0xffffffffu || slot==head || slot==tail))!=0) {
+        subgroupBarrier();
+        return false;
+    }
+    uint node = p.z+1+3*slot;
+    uint prev = get(node), next = get(node+1);
+    bool first = true;
+    uint end = rank;
+    for (uint j=0; j<8; ++j) {
+        uint other = subgroupShuffle(slot,j);
+        if (prev==other) first = false;
+        if (next==other) end = j;
+    }
+    // Double the distance to the last selected node in each run.
+    for (uint j=0; j<3; ++j) end = subgroupShuffle(end,end);
+    uint after = subgroupShuffle(next,end);
+    uint left = subgroupShuffle(slot,(rank+7)%8);
+    uint right = subgroupShuffle(slot,(rank+1)%8);
+    subgroupBarrier();
+    if (rank>=8) return true;
+    if (first) {
+        put(p.z+2+3*prev,after);
+        put(p.z+1+3*after,prev);
+    }
+    put(node,rank==0 ? tail : left);
+    put(node+1,rank==7 ? head : right);
+    if (rank==0) {
+        put(p.z+2+3*tail,slot);
+        put(p.z+1+3*head,left);
+        put(p.b+p.a,0);
+    }
+    put(ids+16+rank,slot);
+    return true;
+}
+
 // Each lane owns four logits. Break ties by the lowest expert ID.
 void main() {
     uint lane = gl_SubgroupInvocationID;
@@ -88,6 +130,7 @@ void main() {
         float inv = 1.0/subgroupAdd(total);
         for (uint j = 0; j < 4; ++j) a[j] *= inv;
         float selected = 0, owned = 0;
+        uint chosen = 0;
         for (uint rank = 0; rank < 8; ++rank) {
             float best = subgroupMax(max(max(a[0],a[1]),max(a[2],a[3])));
             uint id = 256;
@@ -110,8 +153,12 @@ void main() {
             }
             if (lane == 0) put(ids+rank,id);
             if (lane == rank) selected = best;
+            if (lane%8 == rank) chosen = id;
         }
-        if (lane==0) resolve(ids,t);
+        if (batch==1) {
+            bool hit = touch_hits(ids,lane,chosen);
+            if (!hit && lane==0) resolve(ids,t);
+        } else if (batch>1 && lane==0) resolve(ids,t);
         float norm = max(subgroupAdd(owned),6.103515625e-5);
         if (lane < 8) v[ids+8+lane] = selected*(1.0/norm);
     }
