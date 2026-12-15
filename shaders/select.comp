@@ -1,33 +1,80 @@
 #version 460
 #include "slice.glsl"
 layout(local_size_x=64) in;
+layout(binding=1,std430) buffer Scratch { uint u[]; };
+shared uint bins[256];
 
-// Scores are nonnegative. Find the 512th largest by its FP32 bit pattern.
+// Nonnegative FP32 scores sort by unsigned bits. Each pass fixes one byte
+// of the threshold and carries the rank within the winning bucket.
 void main() {
     uint lane = gl_SubgroupInvocationID;
-    uint threshold = 0;
-    for (uint bit=0x40000000u; bit!=0; bit>>=1) {
-        uint candidate = threshold | bit;
-        uint count = 0;
-        for (uint i=lane; i<p.a; i+=64)
-            count += uint(floatBitsToUint(v[p.x+i])>=candidate);
-        if (subgroupAdd(count)>=512) threshold = candidate;
-    }
-    uint greater = 0;
-    for (uint i=lane; i<p.a; i+=64)
-        greater += uint(floatBitsToUint(v[p.x+i])>threshold);
-    uint ties = 512-subgroupAdd(greater), used = 0, written = 0;
-    // Break ties by cell order and preserve the order of retained pools.
-    for (uint base=0; base<p.a; base+=64) {
-        uint i = base+lane;
-        uint s = i<p.a ? floatBitsToUint(v[p.x+i]) : 0;
-        uint tied = uint(i<p.a && s==threshold);
-        uint rank = used+subgroupExclusiveAdd(tied);
-        uint keep = uint(i<p.a && (s>threshold || (tied!=0 && rank<ties)));
-        uint dst = written+subgroupExclusiveAdd(keep);
+    uint tile = gl_WorkGroupID.x;
+    uint i = tile*64+lane;
+    uint key = p.y+256, rank = key+1, offsets = rank+1;
+    if (op==0) {
+        for (uint j=lane; j<256; j+=64) u[p.y+j] = 0;
+        if (lane==0) {
+            u[key] = 0;
+            u[rank] = 512;
+        }
+    } else if (op==1) {
+        for (uint j=lane; j<256; j+=64) bins[j] = 0;
+        barrier();
+        uint mask = 0xffffff00u << p.b;
+        uint prefix = u[key];
+        for (uint j=tile*256+lane; j<min(p.a,(tile+1)*256); j+=64) {
+            uint score = u[p.x+j];
+            if ((score&mask)==prefix) atomicAdd(bins[(score>>p.b)&255],1);
+        }
+        barrier();
+        for (uint j=lane; j<256; j+=64)
+            if (bins[j]!=0) atomicAdd(u[p.y+j],bins[j]);
+    } else if (op==2) {
+        uint prefix = u[key], target = u[rank], total = 0;
+        uint counts[4];
+        for (uint j=0; j<4; ++j) {
+            uint at = p.y+255-4*lane-j;
+            counts[j] = u[at];
+            total += counts[j];
+            u[at] = 0;
+        }
+        uint before = subgroupExclusiveAdd(total);
+        barrier();
+        for (uint j=0; j<4; ++j) {
+            if (before<target && target<=before+counts[j]) {
+                u[key] = prefix | ((255-4*lane-j)<<p.b);
+                u[rank] = target-before;
+            }
+            before += counts[j];
+        }
+    } else if (op==3) {
+        uint s = i<p.a ? u[p.x+i] : 0;
+        uvec2 count = subgroupAdd(uvec2(i<p.a && s>u[key],i<p.a && s==u[key]));
+        if (lane==0) {
+            u[offsets+2*tile] = count.x;
+            u[offsets+2*tile+1] = count.y;
+        }
+    } else if (op==4) {
+        // Exclusive tile offsets for strictly greater scores and ties.
+        uvec2 carry = uvec2(0);
+        uint tiles = (p.a+63)/64;
+        for (uint t=lane; t<((tiles+63)&~63u); t+=64) {
+            uint at = offsets+2*t;
+            uvec2 count = t<tiles ? uvec2(u[at],u[at+1]) : uvec2(0);
+            uvec2 prior = carry+subgroupExclusiveAdd(count);
+            carry += subgroupAdd(count);
+            if (t<tiles) {
+                u[at] = prior.x+min(prior.y,u[rank]);
+                u[at+1] = prior.y;
+            }
+        }
+    } else {
+        uint s = i<p.a ? u[p.x+i] : 0;
+        uint tied = uint(i<p.a && s==u[key]);
+        uint tie = u[offsets+2*tile+1]+subgroupExclusiveAdd(tied);
+        uint keep = uint(i<p.a && (s>u[key] || (tied!=0 && tie<u[rank])));
+        uint dst = u[offsets+2*tile]+subgroupExclusiveAdd(keep);
         if (keep!=0)
-            for (uint j=0; j<4; ++j) v[p.dst+4*dst+j] = uintBitsToFloat(4*i+j);
-        used += subgroupAdd(tied);
-        written += subgroupAdd(keep);
+            for (uint j=0; j<4; ++j) u[p.dst+4*dst+j] = 4*i+j;
     }
 }
