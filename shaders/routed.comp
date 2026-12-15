@@ -159,7 +159,12 @@ void resident(uint base, uint blocks, uint lane) {
                     if (j==1) acc[t][halfwave] = fma(scale,pair[t],acc[t][halfwave]);
                 } else if (mode==3 && j!=0)
                     acc[t].x = float(fma(double(scale),double(dot8),double(acc[t].x)));
-                else acc[t][halfwave] = fma(scale,dot8,acc[t][halfwave]);
+                else if (j!=0) {
+                    // Prevent ACO from factoring the shared scale across j=0 and j=1.
+                    uint bits = floatBitsToUint(scale);
+                    float factor = scale==0 ? scale : uintBitsToFloat(bits+(1u<<23));
+                    acc[t][halfwave] = fma(factor,dot8*0.5,acc[t][halfwave]);
+                } else acc[t][halfwave] = fma(scale,dot8,acc[t][halfwave]);
             }
         }
     }
