@@ -648,8 +648,8 @@ struct Slice : Runner {
         u32 activated = matrix(prefix+"down_inject",8,normalized,8192,260);
         u32 gate = matrix(prefix+"up",8,activated,256,8192);
         note("hc_gate",gate,8192,ffn);
-        u32 pack = ffn && !drafting && layer>=cpu_layers ? 1 : 0;
-        if (!ffn && layers==40) {
+        u32 pack = ffn && !drafting && !chunk && layer>=cpu_layers ? 1 : 0;
+        if (!ffn && !chunk && layers==40) {
             auto key = layer%4==3 || drafting ? "attn_q.weight" : "attn_qkv_gate.weight";
             if (index.at(name(key)).type==13) pack = 2;
         }
@@ -669,7 +669,7 @@ struct Slice : Runner {
         dispatch("block",4,{decay,ba,weight("ssm_dt.bias"),weight("ssm_a")},1,0,false);
         u32 conv, qk;
         u32 coeff = weight("ssm_conv1d.weight");
-        if (speculative) {
+        if (speculative || chunk) {
             conv = element(3,8192,qkv,history_at[layer],coeff);
             qk = norm(conv,0,128,32,128,0,1);
         } else {
@@ -878,7 +878,7 @@ struct Slice : Runner {
             args[3] = drafting ? 0 : index.at(fmt.grid).offset;
             args[4] = down?512:2048;
             args[6] = t.size/4096;
-            bool paired = !resident || (down && fmt.type==21);
+            bool paired = (!chunk && !resident) || (resident && down && fmt.type==21);
             if (drafting) {
                 args[5] = rows;
                 dispatch("dense",112,args,rows*8,64,plane!="gate");
@@ -901,7 +901,7 @@ struct Slice : Runner {
         u32 g = expert("gate",packed,false);
         u32 u = expert("up",packed,false);
         u32 h = alloc(interleaved ? 8192 : 4096);
-        dispatch("routed",1,{h,g,u},128,drafting ? 2 : resident);
+        dispatch("routed",1,{h,g,u},128,drafting || (resident && chunk) ? 2 : resident);
         note("ffn_moe_swiglu",h,4096);
         u32 down = expert("down",prepare("down",h,4096),true);
         u32 terms = alloc(16384);
