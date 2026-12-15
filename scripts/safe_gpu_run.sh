@@ -120,7 +120,7 @@ sample() {
     reason="GPU junction limit"
   elif (( total - used < 2048*1048576 )); then
     reason="VRAM reserve below 2048 MiB"
-  elif [[ -e "$lab/vulkan-opt/STOP" || -e runs/phase0/STOP || -e runs/phase1a/STOP ]]; then
+  elif [[ -e "$lab/vulkan-opt/STOP" || -e runs/phase0/STOP || -e runs/phase1a/STOP || -e runs/phase1b/STOP ]]; then
     reason="STOP file"
   else
     return 0

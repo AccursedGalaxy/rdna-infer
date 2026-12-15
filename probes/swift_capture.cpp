@@ -34,6 +34,7 @@ struct Capture {
     std::map<std::string, int> counts;
     int positions = 0;
     bool got_kv = false;
+    int attention = 0;
     ggml_tensor* routes = nullptr;
 
     Capture(fs::path path, std::string kind) : dir(path), mode(kind) {
@@ -71,10 +72,15 @@ struct Capture {
 
     static bool eval(ggml_tensor* t, bool ask, void* user) {
         auto& c = *static_cast<Capture*>(user);
-        if (!c.positions)
-            return false;
         std::string name = t->name;
-        const bool flash = t->op == GGML_OP_FLASH_ATTN_EXT && !c.got_kv;
+        const bool trunk = c.mode == "trunk";
+        if (!c.positions) {
+            if (!trunk || !name.starts_with("indexer_k_raw-")) return false;
+            if (!ask) c.save("prompt_" + name,t);
+            return true;
+        }
+        if (c.positions > 14) return false;
+        const bool flash = t->op == GGML_OP_FLASH_ATTN_EXT && (trunk || !c.got_kv);
         const bool group = name.ends_with("-0") || name.ends_with("-1") ||
                            name.ends_with("-2") || name.ends_with("-3");
         const bool boundary = name == "hc_init" || name == "l_last-36" ||
@@ -90,7 +96,12 @@ struct Capture {
             }
             return true;
         }
-        if (ask && c.mode == "full" && (group || name.ends_with("-37"))) {
+        auto dash = name.rfind('-');
+        bool numbered = dash != std::string::npos && dash+1 < name.size() &&
+                        name.find_first_not_of("0123456789",dash+1) == std::string::npos;
+        const bool detail = (c.mode == "full" && (group || name.ends_with("-37"))) ||
+            (trunk && (numbered || name == "hc_norm" || name == "hc_gate"));
+        if (ask && detail) {
             if (name.starts_with("conv_output_raw-") || name.starts_with("norm-") ||
                 name.starts_with("shared_expert_gate_sigmoid-") ||
                 name.starts_with("Qcur_normed-") || name.starts_with("Kcur_normed-") ||
@@ -104,12 +115,13 @@ struct Capture {
                 return false;
         }
         if (ask)
-            return boundary || (c.mode == "full" && (group || flash || name.ends_with("-37") ||
-                   name == "ple_embd" || name == "model.input_embed"));
+            return boundary || detail || ((trunk || c.mode == "full") &&
+                   (flash || name == "ple_embd" || name == "model.input_embed"));
         if (flash) {
             c.got_kv = true;
-            c.save("cache_k-3", t->src[1], c.positions);
-            c.save("cache_v-3", t->src[2], c.positions);
+            auto suffix = "-" + std::to_string(4*c.attention++ + 3);
+            c.save("cache_k"+suffix, t->src[1], c.positions);
+            c.save("cache_v"+suffix, t->src[2], c.positions);
         }
         // The last three columns of the four-tap window are the new cache state.
         if (name.starts_with("conv_output_silu-")) {
@@ -122,10 +134,11 @@ struct Capture {
 };
 
 int main(int argc, char** argv) {
-    check(argc == 5, "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain");
+    check(argc == 5, "Usage: swift_capture model.gguf lookup.gguf_file new_dir full|group|plain|trunk|greedy");
     check(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
     Capture capture(argv[3], argv[4]);
-    check(capture.mode == "plain" || capture.mode == "group" || capture.mode == "full", "Bad mode");
+    check(capture.mode == "plain" || capture.mode == "group" || capture.mode == "full" ||
+          capture.mode == "trunk" || capture.mode == "greedy", "Bad mode");
     setenv("VK_QSA_HISTORY", "1", 1);
     llama_backend_init();
     ggml_backend_dev_t devices[] = {ggml_backend_dev_by_name("Vulkan0"), nullptr};
@@ -150,7 +163,7 @@ int main(int argc, char** argv) {
     cp.n_threads = cp.n_threads_batch = 2;
     cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    if (capture.mode != "plain") {
+    if (capture.mode != "plain" && capture.mode != "greedy") {
         cp.cb_eval = Capture::eval;
         cp.cb_eval_user_data = &capture;
     }
@@ -187,6 +200,16 @@ int main(int argc, char** argv) {
     auto winner = decode(&ids.back(), 1, "logits.bin");
     write_bytes(capture.dir / "tokens.bin", ids.data(), ids.size() * sizeof(llama_token));
     std::printf("seed=13 greedy prompt=%d input=%d winner=%d\n", n, next, winner);
+    if (capture.mode == "trunk") check(capture.attention == 10, "Incomplete KV capture");
+    if (capture.mode == "greedy") {
+        std::vector<llama_token> generated{winner};
+        for (int step = 1; step < 64; ++step) {
+            const auto file = "logits-" + std::to_string(step) + ".bin";
+            winner = decode(&winner, 1, file.c_str());
+            generated.push_back(winner);
+        }
+        write_bytes(capture.dir/"greedy.bin",generated.data(),generated.size()*sizeof(llama_token));
+    }
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
