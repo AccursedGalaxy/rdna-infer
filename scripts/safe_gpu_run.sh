@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Guarded GPU benchmark runner: blocks unfiltered test-backend-ops runs,
 # enforces a wall-clock timeout, and aborts if AMD GPU junction temp spikes.
-# Usage: ./benchmarks/safe_gpu_run.sh [--timeout SEC] [--max-junction C] [--cooldown SEC] -- <cmd...>
+# Usage: ./scripts/safe_gpu_run.sh [--timeout SEC] [--max-junction C] [--cooldown SEC] -- <cmd...>
 
 TIMEOUT=60
 MAX_START_C=85
@@ -74,27 +74,50 @@ if [ "$cmd_base" = "test-backend-ops" ] || [ "$cmd_base" = "test-backend-ops.rea
   fi
 fi
 
-# Locate AMD GPU junction sensor (temp2_input) or fall back to edge (temp1_input).
-TEMP_FILE=""
-for hw in /sys/class/drm/card*/device/hwmon/hwmon*; do
-  if [ -r "$hw/temp2_input" ]; then
-    TEMP_FILE="$hw/temp2_input"
-    break
-  elif [ -r "$hw/temp1_input" ]; then
-    TEMP_FILE="$hw/temp1_input"
-    break
-  fi
-done
+lab="$(dirname "$0")/../../vk-evolve/runs/qwen4-lab"
+exec 8<"$0"
+flock -n 8 || { echo "GPU busy" >&2; exit 1; }
+if [[ -d "$lab" ]]; then
+  exec 9<"$lab/gpu.lock"
+  flock -n 9 || { echo "GPU busy" >&2; exit 1; }
+fi
 
-read_temp_c() {
-  if [ -n "$TEMP_FILE" ] && [ -r "$TEMP_FILE" ]; then
-    awk '{printf "%d", $1/1000}' "$TEMP_FILE"
-  else
-    echo 0
-  fi
+sensor() {
+  local label=$1 path
+  shift
+  for path in "$@"; do
+    if [[ -r "$path" && "$(<"$path")" == "$label" ]]; then
+      echo "${path%_label}_input"
+      return
+    fi
+  done
+  echo "Missing $label sensor" >&2
+  return 1
 }
 
-start_c="$(read_temp_c)"
+cpu=$(sensor Tctl /sys/class/hwmon/hwmon*/temp*_label)
+junction=$(sensor junction /sys/class/drm/card*/device/hwmon/hwmon*/temp*_label)
+gpu=${junction%/hwmon/*}
+total=$(<"$gpu/mem_info_vram_total")
+peak_bytes=0
+peak_cpu=0
+peak_c=0
+sample() {
+  local tctl used
+  read -r tctl <"$cpu" && read -r cur_c <"$junction" &&
+    read -r used <"$gpu/mem_info_vram_used" &&
+    [[ $tctl =~ ^[0-9]+$ && $cur_c =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || return 1
+  (( tctl > 0 && cur_c > 0 )) || return 1
+  cur_c=$((cur_c / 1000))
+  (( peak_cpu >= tctl )) || peak_cpu=$tctl
+  (( peak_c >= cur_c )) || peak_c=$cur_c
+  (( peak_bytes >= used )) || peak_bytes=$used
+  (( tctl < 90000 && cur_c < MAX_RUN_C && cur_c < 95 && total - used >= 2048*1048576 )) &&
+    [[ ! -e "$lab/vulkan-opt/STOP" && ! -e runs/phase0/STOP ]]
+}
+
+sample || { echo "REFUSED: sensor, thermal, VRAM or STOP guard" >&2; exit 1; }
+start_c=$cur_c
 if [ "$start_c" -ge "$MAX_START_C" ]; then
   echo "REFUSED: GPU junction temp is ${start_c}C (>= ${MAX_START_C}C start limit). Let it cool first." >&2
   exit 1
@@ -112,27 +135,21 @@ cleanup() {
 }
 trap cleanup INT TERM
 
-elapsed=0
-peak_c="$start_c"
+start_us=${EPOCHREALTIME/./}
 aborted=""
 
 while kill -0 "$CHILD_PID" 2>/dev/null; do
-  cur_c="$(read_temp_c)"
-  if [ "$cur_c" -gt "$peak_c" ]; then
-    peak_c="$cur_c"
-  fi
-  if [ "$cur_c" -ge "$MAX_RUN_C" ]; then
-    aborted="thermal limit (${cur_c}C >= ${MAX_RUN_C}C)"
+  if ! sample; then
+    aborted="sensor, thermal, VRAM or STOP guard"
     cleanup
     break
   fi
-  if [ "$elapsed" -ge "$TIMEOUT" ]; then
+  if (( ${EPOCHREALTIME/./} - start_us >= TIMEOUT * 1000000 )); then
     aborted="timeout (${TIMEOUT}s)"
     cleanup
     break
   fi
-  sleep 1
-  elapsed=$((elapsed + 1))
+  sleep 0.02
 done
 
 set +e
@@ -145,7 +162,7 @@ if [ -n "$aborted" ]; then
   exit 124
 fi
 
-echo "[safe_gpu_run] rc=${rc} elapsed=${elapsed}s start=${start_c}C peak=${peak_c}C" >&2
+echo "[safe_gpu_run] rc=$rc junction_peak=${peak_c}C Tctl_peak=${peak_cpu}mC vram_peak_bytes=$peak_bytes free_min_bytes=$((total - peak_bytes))" >&2
 if [ "$COOLDOWN" -gt 0 ]; then
   sleep "$COOLDOWN"
 fi
