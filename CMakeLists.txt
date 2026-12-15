@@ -10,6 +10,16 @@ find_package(Vulkan REQUIRED)
 add_compile_options(-Wall -Wextra -Wpedantic -ffp-contract=off)
 add_executable(expert_reference probes/expert_reference.cpp)
 
+set(SWIFT_ROOT "" CACHE PATH "Pinned reference checkout for the optional capture probe")
+if(SWIFT_ROOT)
+    add_executable(swift_capture probes/swift_capture.cpp)
+    target_include_directories(swift_capture SYSTEM PRIVATE
+        ${SWIFT_ROOT}/include ${SWIFT_ROOT}/ggml/include)
+    foreach(lib llama ggml ggml-base ggml-cpu ggml-vulkan)
+        target_link_libraries(swift_capture PRIVATE ${SWIFT_ROOT}/build/bin/lib${lib}.so)
+    endforeach()
+endif()
+
 add_executable(vk_dma_probe probes/vk_dma_probe.cpp)
 target_link_libraries(vk_dma_probe PRIVATE Vulkan::Vulkan)
 target_compile_options(vk_dma_probe PRIVATE -Wno-missing-field-initializers)
