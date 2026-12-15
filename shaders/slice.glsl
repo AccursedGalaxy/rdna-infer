@@ -11,7 +11,6 @@ layout(binding=0, std430) readonly buffer Slab { uint w[]; };
 layout(binding=1, std430) buffer State { float v[]; };
 layout(push_constant) uniform Args {
     uint dst, x, y, z, a, b, c, d, e, f, g, h;
-    uint slots[8];
 } p;
 
 uint byte_at(uint offset) {

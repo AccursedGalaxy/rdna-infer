@@ -6,7 +6,8 @@
 layout(local_size_x=64) in;
 layout(binding=2,std430) buffer HostCache { uint kv[]; };
 
-#define positions p.c
+// Decode replays a fixed command buffer. The isolated probe supplies p.c directly.
+#define positions (p.f==0 ? p.c : floatBitsToUint(v[p.f])-p.g)
 #define pools (positions/4)
 
 uint address(uint kind, uint head, uint pos) {
@@ -138,7 +139,7 @@ void main() {
         }
         sum = subgroupAdd(sum);
         if (lane==0) v[p.dst+row] = sum*inversesqrt(float(p.a));
-    } else if (op == 2 && lane == 0) {
+    } else if (op == 2 && lane == 0 && (p.f==0 || row<pools)) {
         precise float score = 0;
         for (uint h = 0; h < 4; ++h) {
             precise float s = 0;
@@ -164,6 +165,7 @@ void main() {
             store_pair(addr+68*(lane%4),(lane < 8 ? p.x : p.y)+64*(lane%8));
         }
     } else if (op == 5) { // Gather only selected cells from imported RAM.
+        if (p.f!=0 && i/1024>=positions) return;
         uint j = i%256, head = (i/256)%2, kind = (i/512)%2;
         uint pos = floatBitsToUint(v[p.x+i/1024]);
         if (pos>=positions) return;
@@ -184,14 +186,19 @@ void main() {
     } else if (op == 7) {
         v[p.dst+i] = v[p.x+i]*sigmoid(v[p.y+(i/256)*512+256+i%256]);
     } else if (op == 8) {
+        if (positions%4!=0) { v[p.dst+i] = 0; return; }
         precise float sum = v[p.x+i];
         for (uint j=1; j<4; ++j) sum += v[p.x+128*j+i];
         v[p.dst+i] = sum*0.25;
     } else if (op == 9) {
         // Both raw and pooled index keys pass through a Q8_0 cache row.
+        if ((p.y==1 && positions!=14) || (p.y==3 && positions%4!=0)) return;
+        uint dst = p.dst;
+        if (p.y==2) dst += 128*((positions-1)%4);
+        if (p.y==3) dst += 128*(pools-1);
         float a = v[p.x+i], peak = abs(a);
         for (uint j=1; j<32; j*=2) peak = max(peak,subgroupShuffleXor(peak,j));
         float d = peak/127.0;
-        v[p.dst+i] = round(a*(d==0 ? 0 : 127.0*(1.0/peak)))*unpackHalf2x16(half_rne(d)).x;
+        v[dst+i] = round(a*(d==0 ? 0 : 127.0*(1.0/peak)))*unpackHalf2x16(half_rne(d)).x;
     }
 }

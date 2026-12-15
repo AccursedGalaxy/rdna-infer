@@ -227,13 +227,15 @@ struct Compute {
     }
 
     using ExpertPool = std::array<Buffer,8>;
-    void bind_buffers(u32 push_bytes, Buffer history = {}, const ExpertPool* experts = nullptr) {
-        const u32 count = experts ? 4 : history.handle ? 3 : 2;
-        VkDescriptorSetLayoutBinding bindings[4]{};
+    void bind_buffers(u32 push_bytes, Buffer history = {}, const ExpertPool* experts = nullptr,
+                      const std::vector<Buffer>& banks = {}) {
+        const u32 count = !banks.empty() ? 5 : experts ? 4 : history.handle ? 3 : 2;
+        VkDescriptorSetLayoutBinding bindings[5]{};
         for (u32 i = 0; i < count; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         if (experts) bindings[3].descriptorCount = experts->size();
-        const u32 total = experts ? 3 + experts->size() : count;
+        if (!banks.empty()) bindings[4].descriptorCount = 40;
+        const u32 total = experts ? 3 + experts->size() + (banks.empty() ? 0 : 40) : count;
         VkDescriptorSetLayoutCreateInfo lc{};
         lc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         lc.bindingCount = count;
@@ -251,11 +253,15 @@ struct Compute {
         alloc.descriptorSetCount = 1;
         alloc.pSetLayouts = &layout;
         VK_CHECK(vkAllocateDescriptorSets(device, &alloc, &set));
-        VkDescriptorBufferInfo info[11] = {{weights.handle, 0, weights.size}, {vectors.handle, 0, vectors.size},
+        VkDescriptorBufferInfo info[51] = {{weights.handle, 0, weights.size}, {vectors.handle, 0, vectors.size},
                                          {history.handle, 0, history.size}};
         if (experts)
             for (size_t i=0; i<experts->size(); ++i)
                 info[3+i] = {(*experts)[i].handle,0,(*experts)[i].size};
+        for (u32 i=0; !banks.empty() && i<40; ++i) {
+            const auto& bank = banks[i%banks.size()];
+            info[11+i] = {bank.handle,0,bank.size};
+        }
         VkWriteDescriptorSet write{};
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet = set;

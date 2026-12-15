@@ -116,8 +116,9 @@ void main() {
     }
     uint rank = row / p.b;
     uint blocks = p.a/256;
-    bank = p.slots[rank]%8;
-    uint base = (p.slots[rank]/8)*4096+p.y+(row%p.b)*blocks*p.c;
+    uint slot = floatBitsToUint(v[p.d+rank]) & 0x7fffffffu;
+    bank = slot%8;
+    uint base = (slot/8)*p.e+p.y+(row%p.b)*blocks*p.c;
     if (mode >= 2) {
         float result = resident(base,p.x+(mode==3 ? rank*p.a : 0),blocks,lane);
         if (lane==0) v[p.dst+row] = result;
