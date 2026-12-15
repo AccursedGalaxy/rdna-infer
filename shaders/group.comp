@@ -94,8 +94,8 @@ void main() {
         for (uint j=0; j<tail; ++j) put(p.y+j,tags[next+j]);
         put(p.b+p.a,invalid!=0 ? 0xffffffffu : (jobs<<16)|misses);
         command(p.dst,p.e,misses);
-        command(p.dst+3,32,jobs);
-        command(p.dst+6,64,jobs);
+        command(p.dst+3,16,jobs);
+        command(p.dst+6,16,jobs);
     }
     barrier();
     for (uint i=lane; i<8*p.c; i+=64) {

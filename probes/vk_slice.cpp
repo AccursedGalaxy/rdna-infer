@@ -23,8 +23,6 @@ struct Runner : Compute {
     VkCommandBuffer cmd{};
     bool exact = true;
     std::vector<Buffer> banks;
-    using HostMemory = std::unique_ptr<uint8_t,decltype(&std::free)>;
-    std::vector<HostMemory> imported;
     ExpertPool cache{};
     u32 per_bank = 0;
     VkFence completed{};
@@ -468,14 +466,6 @@ struct Slice : Runner {
             require(length == index.at(name("ffn_gate_exps.weight")).stride*256 && length%(256*4096)==0,
                     "Invalid expert bank");
             strides[layer] = length/256;
-            if (chunk) {
-                imported.emplace_back(static_cast<uint8_t*>(std::aligned_alloc(4096,length)),std::free);
-                auto* host = imported.back().get();
-                require(host,"Cannot allocate expert bank");
-                read_file(path,host,length);
-                banks.push_back(allocate(length,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,coherent,host));
-                continue;
-            }
             banks.push_back(allocate(length,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                      coherent|VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
             read_file(path,map(banks.back()),length);

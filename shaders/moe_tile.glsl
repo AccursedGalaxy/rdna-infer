@@ -5,8 +5,9 @@ uint bank;
 
 // Eight waves share the activations of 32 output rows. Keep scales
 // separate so every 16-value dot reads an aligned vector.
-shared ivec4 X[32*16];
-shared float scales[32];
+const uint xBlocks = gateUp ? 1u : 2u;
+shared ivec4 X[xBlocks * 32u * 16u];
+shared float scales[xBlocks * 32u];
 const uint gridSize = op==21 ? 512u : (gateUp && op==22 ? 2048u : 0u);
 shared uint grid[gridSize==0 ? 1 : gridSize];
 shared uint R[32];
@@ -124,12 +125,12 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     const uint blocks = gateUp ? 8u : 2u;
     const uint rows = gateUp ? 512u : 2048u;
-    uint plane = gateUp ? wave/4 : 0;
-    uint row = (gateUp ? 16u : 32u)*gl_WorkGroupID.x + 4*(gateUp ? wave%4 : wave) + lane/8;
-    uint base = (slot >> 3) * p.e + p.y + (plane * 4096u + row * blocks) * p.c;
+    const uint rowPairStride = gateUp ? 16u : 32u;
+    const uint rowTiles = gateUp ? 1u : 2u;
+    uint plane = gateUp ? wave / 4u : 0u;
     uint dst_base = plane == 0u ? p.dst : p.a;
-    for (uint i=gl_LocalInvocationID.x; i<gridSize; i+=256)
-        grid[i] = w[p.z/4+i];
+    for (uint i = gl_LocalInvocationID.x; i < gridSize; i += 256u)
+        grid[i] = w[p.z / 4u + i];
     uint s_lane = lane & 7u;
     uint row_base_lane = lane & ~7u;
 
@@ -138,64 +139,110 @@ void main() {
         if (wave == 0u && lane < cnt) R[lane] = floatBitsToUint(v[list + base_t + lane]);
         barrier();
 
-        uint P = cnt <= 8u ? 8u : cnt <= 16u ? 4u : 2u;
-        uint T = 8u / P;
-        uint s = s_lane & (P - 1u);
-        uint tt = s_lane / P;
-
-        float acc[8];
-        [[unroll]] for (uint j = 0u; j < 8u; ++j) acc[j] = 0.0;
-
-        [[dont_unroll]] for (uint b=0; b<blocks; ++b) {
-            for (uint t=gl_LocalInvocationID.x/16; t<cnt; t+=16) {
-                uint route = R[t];
-                uint src = p.x + (route>>3)*tokenStride + (gateUp ? 0u : (route&7u)*130u) + 65*b;
-                uint g = gl_LocalInvocationID.x%16, at = src+1+4*g;
-                X[x_index(t,g)] = floatBitsToInt(vec4(v[at],v[at+1],v[at+2],v[at+3]));
-                if (g==0) scales[t] = v[src];
-            }
-            barrier();
-
-            uint qb = base + b * p.c;
-            float d = block_scale(qb) * fmt_scale();
-            [[dont_unroll]] for (uint half_b = 0u; half_b < 2u; ++half_b) {
-                uint g_own = 8u * half_b + s_lane;
-                uint level;
-                ivec4 q_own = unpack16_folded(qb, g_own, level);
-                float sc_own = d * float(2u * level + 1u);
-
-                [[dont_unroll]] for (uint r = 0u; r < T; ++r) {
-                    uint owner = row_base_lane + s + P * r;
-                    uint g = 8u * half_b + s + P * r;
-                    ivec4 weights = q_own;
-                    float sc = sc_own;
-                    if (T!=1) {
-                        weights = subgroupShuffle(q_own,owner);
-                        sc = subgroupShuffle(sc_own,owner);
-                    }
-                    // Clamp unused accumulators to a live row. Only the store
-                    // needs a token mask, including the final partial group.
-                    [[unroll]] for (uint j=0; j<8; ++j) {
-                        uint tok = min(T*j+tt,cnt-1);
-                        ivec4 x = X[x_index(tok,g)];
-                        int dot = dotPacked4x8EXT(weights.x,x.x) + dotPacked4x8EXT(weights.y,x.y)
-                                + dotPacked4x8EXT(weights.z,x.z) + dotPacked4x8EXT(weights.w,x.w);
-                        acc[j] = fma(sc*scales[tok],float(dot),acc[j]);
-                    }
+        if (!gateUp) {
+            [[unroll]] for (uint b = 0u; b < 2u; ++b) {
+                for (uint t = gl_LocalInvocationID.x / 16u; t < cnt; t += 16u) {
+                    uint route = R[t];
+                    uint src = p.x + (route >> 3) * tokenStride + (route & 7u) * 130u + 65u * b;
+                    uint g = gl_LocalInvocationID.x % 16u, at = src + 1u + 4u * g;
+                    X[b * 512u + x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
+                    if (g == 0u) scales[b * 32u + t] = v[src];
                 }
             }
             barrier();
         }
 
-        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-            uint tok = T * j + tt;
-            float sum = acc[j];
-            if (P >= 8u) sum += subgroupShuffleXor(sum, 4u);
-            if (P >= 4u) sum += subgroupShuffleXor(sum, 2u);
-            sum += subgroupShuffleXor(sum, 1u);
-            if (s == 0u && tok < cnt) {
-                uint route = R[tok];
-                v[dst_base + (route >> 3) * tokenStride + (route & 7u) * rows + row] = sum;
+        uint P = cnt <= 8u ? 8u : cnt <= 16u ? 4u : 2u;
+        uint T = 8u / P;
+        uint s = s_lane & (P - 1u);
+        uint tt = s_lane / P;
+
+        [[dont_unroll]] for (uint rt = 0u; rt < rowTiles; ++rt) {
+            uint row0 = (gateUp ? 32u : 128u) * gl_WorkGroupID.x + (gateUp ? 0u : 64u * rt)
+                      + 4u * (gateUp ? wave % 4u : wave) + lane / 8u;
+            uint row1 = row0 + rowPairStride;
+            uint base0 = (slot >> 3) * p.e + p.y + (plane * 4096u + row0 * blocks) * p.c;
+            uint base1 = base0 + rowPairStride * blocks * p.c;
+
+            float acc0[8], acc1[8];
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                acc0[j] = 0.0;
+                acc1[j] = 0.0;
+            }
+
+            [[dont_unroll]] for (uint b = 0u; b < blocks; ++b) {
+                if (gateUp) {
+                    for (uint t = gl_LocalInvocationID.x / 16u; t < cnt; t += 16u) {
+                        uint route = R[t];
+                        uint src = p.x + (route >> 3) * tokenStride + 65u * b;
+                        uint g = gl_LocalInvocationID.x % 16u, at = src + 1u + 4u * g;
+                        X[x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
+                        if (g == 0u) scales[t] = v[src];
+                    }
+                    barrier();
+                }
+
+                uint b_lds = gateUp ? 0u : b;
+                float sx[8];
+                [[unroll]] for (uint j = 0u; j < 8u; ++j)
+                    if (T * j < cnt) sx[j] = scales[b_lds * 32u + min(T * j + tt, cnt - 1u)];
+
+                uint qb0 = base0 + b * p.c;
+                uint qb1 = base1 + b * p.c;
+                float d0 = block_scale(qb0) * fmt_scale();
+                float d1 = block_scale(qb1) * fmt_scale();
+                [[dont_unroll]] for (uint half_b = 0u; half_b < 2u; ++half_b) {
+                    uint g_own = 8u * half_b + s_lane;
+                    uint level0, level1;
+                    ivec4 q_own0 = unpack16_folded(qb0, g_own, level0);
+                    ivec4 q_own1 = unpack16_folded(qb1, g_own, level1);
+                    float sc_own0 = d0 * float(2u * level0 + 1u);
+                    float sc_own1 = d1 * float(2u * level1 + 1u);
+
+                    [[dont_unroll]] for (uint r = 0u; r < T; ++r) {
+                        uint owner = row_base_lane + s + P * r;
+                        uint g = 8u * half_b + s + P * r;
+                        ivec4 w0 = q_own0, w1 = q_own1;
+                        float sc0 = sc_own0, sc1 = sc_own1;
+                        if (T != 1u) {
+                            w0 = subgroupShuffle(q_own0, owner);
+                            w1 = subgroupShuffle(q_own1, owner);
+                            sc0 = subgroupShuffle(sc_own0, owner);
+                            sc1 = subgroupShuffle(sc_own1, owner);
+                        }
+                        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                            if (T * j < cnt) {
+                                uint tok = min(T * j + tt, cnt - 1u);
+                                ivec4 x = X[b_lds * 512u + x_index(tok, g)];
+                                int dot0 = dotPacked4x8EXT(w0.x, x.x) + dotPacked4x8EXT(w0.y, x.y)
+                                         + dotPacked4x8EXT(w0.z, x.z) + dotPacked4x8EXT(w0.w, x.w);
+                                int dot1 = dotPacked4x8EXT(w1.x, x.x) + dotPacked4x8EXT(w1.y, x.y)
+                                         + dotPacked4x8EXT(w1.z, x.z) + dotPacked4x8EXT(w1.w, x.w);
+                                acc0[j] = fma(sc0 * sx[j], float(dot0), acc0[j]);
+                                acc1[j] = fma(sc1 * sx[j], float(dot1), acc1[j]);
+                            }
+                        }
+                    }
+                }
+                if (gateUp) barrier();
+            }
+
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                if (T * j < cnt) {
+                    uint tok = T * j + tt;
+                    float sum0 = acc0[j];
+                    float sum1 = acc1[j];
+                    if (P >= 8u) { sum0 += subgroupShuffleXor(sum0, 4u); sum1 += subgroupShuffleXor(sum1, 4u); }
+                    if (P >= 4u) { sum0 += subgroupShuffleXor(sum0, 2u); sum1 += subgroupShuffleXor(sum1, 2u); }
+                    sum0 += subgroupShuffleXor(sum0, 1u);
+                    sum1 += subgroupShuffleXor(sum1, 1u);
+                    if (s == 0u && tok < cnt) {
+                        uint route = R[tok];
+                        uint out_at = dst_base + (route >> 3) * tokenStride + (route & 7u) * rows;
+                        v[out_at + row0] = sum0;
+                        v[out_at + row1] = sum1;
+                    }
+                }
             }
         }
         barrier();
