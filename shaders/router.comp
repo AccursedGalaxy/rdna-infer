@@ -7,6 +7,7 @@ layout(binding=4,std430) readonly buffer Source { uvec4 data[]; } banks[42];
 
 uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }
+#include "lru.glsl"
 
 // One lane updates the global LRU in rank order. The list survives prompt restore.
 shared uint owner[256];
@@ -24,30 +25,9 @@ void resolve(uint ids, uint token) {
             uint first = owner[id];
             put(first,get(first) | ((rank+1)<<(4*token)));
         }
-        uint slot = get(p.y+key);
-        bool miss = slot==0xffffffffu;
-        if (miss) {
-            slot = head;
-            uint old = get(p.z+3+3*slot);
-            if (old!=0xffffffffu) put(p.y+old,0xffffffffu);
-            put(p.z+3+3*slot,key);
-            put(p.y+key,slot);
-            ++misses;
-        }
-        uint node = p.z+1+3*slot;
-        uint next = get(node+1);
-        if (slot==head) head = next;
-        else if (next!=head) {
-            uint prev = get(node);
-            uint tail = get(p.z+1+3*head);
-            put(p.z+2+3*prev,next);
-            put(p.z+1+3*next,prev);
-            put(p.z+2+3*tail,slot);
-            put(p.z+1+3*head,slot);
-            put(node,tail);
-            put(node+1,head);
-        }
-        put(ids+16+rank,slot | (uint(miss)<<31));
+        uint slot = touch(key,head);
+        misses += slot>>31;
+        put(ids+16+rank,slot);
     }
     put(p.z,head);
     put(p.b+p.a,misses);
@@ -72,7 +52,7 @@ void main() {
         for (uint j=lane; j<256; j+=64) owner[j]=0;
         barrier();
     }
-    for (uint t=0; t<batch; ++t) {
+    for (uint t=tokenIndex; t<tokenIndex+batch; ++t) {
         uint ids = p.dst+t*tokenStride;
         float a[4], peak = -3.402823e38;
         for (uint j = 0; j < 4; ++j) {
@@ -95,6 +75,12 @@ void main() {
                 if (a[j] == best) id = min(id,64*j+lane);
             id = subgroupMin(id);
             if (id==256) {
+#ifdef PREFILL
+                if (lane<8) {
+                    put(ids+lane,256);
+                    v[ids+8+lane] = 0;
+                }
+#else
                 // Keep downstream accesses in range until the host checks the count.
                 if (lane==0) put(p.b+p.a,0xffffffffu);
                 if (lane<8) for (uint k=t; k<batch; ++k) {
@@ -102,6 +88,7 @@ void main() {
                     if (batch>1) put(p.dst+k*tokenStride+24+lane,0);
                     v[p.dst+k*tokenStride+8+lane] = 0;
                 }
+#endif
                 return;
             }
             if (lane == id%64) {
@@ -111,7 +98,9 @@ void main() {
             if (lane == 0) put(ids+rank,id);
             if (lane == rank) selected = best;
         }
+#ifndef PREFILL
         if (lane==0) resolve(ids,t);
+#endif
         float norm = max(subgroupAdd(owned),6.103515625e-5);
         if (lane < 8) v[ids+8+lane] = selected*(1.0/norm);
     }

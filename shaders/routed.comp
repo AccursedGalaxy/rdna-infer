@@ -178,8 +178,19 @@ void main() {
     bool paired = op==21 && mode==3;
     if (paired) row = 2*row+lane/16;
     uint rows = (mode&1)==0 ? 512 : 2048;
-    uint rank = row / rows;
     uint blocks = (mode&1)==0 ? 8 : 2;
+#ifdef PREFILL
+    uint job = p.d+6*gl_WorkGroupID.y;
+    uint slot = floatBitsToUint(v[job]);
+    uint n = floatBitsToUint(v[job+1]);
+    for (uint t=0; t<batch; ++t) {
+        uint route = floatBitsToUint(v[job+2+min(t,n-1)]);
+        uint base = (route/8)*tokenStride;
+        outputs[t] = t<n ? p.dst+base+(route%8)*rows+row : 0;
+        sources[t] = p.x+base+((mode&1)==0 ? 0 : (route%8)*(mode==1 ? 130 : 512));
+    }
+#else
+    uint rank = row / rows;
     uint mask = batch==1 ? rank+1 : floatBitsToUint(v[p.d+off+8+rank]);
     if (mask==0) return;
     for (uint t=0; t<batch; ++t) {
@@ -188,6 +199,7 @@ void main() {
         sources[t] = p.x+t*tokenStride+((mode&1)==0 ? 0 : (r-1)*(mode==1 ? 130 : 512));
     }
     uint slot = floatBitsToUint(v[p.d+off+rank]) & 0x7fffffffu;
+#endif
     bank = slot%8;
     uint base = (slot/8)*p.e+p.y+(row%rows)*blocks*p.c;
     if (mode >= 2) {

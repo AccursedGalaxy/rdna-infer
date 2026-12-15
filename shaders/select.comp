@@ -1,4 +1,7 @@
 #version 460
+#ifdef PREFILL
+#define POSITIONAL
+#endif
 #include "slice.glsl"
 layout(local_size_x=64) in;
 layout(binding=1,std430) buffer Scratch { uint u[]; };
@@ -7,6 +10,13 @@ shared uint bins[256];
 // Nonnegative FP32 scores sort by unsigned bits. Each pass fixes one byte
 // of the threshold and carries the rank within the winning bucket.
 void main() {
+#ifdef PREFILL
+    p = baseArgs;
+    p.c += tokenIndex;
+    p.dst += tokenIndex*tokenStride;
+    p.x += tokenIndex*tokenStride;
+    p.y += tokenIndex*tokenStride;
+#endif
     uint lane = gl_SubgroupInvocationID;
     uint tile = gl_WorkGroupID.x;
     uint i = tile*64+lane;

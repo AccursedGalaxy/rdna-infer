@@ -9,6 +9,7 @@ find_package(Vulkan REQUIRED)
 
 add_compile_options(-Wall -Wextra -Wpedantic -ffp-contract=off)
 add_executable(expert_reference probes/expert_reference.cpp)
+add_executable(prefill_state_test probes/prefill_state_test.cpp)
 
 set(SWIFT_ROOT "" CACHE PATH "Pinned reference checkout for the optional capture probe")
 if(SWIFT_ROOT)
@@ -58,12 +59,19 @@ add_custom_command(TARGET vk_slice POST_BUILD
             ${CMAKE_CURRENT_BINARY_DIR}/rdna-infer VERBATIM)
 target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-foreach(kernel projection dense block norm router routed qsa nextn)
+foreach(kernel projection dense block norm router routed qsa nextn
+               prefill_projection prefill_dense prefill_block prefill_norm prefill_router
+               prefill_routed prefill_qsa prefill_select prefill_group)
+    string(REGEX REPLACE "^prefill_" "" source "${kernel}")
+    set(flags)
+    if(kernel MATCHES "^prefill_")
+        set(flags -DPREFILL=1)
+    endif()
     set(spv ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv)
     add_custom_command(OUTPUT ${spv}
-        COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${kernel}.comp -o ${spv}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${flags} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}.comp -o ${spv}
         COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${spv}
-        DEPENDS shaders/${kernel}.comp shaders/slice.glsl shaders/q8k.glsl VERBATIM)
+        DEPENDS shaders/${source}.comp shaders/slice.glsl shaders/q8k.glsl shaders/lru.glsl VERBATIM)
     target_sources(vk_slice PRIVATE ${spv})
 endforeach()
 

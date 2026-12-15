@@ -2,8 +2,16 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(constant_id=0) const uint op = 0;
 layout(constant_id=3) const uint batch = 1;
+#ifdef PREFILL
+const uint tokenStride = 512u<<10;
+#define tokenIndex gl_WorkGroupID.z
+#if defined(MATRIX) && !defined(POSITIONAL)
+#define POSITIONAL
+#endif
+#else
 const uint tokenStride = 16u<<20;
 #define tokenIndex (batch==1 ? 0u : gl_WorkGroupID.z)
+#endif
 #ifdef MATRIX
 layout(local_size_x_id=1) in;
 layout(constant_id=2) const uint columns = 2048;
@@ -54,7 +62,18 @@ uint half_rne(float x) {
 }
 
 #ifdef MATRIX
+#ifdef PREFILL
+void matrix_tile() {
+    p = baseArgs;
+    uint off = gl_WorkGroupID.z*batch*tokenStride;
+    p.x += off;
+    p.dst += off;
+}
+#endif
 void store_sum(uint row, float acc, uint token) {
+#ifdef PREFILL
+    if (gl_WorkGroupID.z*batch+token>=p.h) return;
+#endif
     uint dst = p.dst+row+token*(op==113 ? 2048 : tokenStride);
     float sum = subgroupAdd(acc);
     if (gl_WorkGroupSize.x > 64) {
