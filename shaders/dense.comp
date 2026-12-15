@@ -94,8 +94,13 @@ float q5k(uint row, uint lane) {
     return acc;
 }
 
+int iq4_value(uint q) {
+    // Four signed grid entries per word.
+    const uvec4 grid = uvec4(0xbfad9881u,0xf6eaddcfu,0x26190d01u,0x71594535u);
+    return bitfieldExtract(int(grid[(q>>2)&3]),int(q&3)*8,8);
+}
+
 float iq4(uint row, uint lane) {
-    const int grid[16] = int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
     uint g = lane%8;
     float acc = 0;
     for (uint b = lane/8; b < columns/256; b += gl_WorkGroupSize.x/8) {
@@ -112,7 +117,7 @@ float iq4(uint row, uint lane) {
                 uint word = 0;
                 for (uint k=0; k<4; ++k) {
                     uint q = packed[j%4] >> (8*k+4*(j/4));
-                    word |= (uint(grid[q&15])&255) << (8*k);
+                    word |= (uint(iq4_value(q))&255) << (8*k);
                 }
                 total += dotPacked4x8EXT(int(word),floatBitsToInt(v[x+1+j]));
             }
@@ -124,7 +129,7 @@ float iq4(uint row, uint lane) {
             for (int i = 7; i >= 0; --i) {
                 uint j = k + uint(i%4);
                 uint q = packed[k/4] >> (8*(i%4)+4*(i/4));
-                part = fma(v[p.x+256*b+32*g+j+16*(i/4)], float(grid[q&15]), part);
+                part = fma(v[p.x+256*b+32*g+j+16*(i/4)], float(iq4_value(q)), part);
             }
         acc = fma(scale, part, acc);
     }

@@ -25,8 +25,6 @@ void main() {
         for (uint j = i; j < 8192; j += 2048)
             outval = fma(v[p.x+j], sigmoid(v[p.y+j]), outval);
         outval *= 0.25;
-    } else if (op == 2) {
-        outval = fma(v[p.y+i%2048],2.0*sigmoid(v[p.z+i/2048]),v[p.x+i]);
     } else if (op == 3) { // causal convolution and history shift
         uint hist = mode == 0 ? 3 : 9;
         uint base = p.y + hist*i;
@@ -90,7 +88,6 @@ void main() {
         outval = residual;
     }
     else if (op == 10) outval = silu(v[p.x+i])*v[p.y+i];
-    else if (op == 11) outval = v[p.x+i]*sigmoid(v[p.y]);
     else if (op == 12) {
         precise float sum = 0;
         for (uint j = 0; j < 8; ++j) {
@@ -99,7 +96,9 @@ void main() {
             sum += term;
         }
         v[p.dst+i] = sum;
-        precise float result = sum+v[p.a+i];
+        precise float shared_value = v[p.a+i]*sigmoid(v[p.f]);
+        v[p.g+i] = shared_value;
+        precise float result = sum+shared_value;
         v[p.b+i] = result;
         for (uint j=0; j<4; ++j) {
             uint at = 2048*j+i;

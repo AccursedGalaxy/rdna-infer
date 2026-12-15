@@ -434,9 +434,17 @@ struct Slice : Runner {
         return element(9,8192,residual,gated,conv);
     }
 
-    std::pair<u32,u32> mixer(u32 residual, bool ffn) {
+    std::pair<u32,u32> mixer(u32& residual, u32 attn=0, u32 inject=0) {
+        bool ffn = attn!=0;
         std::string prefix = ffn ? "hc_ffn_" : "hc_attn_";
-        u32 normalized = norm(residual,weight(prefix+"norm.weight"),2048,4,2048,2048);
+        u32 gamma = weight(prefix+"norm.weight");
+        u32 normalized = alloc(8192);
+        if (ffn) {
+            u32 combined = alloc(8192);
+            dispatch("norm",3,{normalized,residual,gamma,0,2048,2048,2048,attn,inject,combined},4,512);
+            residual = combined;
+            note("hc_combine",residual,8192);
+        } else dispatch("norm",0,{normalized,residual,gamma,0,2048,2048,2048},4,512);
         note("hc_norm",normalized,8192,ffn);
         u32 activated = matrix(prefix+"down_inject",8,normalized,8192,260);
         u32 gate = matrix(prefix+"up",8,activated,256,8192);
@@ -564,8 +572,8 @@ struct Slice : Runner {
         u32 hidden = element(10,512,gate,up);
         u32 shared = matrix("ffn_down_shexp",8,hidden,512,2048);
         note("ffn_shexp",shared,2048);
-        shared = element(11,2048,shared,scale);
-        note("ffn_shexp_gated",shared,2048);
+        u32 gated = alloc(2048);
+        note("ffn_shexp_gated",gated,2048);
         mark(Shared);
 
         auto quantize = [&](u32 src, u32 blocks) {
@@ -607,7 +615,7 @@ struct Slice : Runner {
         u32 down = expert("down",resident ? h : quantize(h,16),true);
         u32 terms = alloc(16384);
         u32 sum = alloc(2048), result = alloc(2048), combined = alloc(8192);
-        dispatch("block",12,{sum,down,ids+8,terms,shared,result,combined,residual,scatter},32);
+        dispatch("block",12,{sum,down,ids+8,terms,shared,result,combined,residual,scatter,scale,gated},32);
         note("ffn_moe_weighted",terms,16384);
         note("ffn_moe_out",sum,2048);
         note("ffn_out",result,2048);
@@ -624,13 +632,11 @@ struct Slice : Runner {
         }
         for (layer=0; layer<layers; ++layer) {
             if (layer==1) residual = ple(residual);
-            auto [x,inject] = mixer(residual,false);
+            auto [x,inject] = mixer(residual);
             mark(Dense);
             u32 attn = layer%4==3 ? qsa(x) : gdn(x);
             mark(layer%4==3 ? Qsa : Gdn);
-            residual = element(2,8192,residual,attn,inject);
-            note("hc_combine",residual,8192);
-            auto [y,scatter] = mixer(residual,true);
+            auto [y,scatter] = mixer(residual,attn,inject);
             mark(Dense);
             residual = ffn(y,residual,scatter);
             mark(Routed);
