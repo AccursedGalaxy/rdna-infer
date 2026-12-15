@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_quad : require
 #define MATRIX
 #include "slice.glsl"
 
@@ -84,12 +85,9 @@ void q5_float(uint row, uint lane, inout float acc[batch]) {
             float scale = float(scale6(base,g,0)), off = float(scale6(base,g,1));
             for (uint t=0; t<batch; ++t) {
                 float part = 0;
-                vec4 x;
-                for (int k=3; k>=0; --k) {
-                    uint j = start+16*(k/2)+k%2;
-                    x[k] = v[p.x+t*tokenStride+256*b+32*g+j];
+                vec4 x = values(p.x+2048+t*tokenStride+256*b+32*g+2*start);
+                for (int k=3; k>=0; --k)
                     part = fma(x[k],float(bitfieldExtract(qs,8*k,8)),part);
-                }
                 sum[t] = fma(part,scale,sum[t]);
                 offset[t] = fma(x.x+x.y+x.z+x.w,off,offset[t]);
             }
@@ -124,10 +122,8 @@ void packed_k(uint row, uint lane, inout float acc[batch]) {
     }
 }
 
-int iq4_value(uint q) {
-    // Four signed grid entries per word.
-    const uvec4 grid = uvec4(0xbfad9881u,0xf6eaddcfu,0x26190d01u,0x71594535u);
-    return bitfieldExtract(int(grid[(q>>2)&3]),int(q&3)*8,8);
+int iq4_pair(uint q) {
+    return floatBitsToInt(v[p.z+(q&255)]);
 }
 
 void iq4(uint row, uint lane, inout float acc[batch]) {
@@ -146,8 +142,8 @@ void iq4(uint row, uint lane, inout float acc[batch]) {
             for (uint j=0; j<8; ++j) {
                 uint word = 0;
                 for (uint k=0; k<4; ++k) {
-                    uint q = packed[j%4] >> (8*k+4*(j/4));
-                    word |= (uint(iq4_value(q))&255) << (8*k);
+                    int pair = iq4_pair(packed[j%4] >> (8*k));
+                    word |= ((uint(pair) >> (8*(j/4)))&255) << (8*k);
                 }
                 for (uint t=0; t<batch; ++t)
                     total[t] += dotPacked4x8EXT(int(word),floatBitsToInt(v[x+1+j+t*tokenStride]));
@@ -158,13 +154,16 @@ void iq4(uint row, uint lane, inout float acc[batch]) {
         }
         float part[batch];
         for (uint t=0; t<batch; ++t) part[t]=0;
-        for (uint k = 0; k < 16; k += 4)
+        for (uint k = 0; k < 16; k += 4) {
+            ivec4 pairs;
+            for (int i=0; i<4; ++i) pairs[i] = iq4_pair(packed[k/4] >> (8*i));
             for (int i = 7; i >= 0; --i) {
                 uint j = k + uint(i%4);
-                uint q = packed[k/4] >> (8*(i%4)+4*(i/4));
+                int q = bitfieldExtract(pairs[i%4],8*(i/4),8);
                 for (uint t=0; t<batch; ++t)
-                    part[t] = fma(v[p.x+t*tokenStride+256*b+32*g+j+16*(i/4)],float(iq4_value(q)),part[t]);
+                    part[t] = fma(v[p.x+t*tokenStride+256*b+32*g+j+16*(i/4)],float(q),part[t]);
             }
+        }
         for (uint t=0; t<batch; ++t) acc[t] = fma(scale,part[t],acc[t]);
     }
 }
@@ -180,10 +179,12 @@ void main() {
     else if (op == 8) {
         for (uint k = 8*lane; k < columns; k += 8*gl_WorkGroupSize.x) {
             uint base = p.y + 34*((row*columns+k)/32);
-            uint j = base + 2 + k%32;
-            uint at = j/4;
+            // The first lane's window includes the shared Q8_0 scale.
+            uint at = base/4 + (k%32)/4;
             uvec3 words = uvec3(w[at],w[at+1],w[at+2]);
-            uvec2 packed = (j&2)==0 ? words.xy : (words.xy>>16) | (words.yz<<16);
+            uint scales = subgroupQuadBroadcast(words.x,0);
+            float scale = unpackHalf2x16(scales)[(base/2)&1];
+            uvec2 packed = (base&2)==0 ? (words.xy>>16) | (words.yz<<16) : words.yz;
             vec4 a, b;
             for (int t = 0; t < 4; ++t) {
                 a[t] = float(bitfieldExtract(int(packed.x),8*t,8));
@@ -191,7 +192,7 @@ void main() {
             }
             for (uint t=0; t<batch; ++t) {
                 uint x = p.x+t*tokenStride+k;
-                sum[t] += fp16(base)*(dot(a,values(x)) + dot(b,values(x+4)));
+                sum[t] += scale*(dot(a,values(x)) + dot(b,values(x+4)));
             }
         }
     } else {

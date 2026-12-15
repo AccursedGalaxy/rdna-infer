@@ -263,7 +263,7 @@ struct Slice : Runner {
     struct Entry { u32 offset, size, stride, type; };
     std::map<std::string, Entry> index;
     std::vector<Record> checks;
-    u32 table, links, counts, position, state_start, recorded_size;
+    u32 table, links, counts, position, state_start, recorded_size, iq4_pairs;
     std::array<uint64_t,3> multipliers;
     std::array<uint64_t,16> head_sizes, head_offsets;
     u32 strides[41]{};
@@ -348,6 +348,13 @@ struct Slice : Runner {
             auto size = fs::file_size(side/"nextn.slab");
             read_file(side/"nextn.slab",dense+base,size);
             load_index(side/"mtp.tsv",base,size);
+        }
+        // Each IQ4_XS byte indexes a pair of signed grid values.
+        constexpr int levels[] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        iq4_pairs = alloc(256);
+        for (u32 i=0; i<256; ++i) {
+            u32 pair = (levels[i%16]&255) | ((levels[i/16]&255)<<8);
+            data[iq4_pairs+i] = std::bit_cast<float>(pair);
         }
         // Circular LRU links hold the previous slot, next slot and resident key.
         const u32 slots = 8*per_bank;
@@ -489,7 +496,7 @@ struct Slice : Runner {
         u32 dest = alloc(rows);
         u32 group = width>=4096 && rows<=4096 ? 256 : 64;
         if (type==8 && width==256) group = 32;
-        dispatch(type==14?"projection":"dense",type==14?0:type,{dest,x,t.offset,0,width},rows,group,sync);
+        dispatch(type==14?"projection":"dense",type==14?0:type,{dest,x,t.offset,iq4_pairs,width},rows,group,sync);
         return dest;
     }
 
@@ -565,7 +572,12 @@ struct Slice : Runner {
         u32 activated = matrix(prefix+"down_inject",8,normalized,8192,260);
         u32 gate = matrix(prefix+"up",8,activated,256,8192);
         note("hc_gate",gate,8192,ffn);
-        bool pack = ffn && !drafting && layer>=cpu_layers;
+        u32 pack = ffn && !drafting && layer>=cpu_layers ? 1 : 0;
+        if (!ffn && layers==40) {
+            auto key = layer%4==3 || drafting ? "attn_q.weight" : "attn_qkv_gate.weight";
+            if (index.at(name(key)).type==13) pack = 2;
+        }
+        if (pack) alloc((-cursor)&31u);
         u32 mixed = alloc(pack ? 4096 : 2048);
         dispatch("block",1,{mixed,normalized,gate},32,pack);
         note("hc_mixed",mixed,2048,ffn);
@@ -586,6 +598,7 @@ struct Slice : Runner {
             qk = norm(conv,0,128,32,128,0,1);
         } else {
             conv = alloc(8192);
+            alloc((-cursor)&31u); // Align each eight-lane stripe to 128 bytes.
             qk = alloc(4096);
             dispatch("norm",5,{qk,qkv,coeff,history_at[layer],128,128,0,conv},64,128);
         }

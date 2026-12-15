@@ -2,6 +2,7 @@
 #define POSITIONAL
 #include "slice.glsl"
 layout(local_size_x=64) in;
+layout(binding=1, std430) buffer PackedState { vec4 quads[]; };
 
 float weight(uint base, uint i) { return uintBitsToFloat(w[base/4+i]); }
 
@@ -22,9 +23,11 @@ uint stateOffset(uint slot, uint step) {
     return mode<2 ? 0 : ((slot+step)%6)*p.h;
 }
 
-// Decode packs four consecutive terms of each lane's FMA chain together.
-uint term(uint t) {
-    return mode<2 ? 32*(t/4)+t%4 : 8*t;
+// Decode stores groups of four terms. Checkpoint slots keep the original stride.
+vec4 load_terms(uint base, uint group) {
+    if (mode<2) return quads[base/4+8*group];
+    uint at = base+32*group;
+    return vec4(v[at],v[at+8],v[at+16],v[at+24]);
 }
 
 void main() {
@@ -47,6 +50,8 @@ void main() {
             outval = fma(v[p.x+j], sigmoid(v[p.y+j]), outval);
         outval *= 0.25;
         if (mode==1) v[p.dst+2048+expert_quad(i)] = outval;
+        // Q5_K consumes pairs from the two halves of each 32-value group.
+        if (mode==2) v[p.dst+2048+(i&~31u)+4*((i/2)%8)+2*((i/16)%2)+i%2] = outval;
     } else if (op == 3) { // causal convolution and history shift
         uint hist = (mode&1)==0 ? 3 : 9;
         uint base = p.y + hist*i;
@@ -81,26 +86,28 @@ void main() {
         uint state = p.z + col*128+j;
         uint slot = mode<2 ? 0 : floatBitsToUint(v[p.g])-14;
         uint src = state+stateOffset(slot,0);
-        float s[16], k[16];
-        for (uint t=0; t<16; ++t) s[t] = v[src+term(t)];
+        vec4 s[4], k[4];
+        for (uint t=0; t<4; ++t) s[t] = load_terms(src,t);
         for (uint b=0; b<batch; ++b) {
             uint at = b*tokenStride;
             uint q = p.x+at+(head%16)*128+j;
             float decay = exp(v[p.a+at+32+head]);
-            float pred = 0;
-            for (uint t=0; t<16; ++t) {
+            precise float pred = 0;
+            for (uint t=0; t<4; ++t) {
                 s[t] *= decay;
-                k[t] = v[q+2048+term(t)];
-                pred = fma(s[t],k[t],pred);
+                k[t] = load_terms(q+2048,t);
+                for (uint r=0; r<4; ++r) pred = fma(s[t][r],k[t][r],pred);
             }
             for (uint step=1; step<=4; step*=2) pred += subgroupShuffleXor(pred,step);
             float delta = (v[p.y+at+col]-pred)*v[p.a+at+head];
-            float value = 0;
+            precise float value = 0;
             uint dst = state+stateOffset(slot,b+1);
-            for (uint t=0; t<16; ++t) {
-                s[t] = fma(k[t],delta,s[t]);
-                v[dst+term(t)] = s[t];
-                value = fma(s[t],v[q+term(t)],value);
+            for (uint t=0; t<4; ++t) {
+                vec4 query = load_terms(q,t);
+                s[t] = fma(k[t],vec4(delta),s[t]);
+                if (mode<2) quads[dst/4+8*t] = s[t];
+                else for (uint r=0; r<4; ++r) v[dst+32*t+8*r] = s[t][r];
+                for (uint r=0; r<4; ++r) value = fma(s[t][r],query[r],value);
             }
             for (uint step=1; step<=4; step*=2) value += subgroupShuffleXor(value,step);
             if (lane%8==0) v[p.dst+at+col] = value*inversesqrt(128.0);
