@@ -148,17 +148,17 @@ struct Runner : Compute {
                     return bytes;
                 };
                 uint64_t total = counter("mem_info_vram_total"), used = counter("mem_info_vram_used");
-                // Leave room for pipeline allocations and desktop activity above the guard floor.
-                const uint64_t reserve = (chunk ? 3072ull : 2560ull)<<20;
+                // Leave room for pipeline allocations and desktop activity above the 2048 MiB floor.
+                const uint64_t reserve = 2560ull<<20;
                 require(total>used+reserve,"Insufficient VRAM");
-                per_bank = std::min<uint64_t>(evict ? 64 : mtp ? 640 : 768,(total-used-reserve)/(8*slot_bytes));
+                per_bank = std::min<uint64_t>(evict ? 64 : mtp ? 640 : 1024,(total-used-reserve)/(8*slot_bytes));
                 require(per_bank>=(chunk?32u:mtp?5u:1u),"Insufficient expert slots");
             }
             for (auto& b : cache)
                 b = allocate(per_bank*slot_bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             std::printf("pool_slots=%u slot_bytes=%u\n",per_bank*8,slot_bytes);
-            if (chunk) std::printf("vectors_bytes=%llu local_buffer_bytes=%llu reserve_target_mib=3072\n",
+            if (chunk) std::printf("vectors_bytes=%llu local_buffer_bytes=%llu reserve_target_mib=2560\n",
                 (unsigned long long)vectors.size,
                 (unsigned long long)(vectors.size+weights.size+8ull*per_bank*slot_bytes));
         }
@@ -188,7 +188,8 @@ struct Runner : Compute {
         if (!pipeline) {
             std::fprintf(stderr, "kernel %s %u %u %u B%u\n", name.c_str(), op, mode, columns,tile);
             auto path = fs::path(SHADER_DIR) / ((chunk ? "prefill_" : "") + name + ".spv");
-            bool wave32 = name=="routed" || name=="moe" || name=="mmq" || (name=="dense" && mode==32);
+            bool wave32 = name=="routed" || name=="moe" || name=="mmq" ||
+                          name=="gdn_prepare" || name=="gdn_apply" || (name=="dense" && mode==32);
             pipeline = make_pipeline(path.c_str(),op,mode,wave32 ? 32 : 64,columns,tile);
         }
         return pipeline;
@@ -224,6 +225,12 @@ struct Runner : Compute {
             } else if (matrix) {
                 tile = batch==1 ? 1 : 4;
                 z = (batch+tile-1)/tile;
+                args[11] = batch;
+            } else if (name=="gdn_prepare") {
+                z = (batch+31)/32;
+                args[11] = batch;
+            } else if (name=="gdn_apply") {
+                z = 1;
                 args[11] = batch;
             } else if (name=="block" && (op==3 || op==5)) args[11] = batch;
             else if (name=="router") z = batch;
@@ -685,8 +692,18 @@ struct Slice : Runner {
         note("beta_sigmoid",decay,32);
         note("gate",decay+32,32);
         u32 attn = alloc(4096);
-        dispatch("block",5,{attn,qk,conv+4096,recurrent[layer],decay,0,0,0,0,0,
-                            speculative?position:0,state_stride},512);
+        if (chunk && batch>1) {
+            u32 saved = cursor;
+            u32 wy = alloc(32*2112);
+            require(cursor-initial<=prefill_stride,"GDN scratch overflow");
+            Args args{attn,qk,conv+4096,recurrent[layer],decay,wy};
+            dispatch("gdn_prepare",0,args,32);
+            dispatch("gdn_apply",0,args,256);
+            cursor = saved;
+        } else {
+            dispatch("block",5,{attn,qk,conv+4096,recurrent[layer],decay,0,0,0,0,0,
+                                speculative?position:0,state_stride},512);
+        }
         note("new_state",recurrent[layer],524288,false,!speculative);
         note("attn_output",attn,4096);
         u32 gated = norm(attn,weight("ssm_norm.weight"),128,32,128,0,2,qkv+8192);
@@ -1229,8 +1246,8 @@ struct Slice : Runner {
             pass.buffers.push_back(cmd);
             cmd = {};
         };
-        // Bound each submission to at most 1024 token-layers, including short tails.
-        const u32 layers_per_submit = count<=128 ? 8 : count<=256 ? 4 : count<=512 ? 2 : 1;
+        // Keep each submission well under GPU TDR while minimizing vkQueueSubmit overhead.
+        const u32 layers_per_submit = count<=256 ? 40 : count<=512 ? 20 : 8;
         math = arithmetic;
         batch = count;
         sparse = select;

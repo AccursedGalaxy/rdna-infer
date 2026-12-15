@@ -1,0 +1,119 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "slice.glsl"
+
+// WY-representation GDN Pass A (C=32): builds R, p, r, M^T, and L^T = (I+A)^-1 diag(beta).
+// One workgroup per (value head 0..31, 32-token chunk). 128 threads = 4 Wave32 waves.
+layout(local_size_x=128) in;
+
+shared float Ks[32][33];
+shared float Qs[32][33];
+shared float RA[32][33];
+shared float beta_s[32];
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint qk_head = head & 15u;
+    uint chunkStart = 32u * gl_WorkGroupID.z;
+    uint cnt = min(32u, p.h - chunkStart);
+    uint base = p.b + chunkStart * tokenStride + head * 2112u;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tx = tid & 15u;
+    uint ty = tid >> 4;
+
+    if (wave == 0u) {
+        bool valid = lane < cnt;
+        uint at = p.a + (chunkStart + lane) * tokenStride;
+        float g = valid ? v[at + 32u + head] : 0.0;
+        beta_s[lane] = valid ? v[at + head] : 0.0;
+        float z = 0.0;
+        [[dont_unroll]] for (int j = 31; j >= 0; --j) {
+            float gj = subgroupShuffle(g, uint(j));
+            RA[lane][j] = (uint(j) <= lane && valid) ? exp(z) : 0.0;
+            if (uint(j) <= lane) z += gj;
+        }
+        v[base + 2048u + lane] = valid ? exp(z) : 0.0;
+    }
+
+    float kk[2][4], qk[2][4];
+    [[unroll]] for (uint i = 0; i < 2u; ++i)
+        [[unroll]] for (uint j = 0; j < 4u; ++j) { kk[i][j] = 0.0; qk[i][j] = 0.0; }
+
+    [[dont_unroll]] for (uint k0 = 0u; k0 < 128u; k0 += 32u) {
+        [[unroll]] for (uint it = 0u; it < 8u; ++it) {
+            uint r = wave + 4u * it;
+            if (r < cnt) {
+                uint qbase = p.x + (chunkStart + r) * tokenStride + qk_head * 128u + k0 + lane;
+                Qs[r][lane] = v[qbase];
+                Ks[r][lane] = v[qbase + 2048u];
+            } else {
+                Qs[r][lane] = 0.0;
+                Ks[r][lane] = 0.0;
+            }
+        }
+        barrier();
+        if (k0 == 0u && wave == 0u) {
+            v[base + 2080u + lane] = RA[cnt - 1u][lane];
+        }
+        [[dont_unroll]] for (uint k = 0u; k < 32u; k += 4u) {
+            [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+                uint idx = k + s;
+                float k0r = Ks[tx][idx], k1r = Ks[tx + 16u][idx];
+                float q0r = Qs[tx][idx], q1r = Qs[tx + 16u][idx];
+                float kc0 = Ks[ty][idx], kc1 = Ks[ty + 8u][idx];
+                float kc2 = Ks[ty + 16u][idx], kc3 = Ks[ty + 24u][idx];
+                kk[0][0] = fma(k0r, kc0, kk[0][0]);
+                kk[0][1] = fma(k0r, kc1, kk[0][1]);
+                kk[0][2] = fma(k0r, kc2, kk[0][2]);
+                kk[0][3] = fma(k0r, kc3, kk[0][3]);
+                kk[1][0] = fma(k1r, kc0, kk[1][0]);
+                kk[1][1] = fma(k1r, kc1, kk[1][1]);
+                kk[1][2] = fma(k1r, kc2, kk[1][2]);
+                kk[1][3] = fma(k1r, kc3, kk[1][3]);
+                qk[0][0] = fma(q0r, kc0, qk[0][0]);
+                qk[0][1] = fma(q0r, kc1, qk[0][1]);
+                qk[0][2] = fma(q0r, kc2, qk[0][2]);
+                qk[0][3] = fma(q0r, kc3, qk[0][3]);
+                qk[1][0] = fma(q1r, kc0, qk[1][0]);
+                qk[1][1] = fma(q1r, kc1, qk[1][1]);
+                qk[1][2] = fma(q1r, kc2, qk[1][2]);
+                qk[1][3] = fma(q1r, kc3, qk[1][3]);
+            }
+        }
+        barrier();
+    }
+
+    // Write M^T to scratch and overwrite RA with strict-lower A = diag(beta) * strictLower(R * KK^T).
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        uint row = tx + 16u * i;
+        float brow = beta_s[row];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint col = ty + 8u * j;
+            float r_rc = RA[row][col];
+            v[base + 1024u + col * 32u + row] = (row >= col && row < cnt) ? (r_rc * qk[i][j]) : 0.0;
+            RA[row][col] = (row > col && row < cnt) ? (brow * r_rc * kk[i][j]) : 0.0;
+        }
+    }
+    barrier();
+
+    // Forward substitution for L = (I + A)^-1 diag(beta): 4 independent waves x 8 columns each.
+    float x[8];
+    uint c0 = 8u * wave;
+    [[unroll]] for (uint c = 0u; c < 8u; ++c)
+        x[c] = (lane == c0 + c && lane < cnt) ? beta_s[lane] : 0.0;
+
+    [[dont_unroll]] for (uint k = 0u; k < 31u; ++k) {
+        float a = RA[lane][k];
+        [[unroll]] for (uint c = 0u; c < 8u; ++c) {
+            float pivot = subgroupShuffle(x[c], k);
+            x[c] = fma(-a, pivot, x[c]);
+        }
+    }
+
+    // Store L^T contiguously across lanes.
+    [[unroll]] for (uint c = 0u; c < 8u; ++c)
+        v[base + (c0 + c) * 32u + lane] = x[c];
+}

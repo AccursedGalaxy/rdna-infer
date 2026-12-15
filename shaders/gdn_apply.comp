@@ -1,0 +1,127 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "slice.glsl"
+
+// WY-representation GDN Pass B (C=32): keeps 16x128 state stripe in LDS across all chunks.
+// One workgroup per (head 0..31, value stripe 0..7) -> 256 workgroups x 128 threads (4 Wave32).
+layout(local_size_x=128) in;
+
+shared float S[16][128];
+shared float panel0[32][32];
+shared float panel1[32][32];
+
+void main() {
+    uint head = gl_WorkGroupID.x >> 3;
+    uint vbase = (gl_WorkGroupID.x & 7u) * 16u;
+    uint qk_head = head & 15u;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    // Load 16x128 state stripe once into LDS.
+    [[dont_unroll]] for (uint lv = 0u; lv < 16u; ++lv) {
+        uint col = head * 128u + vbase + lv;
+        S[lv][tid] = v[p.z + col * 128u + tid];
+    }
+    barrier();
+
+    float invs = inversesqrt(128.0);
+
+    [[dont_unroll]] for (uint chunkStart = 0u; chunkStart < p.h; chunkStart += 32u) {
+        uint cnt = min(32u, p.h - chunkStart);
+        uint base = p.b + chunkStart * tokenStride + head * 2112u;
+
+        // 1. State projections: pred = K S^T, qproj = Q S^T (4 value channels per wave, lane = token).
+        float pred[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float qproj[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        [[dont_unroll]] for (uint k0 = 0u; k0 < 128u; k0 += 32u) {
+            [[unroll]] for (uint it = 0u; it < 8u; ++it) {
+                uint r = wave + 4u * it;
+                if (r < cnt) {
+                    uint qbase = p.x + (chunkStart + r) * tokenStride + qk_head * 128u + k0 + lane;
+                    panel0[r][lane ^ r] = v[qbase + 2048u];
+                    panel1[r][lane ^ r] = v[qbase];
+                } else {
+                    panel0[r][lane ^ r] = 0.0;
+                    panel1[r][lane ^ r] = 0.0;
+                }
+            }
+            barrier();
+            [[dont_unroll]] for (uint kk = 0u; kk < 32u; ++kk) {
+                float kv = panel0[lane][kk ^ lane];
+                float qv = panel1[lane][kk ^ lane];
+                uint kidx = k0 + kk;
+                [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                    float sv = S[4u * wave + u][kidx];
+                    pred[u] = fma(kv, sv, pred[u]);
+                    qproj[u] = fma(qv, sv, qproj[u]);
+                }
+            }
+            barrier();
+        }
+
+        // 2. E = V - P * (K S^T), O_inter = P * (Q S^T).
+        float pi = v[base + 2048u + lane];
+        float e[4], o[4];
+        bool valid = lane < cnt;
+        uint voff = p.y + (chunkStart + lane) * tokenStride + head * 128u + vbase + 4u * wave;
+        [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+            float vv = valid ? v[voff + u] : 0.0;
+            e[u] = valid ? fma(-pi, pred[u], vv) : 0.0;
+            o[u] = pi * qproj[u];
+        }
+
+        // 3. Delta = L @ E using lane broadcasts and coalesced L^T loads.
+        float delta[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+            float lij = v[base + j * 32u + lane];
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                float ej = subgroupShuffle(e[u], j);
+                delta[u] = fma(lij, ej, delta[u]);
+            }
+        }
+
+        // 4. O = (O_inter + M @ Delta) / sqrt(128).
+        [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+            float mij = v[base + 1024u + j * 32u + lane];
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                float dj = subgroupShuffle(delta[u], j);
+                o[u] = fma(mij, dj, o[u]);
+            }
+        }
+
+        if (valid) {
+            uint ooff = p.dst + (chunkStart + lane) * tokenStride + head * 128u + vbase + 4u * wave;
+            [[unroll]] for (uint u = 0u; u < 4u; ++u)
+                v[ooff + u] = o[u] * invs;
+        }
+
+        // 5. Stage r * Delta into panel0 and update S = p_C * S + Delta^T diag(r) K.
+        float ri = v[base + 2080u + lane];
+        [[unroll]] for (uint u = 0u; u < 4u; ++u)
+            panel0[lane][(4u * wave + u) ^ (lane & 15u)] = valid ? (ri * delta[u]) : 0.0;
+        barrier();
+
+        float p_end = v[base + 2048u + cnt - 1u];
+        float s_reg[16];
+        [[unroll]] for (uint lv = 0u; lv < 16u; ++lv) s_reg[lv] = S[lv][tid] * p_end;
+
+        [[dont_unroll]] for (uint j = 0u; j < cnt; ++j) {
+            float kj = v[p.x + (chunkStart + j) * tokenStride + 2048u + qk_head * 128u + tid];
+            [[unroll]] for (uint lv = 0u; lv < 16u; ++lv) {
+                float dr = panel0[j][lv ^ (j & 15u)];
+                s_reg[lv] = fma(dr, kj, s_reg[lv]);
+            }
+        }
+
+        [[unroll]] for (uint lv = 0u; lv < 16u; ++lv) S[lv][tid] = s_reg[lv];
+        barrier();
+    }
+
+    // Store final 16x128 state stripe once back to VRAM.
+    [[dont_unroll]] for (uint lv = 0u; lv < 16u; ++lv) {
+        uint col = head * 128u + vbase + lv;
+        v[p.z + col * 128u + tid] = S[lv][tid];
+    }
+}

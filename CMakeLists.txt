@@ -61,7 +61,8 @@ target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 foreach(kernel projection dense block norm router routed qsa nextn
                prefill_projection prefill_dense prefill_block prefill_norm prefill_router
-               prefill_routed prefill_qsa prefill_select prefill_group prefill_mmq prefill_moe)
+               prefill_routed prefill_qsa prefill_select prefill_group prefill_mmq prefill_moe
+               prefill_gdn_prepare prefill_gdn_apply)
     string(REGEX REPLACE "^prefill_" "" source "${kernel}")
     set(flags)
     if(kernel MATCHES "^prefill_")
