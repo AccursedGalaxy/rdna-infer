@@ -8,6 +8,9 @@
 #include "slice.glsl"
 layout(local_size_x=64) in;
 layout(binding=2,std430) buffer HostCache { uint kv[]; };
+#ifdef PREFILL
+layout(binding=1,std430) readonly buffer KeyQuads { ivec4 keys4[]; };
+#endif
 
 // Decode replays a fixed command buffer. The isolated probe supplies p.c directly.
 #define positions (p.f==0 ? p.c : floatBitsToUint(v[p.f])-p.g)
@@ -58,10 +61,16 @@ uint cell_index(uint index) {
 #endif
 }
 
+#ifdef PREFILL
+f16vec4 load_value(uint at) {
+    return unpack4(floatBitsToUint(vec2(v[at],v[at+1])));
+}
+#else
 f16vec4 load_value(uint base, uint cell) {
     uint at = base+cellStride*cell_index(cell);
     return unpack4(floatBitsToUint(vec2(v[at],v[at+1])));
 }
+#endif
 
 // Each stripe owns four columns of a 32-column tile.
 // The partially filled pool starts after the padded selection.
@@ -99,13 +108,29 @@ void attention(uint head, uint lane) {
                      tail && part==1 ? completed : 32*(part-uint(tail && part>1));
         uint end = first<completed ? min(first+32,completed) : live;
         float logits[4];
+#ifdef PREFILL
+        uint rows[4];
+#endif
         for (uint c=0; c<4; ++c) {
             uint r = first + stripe + 8*c;
+#ifdef PREFILL
+            // Eight lanes read two contiguous 128-byte stripes per key.
+            rows[c] = base + cell_index(min(r,end-1))*cellStride;
+            uint at = rows[c]/4+block;
+            ivec4 lo = keys4[at], hi = keys4[at+8];
+            int acc = 0;
+            for (uint j=0; j<4; ++j) {
+                acc += dotPacked4x8EXT(packed[j],lo[j]);
+                acc += dotPacked4x8EXT(packed[j+4],hi[j]);
+            }
+            precise float score = float(acc)*qscale*v[rows[c]+64+block];
+#else
             uint at = base + cell_index(min(r,end-1))*cellStride + block*12;
             int acc = 0;
             for (uint j=0; j<8; ++j)
                 acc += dotPacked4x8EXT(packed[j],floatBitsToInt(v[at+j]));
             precise float score = float(acc)*qscale*v[at+8];
+#endif
             for (uint t=4; t>0; t>>=1) score += subgroupShuffleXor(score,t);
             logits[c] = r < end ? score : -1e30;
         }
@@ -123,15 +148,25 @@ void attention(uint head, uint lane) {
         denom = fma(l,add,prev);
         high = m;
         for (uint j=0; j<8/slices; ++j) {
+#ifdef PREFILL
+            uint at = 96+2*(8*(start+j)+block);
+            f16vec4 x = load_value(rows[0]+at), y = load_value(rows[1]+at);
+            f16vec4 u = load_value(rows[2]+at), t4 = load_value(rows[3]+at);
+#else
             uint at = base+96+2*(8*(start+j)+block);
             f16vec4 x = load_value(at,min(first+stripe,end-1));
             f16vec4 y = load_value(at,min(first+stripe+8,end-1));
             f16vec4 u = load_value(at,min(first+stripe+16,end-1));
             f16vec4 t4 = load_value(at,min(first+stripe+24,end-1));
+#endif
             precise f16vec4 z = fma(f16vec4(b),y,float16_t(a)*x);
             z = fma(f16vec4(c),u,z);
             z = fma(f16vec4(d),t4,z)*float16_t(scale);
+#ifdef PREFILL
+            for (uint t=8; t<64; t*=2) z += unpack4(subgroupShuffleXor(pack4(z),t));
+#else
             for (uint t=8; t<64; t*=2) z += f16vec4(subgroupShuffleXor(vec4(z),t));
+#endif
             precise vec4 before = result[j]*old;
             result[j] = fma(vec4(z),vec4(add),before);
         }
@@ -273,9 +308,14 @@ void main() {
         if ((addr&2)==0) packed = (packed>>16) | (kv[word+1]<<16);
         uint dst = p.dst+cell*cellStride+head*headStride;
         if (kind==0) {
+#ifdef PREFILL
+            v[dst+32*(lane8/4)+4*block+lane8%4] = uintBitsToFloat(packed);
+            if (lane8==0) v[dst+64+block] = d;
+#else
             dst += block*12;
             v[dst+lane8] = uintBitsToFloat(packed);
             if (lane8==0) v[dst+8] = d;
+#endif
         } else {
             vec4 value;
             for (int k=0; k<4; ++k)

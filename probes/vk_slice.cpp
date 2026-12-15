@@ -69,11 +69,16 @@ struct Runner : Compute {
                                        sizeof(uint64_t),VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         double totals[StageCount]{};
         if (!names.empty()) {
-            if (!pass) return;
+            if (!pass && !chunk) return;
+            double gpu = 0;
             for (u32 j=1; j<stamps; ++j) {
+                if (stages[j]==Start) continue;
                 require(ticks[j]>=ticks[j-1],"Unordered timestamps");
-                kernel_ms[names[j]] += (ticks[j]-ticks[j-1])*timestamp_ns*1e-6;
+                double dt = (ticks[j]-ticks[j-1])*timestamp_ns*1e-6;
+                kernel_ms[names[j]] += dt;
+                gpu += dt;
             }
+            if (chunk) std::printf("profile=%u index=%u gpu_ms=%.6f residual_ms=%.6f\n",pass,step,gpu,ms-gpu);
             return;
         }
         for (u32 j=1; j<stamps; ++j) {
@@ -549,6 +554,7 @@ struct Slice : Runner {
             raw_keys[l] = alloc((ring_size()+3)*128);
         }
         gather_at = alloc(depth*gather_stride);
+        require(gather_at%4==0,"Unaligned prefill key vectors");
         initial = alloc(8192);
         require(initial+((chunk+3)&~3u)*prefill_stride<=vectors.size/4,"Prefill scratch exceeds buffer");
         scratch = cursor;
@@ -648,8 +654,9 @@ struct Slice : Runner {
             return dest;
         }
         if (chunk && batch>1 && rows>1 && (type==8 || type==12 || type==13 || type==14 || type==23)) {
+            alloc((-cursor)&3u);
             u32 packed = alloc(width/32*9);
-            dispatch("block",14,{packed,x},width/256);
+            dispatch("block",14,{packed,x},width/256,1);
             if (rows>=1024 && batch>=64) {
                 u32 dest = alloc(rows);
                 dispatch("mmq64",type,{dest,packed,t.offset,iq4_pairs,width,rows},(rows+63)/64,256,sync);
@@ -1413,10 +1420,19 @@ struct Slice : Runner {
         using Shape = std::tuple<u32,bool,bool,bool>;
         std::map<Shape,PromptPass> passes;
         std::vector<std::pair<u32,PromptPass*>> plan;
+        std::array<std::future<double>,2> pending;
+        auto queue_read = [&](u32 slot, u32 first, u32 end) {
+            pending[slot] = std::async(std::launch::async,[&,slot,first,end] {
+                auto start = Clock::now();
+                inputs->gather(heads,options.ids,first,end,slot);
+                return elapsed(start);
+            });
+        };
         for (u32 first=prefix; first<total;) {
             u32 end = std::min(first+chunk,first<options.split ? options.split : total);
             for (u32 i=first+1; i<end; ++i)
                 if (options.math[i]!=options.math[first]) { end=i; break; }
+            if (plan.size()<2) queue_read(plan.size(),first,end);
             // The first restored chunk may need to seed a partial four-key ring.
             Shape key{end-first,end>2048,prefix && first==prefix,end==total};
             auto [it,inserted] = passes.try_emplace(key);
@@ -1428,27 +1444,24 @@ struct Slice : Runner {
 
         uint64_t fills = 0, dma = 0, requests = 0;
         u32 winner = 0, invalid = 0;
-        auto gather = [&](u32 first, u32 end) {
-            auto start = Clock::now();
-            inputs->gather(heads,options.ids,first,end);
-            return elapsed(start);
-        };
-        std::future<double> pending;
         for (size_t step=0; step<plan.size(); ++step) {
             auto [end,pass] = plan[step];
             auto start = Clock::now();
             require(free_vram()>=(2048ull<<20),"Prefill VRAM reserve below 2048 MiB");
             u32 first = step ? plan[step-1].first : prefix;
-            double read_ms = pending.valid() ? pending.get() : gather(first,end);
+            u32 slot = step%2;
+            auto wait_start = Clock::now();
+            double read_ms = pending[slot].get();
+            double slab_wait_ms = elapsed(wait_start);
             put(counts+39,0);
             put(counts+40,0);
             for (u32 i=first; i<end; ++i) put(position+i-first,i+1);
-            auto* src = inputs->staging.data();
+            auto* src = inputs->staging[slot].data();
             std::memcpy(dense+dense_size,src,(end-first)*2176);
             std::memcpy(dense+dense_size+chunk*2176,src+(end-first)*2176,(end-first)*4096);
             lookup_ms = elapsed(start);
-            if (step+1<plan.size())
-                pending = std::async(std::launch::async,gather,end,plan[step+1].first);
+            // Only reuse a slot after both copies into the mapped device buffer.
+            if (step+2<plan.size()) queue_read(slot,plan[step+1].first,plan[step+2].first);
             submit_ms = wait_ms = 0;
             for (auto buffer : pass->buffers) {
                 cmd = buffer;
@@ -1481,8 +1494,9 @@ struct Slice : Runner {
             double wall = elapsed(start);
             ms += wall;
             if (queries) {
-                std::printf("chunk_start=%u slab_read_ms=%.6f submits=%zu expert_jobs=%u misses=%u dma_bytes=%llu\n",
-                            first,read_ms,pass->buffers.size(),jobs,missed,(unsigned long long)transferred);
+                std::printf("chunk_start=%u slab_read_ms=%.6f slab_wait_ms=%.6f wall_ms=%.6f "
+                            "submits=%zu expert_jobs=%u misses=%u dma_bytes=%llu\n",
+                            first,read_ms,slab_wait_ms,wall,pass->buffers.size(),jobs,missed,(unsigned long long)transferred);
                 stamps = pass->marks.size();
                 std::copy(pass->marks.begin(),pass->marks.end(),stages.begin());
                 profile(step,first,wall,pass->names);

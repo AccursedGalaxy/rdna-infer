@@ -1,5 +1,5 @@
 #include "prefill.hpp"
-#include <chrono>
+#include <future>
 #include <sstream>
 
 static void check_state_layout() {
@@ -46,16 +46,18 @@ static void check_lookup(const fs::path& root, const Prefill& input) {
     }
     PromptInputs rows(root,input.chunk);
     std::ifstream lookup(root/"lookup.slab",std::ios::binary), embed(root/"embedding.slab",std::ios::binary);
-    for (u32 first : {0u,input.chunk}) {
-        u32 end = first+input.chunk;
-        require(end<=input.ids.size(),"Need two complete chunks");
-        auto timed = [&] {
-            auto start = std::chrono::steady_clock::now();
-            rows.gather(heads,input.ids,first,end);
-            return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        };
-        double initial = timed(), warm = timed();
-        std::vector<uint8_t> expected(rows.staging.size());
+    require(input.ids.size()>=2*input.chunk,"Need two complete chunks");
+    auto other = std::async(std::launch::async,[&] {
+        rows.gather(heads,input.ids,input.chunk,2*input.chunk,1);
+    });
+    rows.gather(heads,input.ids,0,input.chunk,0);
+    other.get();
+    for (u32 first : {0u,input.chunk,2*input.chunk}) {
+        u32 end = std::min(u32(input.ids.size()),first+input.chunk);
+        if (first==end) break;
+        u32 slot = (first/input.chunk)%2;
+        if (first==2*input.chunk) rows.gather(heads,input.ids,first,end,slot);
+        std::vector<uint8_t> expected((end-first)*(2176+4096));
         for (u32 i=first; i<end; ++i) {
             uint64_t hash = input.ids[i]*heads.multipliers[0];
             bool cut = false;
@@ -69,11 +71,11 @@ static void check_lookup(const fs::path& root, const Prefill& input) {
                 lookup.read(reinterpret_cast<char*>(expected.data()+2176*(i-first)+136*h),136);
             }
             embed.seekg(4096ull*input.ids[i]);
-            embed.read(reinterpret_cast<char*>(expected.data()+2176*input.chunk+4096*(i-first)),4096);
+            embed.read(reinterpret_cast<char*>(expected.data()+2176*(end-first)+4096*(i-first)),4096);
         }
-        require(lookup && embed && expected==rows.staging,"Mapped lookup differs from streamed rows");
-        std::printf("first=%u rows=%u initial_ms=%.4f warm_ms=%.4f bytes=%zu exact=1\n",
-                    first,input.chunk,initial,warm,expected.size());
+        require(lookup && embed && std::equal(expected.begin(),expected.end(),rows.staging[slot].begin()),
+                "Mapped lookup differs from streamed rows");
+        std::printf("first=%u rows=%u bytes=%zu exact=1\n",first,end-first,expected.size());
     }
 }
 

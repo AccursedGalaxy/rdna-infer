@@ -269,6 +269,10 @@ void main() {
         for (uint step = 1; step <= 4; step *= 2)
             total += subgroupShuffleXor(total,step);
         uint dst = p.dst+9*block;
+#ifdef PREFILL
+        // Matrix tiles read 32 aligned words followed by four scale/sum pairs.
+        if (mode==1) dst = p.dst+36*(block/4)+32+block%4;
+#endif
         if (lane%8 == 0) {
             // The packed high half rounds the exact product directly to FP16.
             precise float s = float(total)*d;
@@ -282,6 +286,10 @@ void main() {
         }
         uint packed = 0;
         for (uint j = 0; j < 4; ++j) packed |= (uint(q[j])&255) << (8*j);
+#ifdef PREFILL
+        if (mode==1) v[p.dst+36*(i/32)+i%32] = uintBitsToFloat(packed);
+        else
+#endif
         v[dst+1+lane%8] = uintBitsToFloat(packed);
         return;
     }

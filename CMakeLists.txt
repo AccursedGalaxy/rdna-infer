@@ -68,11 +68,15 @@ foreach(kernel projection dense block norm router routed qsa nextn
     if(kernel MATCHES "^prefill_")
         set(flags -DPREFILL=1)
     endif()
+    set(tile_source)
+    if(source MATCHES "^mmq(64)?$")
+        set(tile_source shaders/mmq_tile.glsl)
+    endif()
     set(spv ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv)
     add_custom_command(OUTPUT ${spv}
         COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${flags} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}.comp -o ${spv}
         COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${spv}
-        DEPENDS shaders/${source}.comp shaders/slice.glsl shaders/q8k.glsl shaders/lru.glsl shaders/dot2.glsl VERBATIM)
+        DEPENDS shaders/${source}.comp shaders/slice.glsl shaders/q8k.glsl shaders/lru.glsl shaders/dot2.glsl ${tile_source} VERBATIM)
     target_sources(vk_slice PRIVATE ${spv})
 endforeach()
 

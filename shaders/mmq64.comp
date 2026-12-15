@@ -4,184 +4,21 @@
 #define MATRIX
 #include "slice.glsl"
 
-// 2D-tiled RDNA2 Wave32 GEMM: BM=64 rows x BN=64 tokens, BK=128 (4 Q8_1 blocks).
-// local_size_x=256 (8 Wave32 waves), TM=4 rows x TN=4 tokens = 16 FP32 accumulators.
-// Quantized formats: Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, IQ4_XS=23.
-const uint format = op;
-
-shared uint W[64][33];
-shared uint X[64][33];
-shared float D[4][65];
-shared float B[4][65];
-shared uint DS[4][65];
-
-uint word(uint at) {
-    uint lo = w[at / 4u];
-    return (at & 2u) == 0u ? lo : (lo >> 16) | (w[at / 4u + 1u] << 16);
-}
+const uint tileSize = 64;
+#include "mmq_tile.glsl"
 
 void main() {
     p = baseArgs;
-    uint row0 = 64u * gl_WorkGroupID.x;
-    uint tok0 = 64u * gl_WorkGroupID.z;
+    uint row0 = tileSize * gl_WorkGroupID.x;
+    uint tok0 = tileSize * gl_WorkGroupID.z;
     uint tid = gl_LocalInvocationID.x;
-    uint wave = gl_SubgroupID;
-    uint lane = gl_SubgroupInvocationID;
     uint tx = tid & 15u;
     uint ty = tid >> 4;
-    uint g = lane >> 3;
-    uint k = lane & 7u;
-
     float acc[4][4];
-    [[unroll]] for (uint i = 0u; i < 4u; ++i)
-        [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+    [[unroll]] for (uint i=0; i<4; ++i)
+        [[unroll]] for (uint j=0; j<4; ++j) acc[i][j] = 0.0;
 
-    uint stride_sb = format == 12u ? 144u : format == 13u ? 176u : format == 14u ? 210u : 136u;
-
-    [[dont_unroll]] for (uint k0 = 0u; k0 < columns; k0 += 128u) {
-        uint block0 = k0 >> 5;
-        uint superblock = k0 >> 8;
-        uint sb_g = ((k0 >> 7) & 1u) * 4u + g;
-
-        [[dont_unroll]] for (uint it = 0u; it < 8u; ++it) {
-            uint r = wave + 8u * it;
-            uint tok = tok0 + r;
-            if (tok < p.h) {
-                uint xbase = p.x + tok * tokenStride + (block0 + g) * 9u;
-                X[r][lane] = floatBitsToUint(v[xbase + 1u + k]);
-                if (k == 0u) DS[g][r] = floatBitsToUint(v[xbase]);
-            } else {
-                X[r][lane] = 0u;
-                if (k == 0u) DS[g][r] = 0u;
-            }
-            uint row = row0 + r;
-            if (row < p.b) {
-                uint q;
-                if (format == 8u) {
-                    uint base = p.y + 34u * (row * (columns >> 5) + block0 + g);
-                    q = word(base + 2u + 4u * k);
-                    if (k == 0u) D[g][r] = fp16(base);
-                } else {
-                    uint base = p.y + (row * (columns >> 8) + superblock) * stride_sb;
-                    if (format == 23u) {
-                        uint packed = w[base / 4u + 2u + 4u * sb_g + (k & 3u)] >> (4u * (k >> 2));
-                        uint b0 = packed & 15u, b1 = (packed >> 8) & 15u;
-                        uint b2 = (packed >> 16) & 15u, b3 = (packed >> 24) & 15u;
-                        uint p01 = floatBitsToUint(v[p.z + b0 + 16u * b1]);
-                        uint p23 = floatBitsToUint(v[p.z + b2 + 16u * b3]);
-                        q = (p01 & 0xffffu) | (p23 << 16);
-                        if (k == 0u) {
-                            uint lo = (byte_at(base + 4u + (sb_g >> 1)) >> (4u * (sb_g & 1u))) & 15u;
-                            uint hi = (byte_at(base + 2u + (sb_g >> 2)) >> (2u * (sb_g & 3u))) & 3u;
-                            D[g][r] = fp16(base) * float(int(lo + 16u * hi) - 32);
-                        }
-                    } else if (format == 14u) {
-                        uint lo = word(base + 64u * (sb_g >> 2) + 32u * (sb_g & 1u) + 4u * k) >> (4u * ((sb_g >> 1) & 1u));
-                        uint hi = word(base + 128u + 32u * (sb_g >> 2) + 4u * k) >> (2u * (sb_g & 3u));
-                        q = ((lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4)) ^ 0x20202020u;
-                        q |= (q & 0x20202020u) * 6u;
-                        if (k == 0u) {
-                            float d208 = fp16(base + 208u);
-                            D[g][r] = d208 * float(signed_byte(base + 192u + 2u * sb_g));
-                            B[g][r] = d208 * float(signed_byte(base + 193u + 2u * sb_g));
-                        }
-                    } else {
-                        uint at = base / 4u + (format == 12u ? 4u : 12u) + 8u * (sb_g >> 1) + k;
-                        q = (w[at] >> (4u * (sb_g & 1u))) & 0x0f0f0f0fu;
-                        if (format == 13u) q |= ((w[base / 4u + 4u + k] >> sb_g) & 0x01010101u) << 4;
-                        if (k == 0u) {
-                            uint a = byte_at(base + 4u + (sb_g & 3u));
-                            uint b = byte_at(base + 8u + (sb_g & 3u));
-                            uint c = byte_at(base + 12u + (sb_g & 3u));
-                            D[g][r] = fp16(base) * float(sb_g < 4u ? (a & 63u) : (((a >> 6) << 4) | (c & 15u)));
-                            B[g][r] = fp16(base + 2u) * float(sb_g < 4u ? (b & 63u) : (((b >> 6) << 4) | (c >> 4)));
-                        }
-                    }
-                }
-                W[r][lane] = q;
-            } else {
-                W[r][lane] = 0u;
-                if (k == 0u) { D[g][r] = 0.0; B[g][r] = 0.0; }
-            }
-        }
-        barrier();
-
-        [[dont_unroll]] for (uint bg = 0u; bg < 4u; ++bg) {
-            if (format == 14u) {
-                [[dont_unroll]] for (uint half_g = 0u; half_g < 2u; ++half_g) {
-                    int dot[4][4];
-                    [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                        [[unroll]] for (uint j = 0u; j < 4u; ++j) dot[i][j] = 0;
-
-                    [[unroll]] for (uint qk = 0u; qk < 4u; ++qk) {
-                        uint col = bg * 8u + half_g * 4u + qk;
-                        int w0 = int(W[tx][col]), w1 = int(W[tx + 16u][col]);
-                        int w2 = int(W[tx + 32u][col]), w3 = int(W[tx + 48u][col]);
-                        int x0 = int(X[ty][col]), x1 = int(X[ty + 16u][col]);
-                        int x2 = int(X[ty + 32u][col]), x3 = int(X[ty + 48u][col]);
-                        dot[0][0] += dotPacked4x8EXT(w0, x0); dot[0][1] += dotPacked4x8EXT(w0, x1);
-                        dot[0][2] += dotPacked4x8EXT(w0, x2); dot[0][3] += dotPacked4x8EXT(w0, x3);
-                        dot[1][0] += dotPacked4x8EXT(w1, x0); dot[1][1] += dotPacked4x8EXT(w1, x1);
-                        dot[1][2] += dotPacked4x8EXT(w1, x2); dot[1][3] += dotPacked4x8EXT(w1, x3);
-                        dot[2][0] += dotPacked4x8EXT(w2, x0); dot[2][1] += dotPacked4x8EXT(w2, x1);
-                        dot[2][2] += dotPacked4x8EXT(w2, x2); dot[2][3] += dotPacked4x8EXT(w2, x3);
-                        dot[3][0] += dotPacked4x8EXT(w3, x0); dot[3][1] += dotPacked4x8EXT(w3, x1);
-                        dot[3][2] += dotPacked4x8EXT(w3, x2); dot[3][3] += dotPacked4x8EXT(w3, x3);
-                    }
-                    float ax0 = unpackHalf2x16(DS[bg][ty]).x;
-                    float ax1 = unpackHalf2x16(DS[bg][ty + 16u]).x;
-                    float ax2 = unpackHalf2x16(DS[bg][ty + 32u]).x;
-                    float ax3 = unpackHalf2x16(DS[bg][ty + 48u]).x;
-                    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                        float sc = half_g == 0u ? D[bg][tx + 16u * i] : B[bg][tx + 16u * i];
-                        acc[i][0] = fma(sc * ax0, float(dot[i][0]), acc[i][0]);
-                        acc[i][1] = fma(sc * ax1, float(dot[i][1]), acc[i][1]);
-                        acc[i][2] = fma(sc * ax2, float(dot[i][2]), acc[i][2]);
-                        acc[i][3] = fma(sc * ax3, float(dot[i][3]), acc[i][3]);
-                    }
-                }
-            } else {
-                int dot[4][4];
-                [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) dot[i][j] = 0;
-
-                [[unroll]] for (uint qk = 0u; qk < 8u; ++qk) {
-                    uint col = bg * 8u + qk;
-                    int w0 = int(W[tx][col]), w1 = int(W[tx + 16u][col]);
-                    int w2 = int(W[tx + 32u][col]), w3 = int(W[tx + 48u][col]);
-                    int x0 = int(X[ty][col]), x1 = int(X[ty + 16u][col]);
-                    int x2 = int(X[ty + 32u][col]), x3 = int(X[ty + 48u][col]);
-                    dot[0][0] += dotPacked4x8EXT(w0, x0); dot[0][1] += dotPacked4x8EXT(w0, x1);
-                    dot[0][2] += dotPacked4x8EXT(w0, x2); dot[0][3] += dotPacked4x8EXT(w0, x3);
-                    dot[1][0] += dotPacked4x8EXT(w1, x0); dot[1][1] += dotPacked4x8EXT(w1, x1);
-                    dot[1][2] += dotPacked4x8EXT(w1, x2); dot[1][3] += dotPacked4x8EXT(w1, x3);
-                    dot[2][0] += dotPacked4x8EXT(w2, x0); dot[2][1] += dotPacked4x8EXT(w2, x1);
-                    dot[2][2] += dotPacked4x8EXT(w2, x2); dot[2][3] += dotPacked4x8EXT(w2, x3);
-                    dot[3][0] += dotPacked4x8EXT(w3, x0); dot[3][1] += dotPacked4x8EXT(w3, x1);
-                    dot[3][2] += dotPacked4x8EXT(w3, x2); dot[3][3] += dotPacked4x8EXT(w3, x3);
-                }
-                vec2 ds0 = unpackHalf2x16(DS[bg][ty]);
-                vec2 ds1 = unpackHalf2x16(DS[bg][ty + 16u]);
-                vec2 ds2 = unpackHalf2x16(DS[bg][ty + 32u]);
-                vec2 ds3 = unpackHalf2x16(DS[bg][ty + 48u]);
-                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                    float di = D[bg][tx + 16u * i];
-                    acc[i][0] = fma(di * ds0.x, float(dot[i][0]), acc[i][0]);
-                    acc[i][1] = fma(di * ds1.x, float(dot[i][1]), acc[i][1]);
-                    acc[i][2] = fma(di * ds2.x, float(dot[i][2]), acc[i][2]);
-                    acc[i][3] = fma(di * ds3.x, float(dot[i][3]), acc[i][3]);
-                    if (format == 12u || format == 13u) {
-                        float bi = B[bg][tx + 16u * i];
-                        acc[i][0] = fma(-bi, ds0.y, acc[i][0]);
-                        acc[i][1] = fma(-bi, ds1.y, acc[i][1]);
-                        acc[i][2] = fma(-bi, ds2.y, acc[i][2]);
-                        acc[i][3] = fma(-bi, ds3.y, acc[i][3]);
-                    }
-                }
-            }
-        }
-        barrier();
-    }
+    quantized(row0,tok0,0,columns,acc);
 
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         uint m = row0 + tx + 16u * i;

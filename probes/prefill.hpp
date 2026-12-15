@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/mman.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -47,37 +46,63 @@ struct PromptSlab {
         munmap(const_cast<uint8_t*>(data),bytes);
         close(fd);
     }
+    struct Request {
+        uint64_t row;
+        u32 dst;
+    };
     template<size_t Width>
-    void copy(uint8_t* dst, uint64_t row) const {
-        require(row<bytes/Width,"Invalid input row");
-        std::memcpy(dst,data+row*Width,Width);
+    void prefetch(std::vector<Request>& requests) const {
+        std::sort(requests.begin(),requests.end(),[](auto a, auto b) { return a.row<b.row; });
+        const uint64_t page = getpagesize();
+        uint64_t first = 0, end = 0;
+        for (auto request : requests) {
+            require(request.row<bytes/Width,"Invalid input row");
+            uint64_t at = request.row*Width;
+            if (!end || at/page > (end-1)/page+1) {
+                if (end) posix_fadvise(fd,first,end-first,POSIX_FADV_WILLNEED);
+                first = at;
+            }
+            end = at+Width;
+        }
+        if (end) posix_fadvise(fd,first,end-first,POSIX_FADV_WILLNEED);
+    }
+    template<size_t Width>
+    void scatter(uint8_t* out, const std::vector<Request>& requests) const {
+        uint64_t previous = UINT64_MAX;
+        const uint8_t* src = nullptr;
+        for (auto [row,dst] : requests) {
+            if (row!=previous) src = data+row*Width;
+            std::memcpy(out+dst,src,Width);
+            src = out+dst;
+            previous = row;
+        }
     }
 };
 
 struct PromptInputs {
     PromptSlab lookup, embedding;
-    std::vector<uint8_t> staging;
+    std::array<std::vector<uint8_t>,2> staging;
     PromptInputs(const fs::path& root, u32 chunk)
-        : lookup(root/"lookup.slab"), embedding(root/"embedding.slab"), staging(chunk*(2176+4096)) {}
+        : lookup(root/"lookup.slab"), embedding(root/"embedding.slab") {
+        for (auto& buffer : staging) buffer.resize(chunk*(2176+4096));
+    }
 
-    void gather(const Lookup& heads, const std::vector<u32>& ids, u32 first, u32 end) {
-        rusage before{}, after{};
-        getrusage(RUSAGE_THREAD,&before);
+    void gather(const Lookup& heads, const std::vector<u32>& ids, u32 first, u32 end, u32 slot) {
+        std::vector<PromptSlab::Request> rows, tokens;
+        rows.reserve(16*(end-first));
+        tokens.reserve(end-first);
         for (u32 i=first; i<end; ++i) {
             heads.rows(ids,i,[&](u32 h, uint64_t row) {
-                lookup.copy<136>(staging.data()+(i-first)*2176+h*136,row);
+                rows.push_back({row,(i-first)*2176+h*136});
             });
-            embedding.copy<4096>(staging.data()+(end-first)*2176+(i-first)*4096,ids[i]);
-            // On a cold mapping queue independent reads instead of faulting in series.
-            if (i==first && getrusage(RUSAGE_THREAD,&after)==0 && after.ru_majflt>before.ru_majflt) {
-                for (u32 j=i+1; j<end; ++j) {
-                    heads.rows(ids,j,[&](u32, uint64_t row) {
-                        posix_fadvise(lookup.fd,row*136,136,POSIX_FADV_WILLNEED);
-                    });
-                    posix_fadvise(embedding.fd,ids[j]*4096ull,4096,POSIX_FADV_WILLNEED);
-                }
-            }
+            tokens.push_back({ids[i],(end-first)*2176+(i-first)*4096});
         }
+        // Queue both files before touching a potentially cold mapped page.
+        embedding.prefetch<4096>(tokens);
+        lookup.prefetch<136>(rows);
+        auto* out = staging[slot].data();
+        embedding.scatter<4096>(out,tokens);
+        lookup.scatter<136>(out,rows);
     }
 };
 
