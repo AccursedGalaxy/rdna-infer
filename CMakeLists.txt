@@ -13,3 +13,19 @@ add_executable(expert_reference probes/expert_reference.cpp)
 add_executable(vk_dma_probe probes/vk_dma_probe.cpp)
 target_link_libraries(vk_dma_probe PRIVATE Vulkan::Vulkan)
 target_compile_options(vk_dma_probe PRIVATE -Wno-missing-field-initializers)
+
+find_program(GLSLC glslc REQUIRED)
+find_program(SPIRV_VAL spirv-val REQUIRED)
+set(SHADER ${CMAKE_CURRENT_BINARY_DIR}/iq3_xxs_matvec.spv)
+add_custom_command(OUTPUT ${SHADER}
+    COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/iq3_xxs_matvec.comp -o ${SHADER}
+    COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${SHADER}
+    DEPENDS shaders/iq3_xxs_matvec.comp VERBATIM)
+add_custom_target(expert_shader DEPENDS ${SHADER})
+
+foreach(probe vk_expert_parity)
+    add_executable(${probe} probes/${probe}.cpp)
+    target_compile_definitions(${probe} PRIVATE EXPERT_SPV="${SHADER}")
+    target_link_libraries(${probe} PRIVATE Vulkan::Vulkan)
+    add_dependencies(${probe} expert_shader)
+endforeach()

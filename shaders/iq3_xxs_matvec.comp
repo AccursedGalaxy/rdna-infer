@@ -1,0 +1,98 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// One Wave32 per row, eight adjacent weights per lane in each 256-value block.
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint format_id = 18;
+layout(constant_id = 1) const bool down = false;
+layout(set = 0, binding = 0, std430) readonly buffer Slab { uint w[]; };
+layout(set = 0, binding = 1, std430) buffer Vectors { float v[]; };
+layout(push_constant) uniform Jobs {
+    uint gate[8];  // Absolute word offsets, optionally in the incoming DMA slots.
+    uint resident[8];
+    uint output_base;
+} pc;
+
+uint octet(uint word, uint at) {
+    return bitfieldExtract(word, int(at & 3u) * 8, 8);
+}
+
+float matvec(uint base, uint x, uint row) {
+    const uint blocks = down ? 2 : 8;
+    const uint pitch = format_id == 16 ? 16 : format_id == 18 ? 24 : 27;
+    uint lane = gl_SubgroupInvocationID;
+    uint group = lane / 4;
+    precise float sum = 0.0;
+    for (uint b = 0; b < blocks; ++b) {
+        uint block = row * blocks + b;
+        float d = unpackHalf2x16(w[base + block / 2])[block & 1];
+        uint q = base + 2048 + pitch * block;
+        uint signs;
+        if (format_id == 21) {
+            uint scale = bitfieldExtract(w[q + 26], int(group * 4), 4);
+            d *= float(1 + 2 * scale);
+            signs = octet(w[q + 18 + group], lane);
+        } else {
+            uint meta = w[q + (format_id == 16 ? 2 * group + 1 : 16 + group)];
+            d *= (0.5 + float(meta >> 28)) * (format_id == 16 ? 0.25 : 0.5);
+            signs = bitfieldExtract(meta, int(lane & 3) * 7, 7);
+            signs |= (bitCount(signs) & 1u) << 7;
+        }
+
+        uvec2 grid;
+        if (format_id == 16) {
+            uint index = 1024 + 2 * octet(w[q + 2 * group], lane);
+            grid = uvec2(w[index], w[index + 1]);
+        } else {
+            uint pair = w[q + lane / 2] >> (16 * (lane & 1));
+            uvec2 codes = uvec2(pair, pair >> 8) & 255;
+            if (format_id == 21) {
+                uint high = w[q + 16 + group / 4] >> (2 * (lane & 15));
+                codes |= (uvec2(high, high >> 1) & 1) << 8;
+            }
+            codes += format_id == 21 ? 1536 : 1024;
+            grid = uvec2(w[codes.x], w[codes.y]);
+        }
+        for (uint j = 0; j < 8; ++j) {
+            float m = float(octet(grid[j / 4], j));
+            float weight = d * (((signs >> j) & 1) != 0 ? -m : m);
+            sum += weight * v[x + 256 * b + 8 * lane + j];
+        }
+    }
+    for (uint delta = 16; delta > 0; delta >>= 1)
+        sum += subgroupShuffleXor(sum, delta);
+    return sum;
+}
+
+// Round exp to FP32 once. Native GLSL exp and division permit multiple ulps.
+float swiglu(float gate, float up) {
+    precise double x = -double(gate);
+    int n = int(roundEven(x * 1.4426950408889634lf));
+    precise double r = x - double(n) * 0.6931471805599453lf;
+    precise double p = 1.0lf;
+    for (int i = 12; i >= 1; --i)
+        p = 1.0lf + r * p / double(i);
+    precise float denominator = 1.0 + float(ldexp(p, n));
+    precise float silu = float(double(gate) / double(denominator));
+    return silu * up;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint id = gl_WorkGroupID.y;
+    uint y = pc.output_base + id * 3584;
+    uint plane = 1024 * (format_id == 18 ? 98 : 66);
+    if (down) {
+        float result = matvec(pc.resident[id] + 2 * plane, y + 1024, row);
+        if (gl_SubgroupInvocationID == 0)
+            v[y + 1536 + row] = result;
+    } else {
+        float gate = matvec(pc.gate[id], 0, row);
+        float up = matvec(pc.resident[id] + plane, 0, row);
+        if (gl_SubgroupInvocationID == 0) {
+            v[y + row] = gate;
+            v[y + 512 + row] = up;
+            v[y + 1024 + row] = swiglu(gate, up);
+        }
+    }
+}
