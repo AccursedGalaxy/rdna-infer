@@ -53,6 +53,9 @@ foreach(probe vk_expert_parity vk_async_overlap_probe vk_expert_bridge)
 endforeach()
 
 add_executable(vk_slice probes/vk_slice.cpp)
+add_custom_command(TARGET vk_slice POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:vk_slice>
+            ${CMAKE_CURRENT_BINARY_DIR}/rdna-infer VERBATIM)
 target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 foreach(kernel projection dense block norm router routed qsa)

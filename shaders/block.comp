@@ -103,6 +103,32 @@ void main() {
             sum += term;
         }
         outval = sum;
+    } else if (op == 17) {
+        float best = -1.0/0.0;
+        uint id = 0xffffffffu, invalid = 0;
+        for (uint j=row*64+lane; j<p.a; j+=gl_NumWorkGroups.x*64) {
+            uint k = mode==0 ? j : floatBitsToUint(v[p.x+3*j+1]);
+            float value = mode==0 ? v[p.x+j] : v[p.x+3*j];
+            invalid += mode==0 ? uint(isnan(value)||isinf(value)) : floatBitsToUint(v[p.x+3*j+2]);
+            if (value>best || (value==best && k<id)) {
+                best = value;
+                id = k;
+            }
+        }
+        float top = subgroupMax(best);
+        id = subgroupMin(best==top ? id : 0xffffffffu);
+        invalid = subgroupAdd(invalid);
+        if (lane==0) {
+            v[p.dst+3*row] = top;
+            v[p.dst+3*row+1] = uintBitsToFloat(id);
+            v[p.dst+3*row+2] = uintBitsToFloat(invalid);
+        }
+        return;
+    } else if (op == 16) {
+        precise float sum = 0;
+        for (uint j=i; j<8192; j+=2048)
+            sum += v[p.x+j]*sigmoid(v[p.y+j]);
+        outval = sum*0.25;
     } else if (op == 13) outval = v[p.x+i]+v[p.y+i];
     else if (op == 15) outval = silu(v[p.x+i]);
     else if (op == 14) { // Q8_1, 8 lanes per block

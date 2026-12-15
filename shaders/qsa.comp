@@ -6,12 +6,11 @@
 layout(local_size_x=64) in;
 layout(binding=2,std430) buffer HostCache { uint kv[]; };
 
-// The capture has 13 prior tokens, three complete pools and a two-token tail.
-const uint positions = 14;
-const uint pools = positions / 4;
+#define positions p.c
+#define pools (positions/4)
 
 uint address(uint kind, uint head, uint pos) {
-    return ((2*kind+head)*positions+pos)*272;
+    return p.d+((2*kind+head)*p.e+pos)*272;
 }
 
 uint cache_byte(uint addr) {
@@ -59,8 +58,9 @@ void attention(uint head, uint lane) {
     float high = -1e30, denom = 0;
     vec4 result[8];
     for (uint j=0; j<8; ++j) result[j] = vec4(0);
-    for (uint part=0; part<2; ++part) {
-        uint first = part*12, end = part==0 ? 12 : positions;
+    uint completed = 4*pools;
+    for (uint first=0; first<positions; ) {
+        uint end = first<completed ? min(first+16,completed) : positions;
         float logits[2];
         for (uint c=0; c<2; ++c) {
             uint r = first + stripe + 8*c;
@@ -92,6 +92,7 @@ void attention(uint head, uint lane) {
             precise vec4 before = result[j]*old;
             result[j] = fma(vec4(z),vec4(add),before);
         }
+        first = end;
     }
     if (stripe==0) {
         for (uint j=0; j<8; ++j)
@@ -129,7 +130,7 @@ void main() {
         sum = subgroupAdd(sum);
         if (lane==0) v[p.dst+row] = sum*inversesqrt(float(p.a));
     } else if (op == 2 && lane == 0) {
-        float score = 0;
+        precise float score = 0;
         for (uint h = 0; h < 4; ++h) {
             precise float s = 0;
             for (uint j = 0; j < 128; j += 4) {
@@ -138,19 +139,15 @@ void main() {
                 precise float16_t pair = k.w*q.w + k.z*q.z;
                 s += float(fma(k.x,q.x,fma(k.y,q.y,pair)));
             }
-            precise float weighted = max(s,0.0)*uintBitsToFloat(0x3db504f3u);
-            score += weighted;
+            // Prevent reassociation of the per-head scale across the reduction.
+            precise float term = max(s,0.0)*uintBitsToFloat(p.z);
+            if (h==2) score = float(fma(double(max(s,0.0)),double(uintBitsToFloat(p.z)),double(score)));
+            else score += term;
         }
         v[p.dst+row] = score;
     } else if (op == 3) {
-        // Rank valid pools. All three fit below the selection cap.
-        float s = lane < pools ? v[p.x+lane] : -1;
-        for (uint r = 0; r < min(512u,pools); ++r) {
-            float best = subgroupMax(s);
-            uint id = subgroupMin(s == best ? lane : 64u);
-            if (lane == id) s = -1;
-            if (lane < 4) v[p.dst+4*r+lane] = uintBitsToFloat(4*id+lane);
-        }
+        // Swift keeps pool order when all complete pools fit.
+        for (uint j=lane; j<4*pools; j+=64) v[p.dst+j] = uintBitsToFloat(j);
         if (lane < positions%4) v[p.dst+pools*4+lane] = uintBitsToFloat(positions-1-lane);
     } else if (op == 4) {
         if (lane < 16) {
@@ -177,5 +174,11 @@ void main() {
         attention(row,lane);
     } else if (op == 7) {
         v[p.dst+i] = v[p.x+i]*sigmoid(v[p.y+(i/256)*512+256+i%256]);
+    } else if (op == 8) {
+        precise float sum = v[p.x+i];
+        for (uint j=1; j<4; ++j) sum += v[p.x+128*j+i];
+        v[p.dst+i] = sum*0.25;
+    } else if (op == 9) {
+        v[p.dst+i] = v[p.x+i];
     }
 }

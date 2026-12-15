@@ -9,45 +9,92 @@ uint parity(uint s) {
     return s | ((bitCount(s) & 1u) << 7);
 }
 
+layout(binding=3, std430) readonly buffer Experts { uint words[]; } pool[8];
+uint bank;
+uint read8(uint offset) {
+    return bitfieldExtract(pool[bank].words[offset/4],int(offset%4)*8,8);
+}
+
+float scale16(uint offset) {
+    return unpackHalf2x16(pool[bank].words[offset/4])[(offset/2)&1];
+}
+
 // Raw GGUF blocks from the selected slot. op is the quantization type.
-int term(uint q, uint i, int activation, out int correction) {
-    uint g = i/8, j = i/2, level, signs = 0, index;
-    correction = 0;
+uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
+    uint g = i/8, j = i/2, signs = 0, index;
+    negative = false;
     if (op == 29) { // IQ1_M
-        uint high = byte_at(q+32+j/2) >> (4*(j%2));
-        index = byte_at(q+j) | ((high&7)<<8);
-        uint s = byte_at(q+48+2*(g/2)) | (byte_at(q+49+2*(g/2))<<8);
+        uint high = read8(q+32+j/2) >> (4*(j%2));
+        index = read8(q+j) | ((high&7)<<8);
+        uint s = read8(q+48+2*(g/2)) | (read8(q+49+2*(g/2))<<8);
         level = (s >> (3*((i/4)%4))) & 7;
-        correction = dotPacked4x8EXT(0x01010101,activation)*int(2*level+1);
-        if ((high&8)!=0) correction = -correction;
-    } else if (op == 21) { // IQ3_S
-        index = byte_at(q+2+i) | (((byte_at(q+66+g) >> (i%8)) & 1)<<8);
-        signs = byte_at(q+74+j);
-        level = (byte_at(q+106+g/2) >> (4*(g%2))) & 15;
-    } else if (op == 16) {
+        negative = (high&8)!=0;
+    } else if (op == 18) { // IQ3_XXS
         uint meta = 0;
-        for (uint k = 0; k < 4; ++k) meta |= byte_at(q+6+8*g+k) << (8*k);
+        for (uint k = 0; k < 4; ++k) meta |= read8(q+66+4*g+k) << (8*k);
         signs = parity(meta >> (7*(j%4)));
         level = meta >> 28;
-        index = byte_at(q+2+8*g+j%4);
+        index = read8(q+2+i);
+    } else if (op == 21) { // IQ3_S
+        index = read8(q+2+i) | (((read8(q+66+g) >> (i%8)) & 1)<<8);
+        signs = read8(q+74+j);
+        level = (read8(q+106+g/2) >> (4*(g%2))) & 15;
+    } else if (op == 16) {
+        uint meta = 0;
+        for (uint k = 0; k < 4; ++k) meta |= read8(q+6+8*g+k) << (8*k);
+        signs = parity(meta >> (7*(j%4)));
+        level = meta >> 28;
+        index = read8(q+2+8*g+j%4);
     } else if (op == 17) { // IQ2_XS
-        uint word = byte_at(q+2+2*j) | (byte_at(q+3+2*j)<<8);
+        uint word = read8(q+2+2*j) | (read8(q+3+2*j)<<8);
         index = word&511;
         signs = parity(word>>9);
-        level = (byte_at(q+66+g) >> (4*((i/4)%2))) & 15;
+        level = (read8(q+66+g) >> (4*((i/4)%2))) & 15;
     } else { // IQ2_S
-        index = byte_at(q+2+j) | (((byte_at(q+66+g) >> (2*(j%4)))&3)<<8);
-        signs = byte_at(q+34+j);
-        level = (byte_at(q+74+g) >> (4*((i/4)%2))) & 15;
+        index = read8(q+2+j) | (((read8(q+66+g) >> (2*(j%4)))&3)<<8);
+        signs = read8(q+34+j);
+        level = (read8(q+74+g) >> (4*((i/4)%2))) & 15;
     }
-    uint mag = w[p.z/4 + (op == 21 ? index : 2*index+i%2)];
+    uint mag = w[p.z/4 + (op == 21 || op == 18 ? index : 2*index+i%2)];
     uint packed = 0;
     for (uint k = 0; k < 4; ++k) {
         int val = bitfieldExtract(int(mag),int(k*8),8);
         if (((signs >> (4*(i%2)+k))&1) != 0) val = -val;
         packed |= (uint(val)&255) << (8*k);
     }
-    return dotPacked4x8EXT(int(packed),activation)*int(2*level+1);
+    return packed;
+}
+
+// Reproduce the two Wave64 halves with separate Wave32 accumulators.
+float resident(uint base, uint src, uint blocks, uint lane) {
+    uint groups = op == 21 ? 8 : 16;
+    precise vec2 acc = vec2(0);
+    for (uint b=lane/groups; b<blocks; b+=32/groups) {
+        uint q = base+b*p.c;
+        uint halfwave = (b*groups/32)&1;
+        precise float pair = 0;
+        for (uint j=0; j<32/groups; ++j) {
+            uint i = (lane%groups)*(64/groups)+2*j;
+            uint level;
+            bool neg;
+            uint lo = unpack_weight(q,i,level,neg);
+            uint hi = unpack_weight(q,i+1,level,neg);
+            float scale = scale16(q)*float(2*level+1)*(op==21 ? 1.0 : op==18 ? 0.25 : 0.125);
+            precise float dot8 = 0;
+            for (int k=7; k>=0; --k) {
+                int m = bitfieldExtract(int(k<4 ? lo : hi),8*(k%4),8);
+                dot8 = fma(float(m),v[src+256*b+4*i+k],dot8);
+            }
+            if (op==17) {
+                pair += dot8;
+                if (j==1) acc[halfwave] = fma(scale,pair,acc[halfwave]);
+            } else if (mode==3 && j!=0 && op!=21)
+                acc.x = float(fma(double(scale),double(dot8),double(acc.x)));
+            else acc[halfwave] = fma(scale,dot8,acc[halfwave]);
+        }
+    }
+    vec2 sums = subgroupAdd(acc);
+    return sums.x + sums.y;
 }
 
 float fold(float sum) {
@@ -64,12 +111,18 @@ void main() {
     }
     if (op == 1) {
         uint i = row*32+lane;
-        v[p.dst+i] = cpu_swiglu(v[p.x+i], v[p.y+i]);
+        v[p.dst+i] = mode==0 ? cpu_swiglu(v[p.x+i], v[p.y+i]) : silu(v[p.x+i])*v[p.y+i];
         return;
     }
     uint rank = row / p.b;
     uint blocks = p.a/256;
-    uint base = p.slots[rank]+p.y+(row%p.b)*blocks*p.c;
+    bank = p.slots[rank]%8;
+    uint base = (p.slots[rank]/8)*4096+p.y+(row%p.b)*blocks*p.c;
+    if (mode >= 2) {
+        float result = resident(base,p.x+(mode==3 ? rank*p.a : 0),blocks,lane);
+        if (lane==0) v[p.dst+row] = result;
+        return;
+    }
     precise float sum = 0, adjust = 0;
     for (uint b = 0; b < blocks; ++b) {
         uint x = p.x + 65*(b + (mode == 1 ? rank*blocks : 0));
@@ -79,14 +132,17 @@ void main() {
         float d;
         if (op == 29) {
             uint bits = 0;
-            for (uint j = 0; j < 4; ++j) bits |= (byte_at(q+49+2*j)>>4) << (4*j);
+            for (uint j = 0; j < 4; ++j) bits |= (read8(q+49+2*j)>>4) << (4*j);
             d = unpackHalf2x16(bits).x;
-        } else d = fp16(q);
+        } else d = scale16(q);
         int part = 0, bias = 0;
         for (uint i = lane; i < 64; i += 32) {
-            int corr;
-            part += term(q,i,floatBitsToInt(v[x+1+i]),corr);
-            bias += corr;
+            uint level;
+            bool neg;
+            int word = int(unpack_weight(q,i,level,neg));
+            int act = floatBitsToInt(v[x+1+i]);
+            part += dotPacked4x8EXT(word,act)*int(2*level+1);
+            if (op==29) bias += dotPacked4x8EXT(0x01010101,act)*int(2*level+1)*(neg ? -1 : 1);
         }
         part += subgroupShuffleXor(part,16);
         part += subgroupShuffleXor(part,8);
@@ -97,6 +153,7 @@ void main() {
     }
     float result = fold(sum);
     if (op == 29) result += 0.125*fold(adjust);
+    else if (op == 18) result *= 0.25;
     else if (op != 21) result *= 0.125;
     if (lane == 0) v[p.dst+row] = result;
 }

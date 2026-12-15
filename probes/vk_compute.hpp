@@ -36,7 +36,7 @@ struct Compute {
         return VK_FALSE;
     }
 
-    Compute() {
+    explicit Compute(bool timed = false) {
         require(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -57,6 +57,11 @@ struct Compute {
         ci.pNext = &monitor;
         ci.pApplicationInfo = &app;
         ci.enabledLayerCount = ci.enabledExtensionCount = 1;
+        if (timed) {
+            require(!std::getenv("RADV_DEBUG") && !std::getenv("VK_INSTANCE_LAYERS"),
+                    "Remove diagnostics only for validated timing runs");
+            ci.enabledLayerCount = 0;
+        }
         ci.ppEnabledLayerNames = &validation;
         ci.ppEnabledExtensionNames = &utils;
         VK_CHECK(vkCreateInstance(&ci, nullptr, &instance));
@@ -124,6 +129,7 @@ struct Compute {
         features12.pNext = &features13;
         VkPhysicalDeviceFeatures features{};
         features.shaderFloat64 = VK_TRUE;
+        features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
         const char* ext = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
         VkDeviceCreateInfo dc{};
         dc.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -139,6 +145,7 @@ struct Compute {
         VkCommandPoolCreateInfo pc{};
         pc.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pc.queueFamilyIndex = 1;
+        pc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         VK_CHECK(vkCreateCommandPool(device, &pc, nullptr, &pool));
     }
 
@@ -219,17 +226,20 @@ struct Compute {
         VK_CHECK(vkQueueWaitIdle(compute));
     }
 
-    void bind_buffers(u32 push_bytes, Buffer history = {}) {
-        const u32 count = history.handle ? 3 : 2;
-        VkDescriptorSetLayoutBinding bindings[3]{};
+    using ExpertPool = std::array<Buffer,8>;
+    void bind_buffers(u32 push_bytes, Buffer history = {}, const ExpertPool* experts = nullptr) {
+        const u32 count = experts ? 4 : history.handle ? 3 : 2;
+        VkDescriptorSetLayoutBinding bindings[4]{};
         for (u32 i = 0; i < count; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        if (experts) bindings[3].descriptorCount = experts->size();
+        const u32 total = experts ? 3 + experts->size() : count;
         VkDescriptorSetLayoutCreateInfo lc{};
         lc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         lc.bindingCount = count;
         lc.pBindings = bindings;
         VK_CHECK(vkCreateDescriptorSetLayout(device, &lc, nullptr, &layout));
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count};
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total};
         VkDescriptorPoolCreateInfo pc{};
         pc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         pc.maxSets = pc.poolSizeCount = 1;
@@ -241,12 +251,15 @@ struct Compute {
         alloc.descriptorSetCount = 1;
         alloc.pSetLayouts = &layout;
         VK_CHECK(vkAllocateDescriptorSets(device, &alloc, &set));
-        VkDescriptorBufferInfo info[] = {{weights.handle, 0, weights.size}, {vectors.handle, 0, vectors.size},
+        VkDescriptorBufferInfo info[11] = {{weights.handle, 0, weights.size}, {vectors.handle, 0, vectors.size},
                                          {history.handle, 0, history.size}};
+        if (experts)
+            for (size_t i=0; i<experts->size(); ++i)
+                info[3+i] = {(*experts)[i].handle,0,(*experts)[i].size};
         VkWriteDescriptorSet write{};
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet = set;
-        write.descriptorCount = count;
+        write.descriptorCount = total;
         write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         write.pBufferInfo = info;
         vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
