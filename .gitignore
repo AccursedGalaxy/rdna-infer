@@ -1,0 +1,28 @@
+# Local-only agent rules and handoffs
+AGENTS.md
+CLAUDE.md
+.handoff.md
+
+# Build and compiled shader artifacts
+build/
+*.spv
+*.o
+*.a
+*.so
+
+# Model weights, slabs, and local captures
+models/
+runs/
+*.gguf
+*.gguf_file
+*.slab
+*.bin
+*.npy
+*.pt
+*.wav
+
+# Python / editor clutter
+__pycache__/
+*.pyc
+.vscode/
+.idea/

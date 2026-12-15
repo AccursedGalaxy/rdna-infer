@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validates a commit message file against Conventional Commits and blocks
+# AI/tool attribution trailers. Used both as a local git hook and in CI.
+
+msg_file="${1:?commit message file path required}"
+
+# Strip comment lines (lines starting with #) and trailing whitespace
+cleaned_msg="$(grep -v '^[[:space:]]*#' "$msg_file" || true)"
+subject="$(printf '%s\n' "$cleaned_msg" | head -n 1)"
+
+if [[ -z "$subject" ]]; then
+  echo "ERROR: Commit message subject cannot be empty." >&2
+  exit 1
+fi
+
+# Allow standard git revert subjects, otherwise enforce Conventional Commits
+conventional_re='^(feat|fix|perf|bench|refactor|test|docs|chore|ci|build|revert)(\([a-z0-9._/-]+\))?!?: .{1,72}$'
+revert_re='^Revert ".+"$'
+
+if [[ ! "$subject" =~ $conventional_re ]] && [[ ! "$subject" =~ $revert_re ]]; then
+  echo "ERROR: Commit subject does not follow Conventional Commits:" >&2
+  echo "  $subject" >&2
+  echo "" >&2
+  echo "Expected: <type>(<optional-scope>): <imperative summary <= 72 chars>" >&2
+  echo "Types: feat, fix, perf, bench, refactor, test, docs, chore, ci, build, revert" >&2
+  exit 1
+fi
+
+# Block AI/assistant attribution trailers and boilerplate (enabled by default for local hook and maintainer CI; set SKIP_ATTRIBUTION_CHECK=1 for external contributor PRs)
+if [[ "${SKIP_ATTRIBUTION_CHECK:-0}" != "1" ]]; then
+  forbidden_re='(co-authored-by:.*(claude|codex|grok|gemini|copilot|chatgpt|openai|anthropic|cursor|windsurf|aider|antigravity|llm|bot\b)|claude-session:|generated with (claude|codex|gemini|chatgpt|copilot|ai)|ai-assisted)'
+
+  if printf '%s\n' "$cleaned_msg" | grep -Eiq "$forbidden_re"; then
+    echo "ERROR: Commit message contains forbidden AI attribution or trailer." >&2
+    exit 1
+  fi
+fi
