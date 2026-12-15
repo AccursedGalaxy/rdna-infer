@@ -165,7 +165,7 @@ float fold(float sum) {
 
 void main() {
     uint row = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
-    uint off = gl_WorkGroupID.z*tokenStride;
+    uint off = tokenIndex*tokenStride;
     if (op == 0) {
         quantize(p.x+off+256*row,p.dst+off+65*row);
         return;

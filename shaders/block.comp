@@ -18,15 +18,15 @@ float softplus(float a) {
 }
 
 // Slot zero holds the 13-token checkpoint. Advancing by k selects its successor.
-uint stateOffset(uint step) {
-    return p.h==0 ? 0 : ((floatBitsToUint(v[p.g])-14+step)%6)*p.h;
+uint stateOffset(uint slot, uint step) {
+    return mode<2 ? 0 : ((slot+step)%6)*p.h;
 }
 
 void main() {
     p = baseArgs;
-    uint off = gl_WorkGroupID.z*tokenStride;
+    uint off = tokenIndex*tokenStride;
     p.dst += off;
-    p.x += op==6 ? gl_WorkGroupID.z*2176 : off;
+    p.x += op==6 ? tokenIndex*2176 : off;
     if (op==1 || op==7 || op==8 || op==9 || op==10 || op==12 || op==16) p.y += off;
     if (op==9 || op==12) p.z += off;
     if (op==12) {
@@ -42,22 +42,24 @@ void main() {
             outval = fma(v[p.x+j], sigmoid(v[p.y+j]), outval);
         outval *= 0.25;
     } else if (op == 3) { // causal convolution and history shift
-        uint hist = mode == 0 ? 3 : 9;
+        uint hist = (mode&1)==0 ? 3 : 9;
         uint base = p.y + hist*i;
+        uint slot = mode<2 ? 0 : floatBitsToUint(v[p.g])-14;
+        uint src = base+stateOffset(slot,0);
         float history[9];
-        for (uint j=0; j<hist; ++j) history[j] = v[base+stateOffset(0)+j];
+        for (uint j=0; j<hist; ++j) history[j] = v[src+j];
         vec4 coeff;
         for (uint j=0; j<4; ++j)
-            coeff[j] = mode==0 ? weight(p.z,4*i+j) : bf16(p.z+2*(4*i+j));
+            coeff[j] = (mode&1)==0 ? weight(p.z,4*i+j) : bf16(p.z+2*(4*i+j));
         for (uint b=0; b<batch; ++b) {
             float x = v[p.x+b*tokenStride+i];
             precise float conv = fma(history[0],coeff.x,fma(history[hist/3],coeff.y,
                                  fma(history[2*hist/3],coeff.z,x*coeff.w)));
-            uint dst = base+stateOffset(b+1);
+            uint dst = base+stateOffset(slot,b+1);
             for (uint j=1; j<hist; ++j) history[j-1] = history[j];
             history[hist-1] = x;
             for (uint j=0; j<hist; ++j) v[dst+j] = history[j];
-            v[p.dst+b*tokenStride+i] = mode==0 ? silu(conv) : conv;
+            v[p.dst+b*tokenStride+i] = (mode&1)==0 ? silu(conv) : conv;
         }
         return;
     } else if (op == 4) {
@@ -71,8 +73,10 @@ void main() {
         uint head = col/128;
         uint j = lane%8;
         uint state = p.z + col*128+j;
+        uint slot = mode<2 ? 0 : floatBitsToUint(v[p.g])-14;
+        uint src = state+stateOffset(slot,0);
         float s[16], k[16];
-        for (uint t=0; t<16; ++t) s[t] = v[state+stateOffset(0)+8*t];
+        for (uint t=0; t<16; ++t) s[t] = v[src+8*t];
         for (uint b=0; b<batch; ++b) {
             uint at = b*tokenStride;
             uint q = p.x+at+(head%16)*128+j;
@@ -86,7 +90,7 @@ void main() {
             for (uint step=1; step<=4; step*=2) pred += subgroupShuffleXor(pred,step);
             float delta = (v[p.y+at+col]-pred)*v[p.a+at+head];
             float value = 0;
-            uint dst = state+stateOffset(b+1);
+            uint dst = state+stateOffset(slot,b+1);
             for (uint t=0; t<16; ++t) {
                 s[t] = fma(k[t],delta,s[t]);
                 v[dst+8*t] = s[t];

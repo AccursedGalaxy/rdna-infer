@@ -58,7 +58,7 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     if (op==1) {
         uint rank = gl_WorkGroupID.x/64;
-        uint ids = p.dst+gl_WorkGroupID.z*tokenStride;
+        uint ids = p.dst+tokenIndex*tokenStride;
         uint slot = get(ids+16+rank);
         if ((slot>>31)==0) return;
         slot &= 0x7fffffffu;

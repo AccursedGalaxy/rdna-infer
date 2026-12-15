@@ -114,8 +114,8 @@ void attention(uint head, uint lane) {
 
 void main() {
     p = baseArgs;
-    uint off = gl_WorkGroupID.z*tokenStride;
-    p.f += gl_WorkGroupID.z;
+    uint off = tokenIndex*tokenStride;
+    p.f += tokenIndex;
     if (op!=9) p.dst += off;
     if (op!=8 && !(op==9 && p.y==1)) p.x += off;
     if (op==4 || op==6 || op==7) p.y += off;

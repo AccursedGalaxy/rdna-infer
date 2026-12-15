@@ -6,7 +6,7 @@ shared float partials[8];
 
 void main() {
     p = baseArgs;
-    uint off = gl_WorkGroupID.z*tokenStride;
+    uint off = tokenIndex*tokenStride;
     p.dst += off; p.x += off; p.z += off; p.d += off; p.e += off; p.f += off;
     uint i = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
     uint start = p.x + row*p.b;

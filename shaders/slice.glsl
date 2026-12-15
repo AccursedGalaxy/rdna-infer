@@ -3,6 +3,7 @@
 layout(constant_id=0) const uint op = 0;
 layout(constant_id=3) const uint batch = 1;
 const uint tokenStride = 16u<<20;
+#define tokenIndex (batch==1 ? 0u : gl_WorkGroupID.z)
 #ifdef MATRIX
 layout(local_size_x_id=1) in;
 layout(constant_id=2) const uint columns = 2048;

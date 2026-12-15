@@ -175,8 +175,10 @@ struct Runner : Compute {
         require(rows && rows % groups == 0 && rows/groups <= 65535, "Invalid dispatch");
         bool tiled = name=="dense" || name=="projection" || (name=="router" && op==0) ||
                      (name=="block" && (op==3 || op==5));
-        u32 tile = tiled || (name=="routed" && op>1) ? batch : 1;
+        // Elementwise kernels only specialize whether the Z offset is needed.
+        u32 tile = tiled || (name=="routed" && op>1) ? batch : std::min(batch,2u);
         if (name=="dense" && op==113) tile = 4;
+        if (speculative && name=="block" && (op==3 || op==5)) mode |= 2;
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,kernel(name,op,mode,columns,tile));
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, args.data());
         vkCmdDispatch(cmd, rows/groups, groups, tiled ? 1 : batch);
