@@ -176,6 +176,15 @@ void main() {
         return;
     } else if (op == 18) {
         outval = bf16(p.x+2*(i%2048));
+    } else if (op == 19) { // 4-way split-K reduction for small-M mmq
+        if (i >= p.a) return;
+        float val = v[p.x + i] + v[p.x + p.a + i] + v[p.x + 2u * p.a + i] + v[p.x + 3u * p.a + i];
+        if (mode == 1u) {
+            val *= 0.25;
+            if (i < 256u) val = silu(val);
+        }
+        v[p.dst + i] = val;
+        return;
     } else if (op == 6) { // lookup Q8_0
         uint base = p.x + (i/32)*34;
         outval = fp16(base)*float(signed_byte(base+2+i%32));

@@ -188,7 +188,7 @@ struct Runner : Compute {
         if (!pipeline) {
             std::fprintf(stderr, "kernel %s %u %u %u B%u\n", name.c_str(), op, mode, columns,tile);
             auto path = fs::path(SHADER_DIR) / ((chunk ? "prefill_" : "") + name + ".spv");
-            bool wave32 = name=="routed" || name=="moe" || name=="mmq" ||
+            bool wave32 = name=="routed" || name=="moe" || name=="moe_gu" || name=="mmq" || name=="mmq64" ||
                           name=="gdn_prepare" || name=="gdn_apply" || (name=="dense" && mode==32);
             pipeline = make_pipeline(path.c_str(),op,mode,wave32 ? 32 : 64,columns,tile);
         }
@@ -205,7 +205,7 @@ struct Runner : Compute {
                                      VK_ACCESS_SHADER_WRITE_BIT);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
         }
-        bool matrix = name=="dense" || name=="projection" || name=="mmq";
+        bool matrix = name=="dense" || name=="projection" || name=="mmq" || name=="mmq64";
         u32 columns = matrix ? args[4] : 0;
         const u32 groups = rows > 262140 ? 32 : rows > 65535 ? 4 : 1;
         require(rows && rows % groups == 0 && rows/groups <= 65535, "Invalid dispatch");
@@ -218,7 +218,11 @@ struct Runner : Compute {
         u32 z = tiled ? 1 : batch;
         if (chunk) {
             tile = 1;
-            if (name=="mmq") {
+            if (name=="mmq64") {
+                tile = 64;
+                z = (batch+63)/64;
+                args[11] = batch;
+            } else if (name=="mmq") {
                 tile = 32;
                 z = (batch+31)/32;
                 args[11] = batch;
@@ -234,8 +238,21 @@ struct Runner : Compute {
                 args[11] = batch;
             } else if (name=="block" && (op==3 || op==5)) args[11] = batch;
             else if (name=="router") z = batch;
-            else if (name=="group" || name=="moe" || (name=="qsa" && op==5)) z = 1;
+            else if (name=="group" || name=="moe" || name=="moe_gu" || (name=="qsa" && op==5)) z = 1;
             else if (name=="routed" && op>1) tile = mode>=4 ? 1 : mode<2 ? 4 : 8;
+        }
+        if (name=="mmq" && chunk && args[5]<=512 && args[4]>=2048 && (args[4]%512==0)) {
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,kernel(name,op,mode,columns,tile));
+            vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, args.data());
+            vkCmdDispatch(cmd, rows, 4, z);
+            if (!labels.empty()) {
+                mark(StageCount);
+                labels[stamps-1] = name+" "+std::to_string(op)+" "+std::to_string(mode)+" "+std::to_string(columns)+" sk4";
+            }
+            if (sync) barrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT |
+                              VK_ACCESS_SHADER_WRITE_BIT);
+            return;
         }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,kernel(name,op,mode,columns,tile));
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, args.data());
@@ -570,6 +587,13 @@ struct Slice : Runner {
                     type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : 136;
         require(t.size == width/256*rows*block,"Wrong matrix shape");
         if (chunk && batch>1 && rows>1 && (type==30 || type==0)) {
+            if (rows<=512 && width>=2048 && width%512==0) {
+                u32 tmp = alloc(4*rows);
+                dispatch("mmq",type,{tmp,x,t.offset,0,width,rows},(rows+31)/32,128,true);
+                u32 dest = alloc(rows);
+                dispatch("block",19,{dest,tmp,0,0,rows},(rows+63)/64,width==8192?1:0,sync);
+                return dest;
+            }
             u32 dest = alloc(rows);
             dispatch("mmq",type,{dest,x,t.offset,0,width,rows},(rows+31)/32,128,sync);
             return dest;
@@ -577,8 +601,20 @@ struct Slice : Runner {
         if (chunk && batch>1 && rows>1 && (type==8 || type==12 || type==13 || type==14 || type==23)) {
             u32 packed = alloc(width/32*9);
             dispatch("block",14,{packed,x},width/256);
+            if (rows>=1024 && batch>=64) {
+                u32 dest = alloc(rows);
+                dispatch("mmq64",type,{dest,packed,t.offset,iq4_pairs,width,rows},(rows+63)/64,256,sync);
+                return dest;
+            }
+            if (rows<=512 && width>=2048 && width%512==0) {
+                u32 tmp = alloc(4*rows);
+                dispatch("mmq",type,{tmp,packed,t.offset,iq4_pairs,width,rows},(rows+31)/32,128,true);
+                u32 dest = alloc(rows);
+                dispatch("block",19,{dest,tmp,0,0,rows},(rows+63)/64,width==8192?1:0,sync);
+                return dest;
+            }
             u32 dest = alloc(rows);
-            dispatch("mmq",type,{dest,packed,t.offset,0,width,rows},(rows+31)/32,128,sync);
+            dispatch("mmq",type,{dest,packed,t.offset,iq4_pairs,width,rows},(rows+31)/32,128,sync);
             return dest;
         }
         if ((type == 13 || type == 23) && width>=4096) {
@@ -818,16 +854,12 @@ struct Slice : Runner {
         } else launch(5,{gathered,selected[layer]},cells*4);
         if (checkpoint || chunk) mark(Gather);
         u32 out = alloc(4096);
-        u32 resume = cursor;
-        if (chunk) tiles_at = alloc(65*4128);
-        if (tiles_at) {
+        if (chunk) {
+            launch(6,{out,q,gathered,0,0,0,selected[layer]},16);
+        } else if (tiles_at) {
             launch(10,{tiles_at,q,gathered,0,0,0,selected[layer]},16*((std::min(depth,2048u)+31)/32+1));
             launch(11,{out,tiles_at},512);
         } else dispatch("qsa",6,{out,q,gathered,0,0,0,0,base,capacity(),position},16*8,8);
-        if (chunk) {
-            require(cursor-initial<=prefill_stride,"Attention exceeds prefill stride");
-            cursor = resume;
-        }
         if (checkpoint || chunk) mark(Attention);
         note("kqv_out",out,4096);
         u32 pre = apply(1,4096,out,64);
@@ -912,8 +944,31 @@ struct Slice : Runner {
             return interleaved ? src+width : src;
         };
         u32 packed = prepare(x,2048);
-        u32 g = expert("gate",packed,false);
-        u32 u = expert("up",packed,false);
+        u32 g, u;
+        if (chunk && !drafting) {
+            const auto& tg = index.at(name("ffn_gate_exps.weight"));
+            const auto& tu = index.at(name("ffn_up_exps.weight"));
+            require(tg.type==tu.type && tg.size==tu.size && tu.offset==tg.offset+tg.size,"Non-contiguous gate/up");
+            Format fmt = layer<4 ? in[layer] : Format{};
+            if (layers==40) {
+                constexpr Format types[] = {{16,"IQ2_XXS"},{17,"IQ2_XS"},{18,"IQ3_XXS"},
+                                            {21,"IQ3_S"},{22,"IQ2_S"},{29,"IQ1_M"}};
+                for (auto f : types) if (f.type==tg.type) fmt = f;
+                require(fmt.type==tg.type && fmt.grid,"Unexpected expert type");
+            }
+            g = alloc(512*8);
+            u = alloc(512*8);
+            args[0] = g;
+            args[1] = packed;
+            args[2] = tg.offset;
+            args[3] = index.at(fmt.grid).offset;
+            args[4] = u;
+            args[6] = tg.size/4096;
+            dispatch("moe_gu",fmt.type,args,32,0,true,group_at+3);
+        } else {
+            g = expert("gate",packed,false);
+            u = expert("up",packed,false);
+        }
         u32 h = alloc(interleaved ? 8192 : 4096);
         dispatch("routed",1,{h,g,u},128,drafting || (resident && chunk) ? 2 : resident);
         note("ffn_moe_swiglu",h,4096);
@@ -1295,7 +1350,8 @@ struct Slice : Runner {
     }
 
     void prefill(const Prefill& options) {
-        if (options.profile) enable_profile(false);
+        const bool detail = std::getenv("RDNA_DETAIL") != nullptr;
+        if (options.profile) enable_profile(detail);
         const u32 total = options.ids.size();
         double load_ms = 0, save_ms = 0, ms = 0;
         if (!options.load.empty()) {
@@ -1370,10 +1426,10 @@ struct Slice : Runner {
             double wall = elapsed(start);
             ms += wall;
             if (queries) {
-                std::printf("chunk_start=%u slab_read_ms=%.6f submits=%zu\n",first,read_ms,pass->buffers.size());
+                if (!detail) std::printf("chunk_start=%u slab_read_ms=%.6f submits=%zu\n",first,read_ms,pass->buffers.size());
                 stamps = pass->marks.size();
                 std::copy(pass->marks.begin(),pass->marks.end(),stages.begin());
-                profile(0,first,wall);
+                profile(step,first,wall);
             }
             if (end==options.split && exact) {
                 auto save_start = Clock::now();
@@ -1386,6 +1442,12 @@ struct Slice : Runner {
         if (!options.compare.empty()) {
             PromptState state(options.compare,PromptState::Compare,options,total,true);
             transfer_state(state);
+        }
+        if (detail && !kernel_ms.empty()) {
+            std::vector<std::pair<double,std::string>> ranked;
+            for (auto& [k,v] : kernel_ms) ranked.emplace_back(v,k);
+            std::sort(ranked.begin(),ranked.end(),std::greater<>());
+            for (auto& [v,k] : ranked) std::printf("kernel_ms=%.3f %s\n",v,k.c_str());
         }
         std::printf("chunk=%u prompt_tokens=%u restored_tokens=%u saved_tokens=%u prefill_tokens=%u "
                     "prefill_ms=%.6f prefill_tok_s=%.4f ttft_ms=%.6f load_ms=%.6f save_ms=%.6f "

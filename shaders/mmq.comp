@@ -35,8 +35,12 @@ void main() {
     [[unroll]] for (uint i = 0; i < 2; ++i)
         [[unroll]] for (uint j = 0; j < 4; ++j) acc[i][j] = 0.0;
 
+    uint k_chunk = columns / gl_NumWorkGroups.y;
+    uint k_start = gl_WorkGroupID.y * k_chunk;
+    uint k_end = k_start + k_chunk;
+
     if (format == 0 || format == 30) {
-        [[dont_unroll]] for (uint k0 = 0; k0 < columns; k0 += 32u) {
+        [[dont_unroll]] for (uint k0 = k_start; k0 < k_end; k0 += 32u) {
             [[unroll]] for (uint it = 0; it < 8; ++it) {
                 uint r = wave + 4u * it;
                 uint tok = tok0 + r;
@@ -80,7 +84,7 @@ void main() {
         uint g = lane >> 3;
         uint k = lane & 7u;
         uint stride_sb = format == 12 ? 144u : format == 13 ? 176u : format == 14 ? 210u : 136u;
-        [[dont_unroll]] for (uint k0 = 0; k0 < columns; k0 += 128u) {
+        [[dont_unroll]] for (uint k0 = k_start; k0 < k_end; k0 += 128u) {
             uint block0 = k0 >> 5;
             uint superblock = k0 >> 8;
             uint sb_g = ((k0 >> 7) & 1u) * 4u + g;
@@ -233,11 +237,15 @@ void main() {
                 uint n = tok0 + ty + 8u * j;
                 if (n < p.h) {
                     float val = acc[i][j];
-                    if (columns == 8192u) {
-                        val *= 0.25;
-                        if (m < 256u) val = silu(val);
+                    if (gl_NumWorkGroups.y > 1u) {
+                        v[p.dst + n * tokenStride + gl_WorkGroupID.y * p.b + m] = val;
+                    } else {
+                        if (columns == 8192u) {
+                            val *= 0.25;
+                            if (m < 256u) val = silu(val);
+                        }
+                        v[p.dst + n * tokenStride + m] = val;
                     }
-                    v[p.dst + n * tokenStride + m] = val;
                 }
             }
         }

@@ -180,9 +180,11 @@ void main() {
     p.f += tokenIndex;
     if (op!=9) p.dst += off;
     if (op!=8 && !(op==9 && p.y==1)) p.x += off;
-    if (op==4 || op==6 || op==7) p.y += off;
 #ifdef PREFILL
-    if (op==10) p.c += off;
+    if (op==4 || op==7) p.y += off;
+    if (op==6 || op==10) p.c += off;
+#else
+    if (op==4 || op==6 || op==7) p.y += off;
 #endif
     uint lane = gl_SubgroupInvocationID, i = gl_GlobalInvocationID.x;
     uint row = gl_WorkGroupID.x;
