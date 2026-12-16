@@ -39,7 +39,6 @@ void main() {
     for (uint i=lane; i<256; i+=64) {
         counts[i] = 0;
         slots[i] = 256;
-        if (i<p.d) tags[i] = get(p.y+i);
     }
     if (lane==0) invalid = 0;
     barrier();
@@ -54,44 +53,55 @@ void main() {
 
     uint headers = fills+512;
     uint list = headers+3*256;
-    if (lane==0) {
-        // Protect every hit before assigning misses, including late expert IDs.
-        // Compact unused tags in LRU order, with empty slots first.
-        uint idle = 0;
-        for (uint j=0; j<p.d; ++j) {
-            uint tag = tags[j], id = tag>>8;
-            if (id<256 && counts[id]!=0) slots[id] = tag&255u;
-            else tags[idle++] = tag;
-        }
-        uint next = 0, tail = p.d, transient = 0;
-        uint misses = 0, jobs = 0, routes = list;
-        for (uint i=0; i<256; ++i) if (counts[i]!=0) {
+    // One wave protects all hits and compacts idle slots in LRU order.
+    uint idle = 0;
+    for (uint base=0; base<p.d; base+=64) {
+        uint j = base+lane;
+        uint tag = j<p.d ? get(p.y+j) : 0;
+        uint id = tag>>8;
+        bool hit = j<p.d && id<256 && counts[id&255u]!=0;
+        uint freeSlot = uint(j<p.d && !hit);
+        uint at = idle+subgroupExclusiveAdd(freeSlot);
+        if (hit) slots[id] = tag&255u;
+        if (freeSlot!=0) tags[at] = tag;
+        idle += subgroupAdd(freeSlot);
+    }
+    barrier();
+
+    // Scan active experts, misses and route counts in increasing expert order.
+    uvec3 totals = uvec3(0);
+    for (uint i=lane; i<256; i+=64) {
+        uint n = counts[i];
+        uvec3 inc = uvec3(n!=0,n!=0 && slots[i]==256,n);
+        uvec3 prior = totals+subgroupExclusiveAdd(inc);
+        totals += subgroupAdd(inc);
+        if (n!=0) {
             uint slot = slots[i];
             bool miss = slot==256;
-            if (miss && next<idle) slot = tags[next++]&255u;
+            if (miss && prior.y<idle) slot = tags[prior.y]&255u;
+            uint transient = prior.y-min(prior.y,idle);
             // Both the fill and MoE kernels consume (4 KiB page << 3) | bank.
             uint address;
             if (slot<256) {
-                --tail;
-                put(p.y+tail,(i<<8)|slot);
+                put(p.y+p.d-1-(prior.x-transient),(i<<8)|slot);
                 address = (p.z+(slot/8)*p.e)*8+slot%8;
             } else {
                 address = (transient/8)*p.e*8+transient%8;
-                ++transient;
             }
-            uint at = headers+3*jobs++;
+            uint at = headers+3*prior.x;
             put(at,address);
-            put(at+1,routes);
-            put(at+2,counts[i]);
-            offsets[i] = routes;
-            routes += counts[i];
+            put(at+1,list+prior.z);
+            put(at+2,n);
+            offsets[i] = list+prior.z;
             if (miss) {
-                put(fills+2*misses,i);
-                put(fills+2*misses+1,address);
-                ++misses;
+                put(fills+2*prior.y,i);
+                put(fills+2*prior.y+1,address);
             }
         }
-        for (uint j=0; j<tail; ++j) put(p.y+j,tags[next+j]);
+    }
+    uint jobs = totals.x, misses = totals.y;
+    for (uint j=misses+lane; j<idle; j+=64) put(p.y+j-misses,tags[j]);
+    if (lane==0) {
         put(p.b+p.a,invalid!=0 ? 0xffffffffu : (jobs<<16)|misses);
         command(p.dst,p.e,misses);
         command(p.dst+3,16,jobs);

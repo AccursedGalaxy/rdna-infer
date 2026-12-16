@@ -71,12 +71,16 @@ target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 foreach(kernel projection dense block norm router routed qsa nextn
                prefill_projection prefill_dense prefill_block prefill_norm prefill_router
-               prefill_routed prefill_qsa prefill_select prefill_group prefill_mmq prefill_mmq64 prefill_moe prefill_moe_gu
+               prefill_routed prefill_qsa prefill_select prefill_group prefill_mmq prefill_mmq4 prefill_mmq64 prefill_moe prefill_moe_gu
                prefill_gdn_prepare prefill_gdn_apply)
     string(REGEX REPLACE "^prefill_" "" source "${kernel}")
     set(flags)
     if(kernel MATCHES "^prefill_")
         set(flags -DPREFILL=1)
+    endif()
+    if(source STREQUAL "mmq4")
+        set(source mmq)
+        list(APPEND flags -DCOMPACT=1)
     endif()
     set(tile_source)
     if(source MATCHES "^mmq(64)?$")
@@ -119,3 +123,5 @@ target_include_directories(rdna_engine PRIVATE probes)
 target_link_libraries(rdna_engine PUBLIC rdna_core PRIVATE Vulkan::Vulkan)
 add_executable(rdna-infer src/main.cpp)
 target_link_libraries(rdna-infer PRIVATE rdna_core rdna_engine Vulkan::Vulkan)
+add_executable(test_prefill EXCLUDE_FROM_ALL tests/test_prefill.cpp)
+target_link_libraries(test_prefill PRIVATE rdna_engine)

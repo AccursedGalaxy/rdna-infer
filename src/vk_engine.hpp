@@ -13,6 +13,7 @@ public:
     uint32_t current_pos() const override;
     std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos) override;
     std::span<const float> decode(std::span<const uint32_t> full_tokens) override;
+    uint32_t greedy_token() const override;
     StateSnapshot snapshot() const override;
     void restore(const StateSnapshot &snap) override;
     void reset() override;

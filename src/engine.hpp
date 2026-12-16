@@ -9,8 +9,9 @@ namespace rdna {
 
 struct EngineConfig {
     std::filesystem::path model_dir;
-    uint32_t max_context = 32768, prefill_chunk = 256, vram_reserve_mb = 2048;
+    uint32_t max_context = 32768, prefill_chunk = 512, vram_reserve_mb = 2048;
     bool validation = false;
+    bool stable_prefill = true;
 };
 
 struct EngineStats {
@@ -43,6 +44,8 @@ public:
     // Logits remain valid until the next state-changing operation.
     virtual std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos) = 0;
     virtual std::span<const float> decode(std::span<const uint32_t> full_tokens) = 0;
+    // Lowest vocabulary ID at the maximum of the current logits.
+    virtual uint32_t greedy_token() const = 0;
     virtual StateSnapshot snapshot() const = 0;
     virtual void restore(const StateSnapshot &snap) = 0;
     virtual void reset() = 0;

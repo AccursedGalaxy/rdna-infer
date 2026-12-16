@@ -1,8 +1,9 @@
 // Flat strides survive NIR array shrinking. Sixteen weight rows at an
 // 18-word stride occupy disjoint bank pairs for a fixed 64-bit read.
 const uint format = op;
-const uint rowLanes = tileSize==64 ? 8 : 16;
+const uint rowLanes = tileSize==32 ? 16 : 8;
 const uint rowsPerLane = tileSize/rowLanes;
+const uint colsPerLane = tileSize==8 ? 1 : 4;
 shared uint W[tileSize==64 ? 64*18 : 32*34];
 shared uvec4 X[tileSize==64 ? 64*5 : 32*9];
 shared float D[2][tileSize], B[2][tileSize];
@@ -33,7 +34,7 @@ void load_quant(uint row0, uint tok0, uint k0) {
     uint tid = gl_LocalInvocationID.x;
     uint halfTile = k0/64%2;
     // The packed input still groups four scales after 128 values.
-    [[unroll]] for (uint it=0; it<tileSize/32; ++it) {
+    [[unroll]] for (uint it=0; it<(tileSize==64 ? 2 : 1); ++it) {
         uint r = tid/4 + 32*it;
         uint at = p.x + min(tok0+r,p.h-1)*tokenStride + (k0/128)*36;
         X[5*r+tid%4] = quads[at/4+4*halfTile+tid%4];
@@ -48,8 +49,8 @@ void load_quant(uint row0, uint tok0, uint k0) {
     uint k = tid%8;
     // Eight lanes expand one 64-value row. Load metadata separately so
     // the payload loop has no masked scale loads.
-    [[unroll]] for (uint it=0; it<tileSize/16; ++it) {
-        uint r = tid/8 + 16*it;
+    [[unroll]] for (uint it=0; it<(tileSize==64 ? 4 : 2); ++it) {
+        uint r = tid/8 + (tileSize==8 ? 4 : 16)*it;
         uint row = min(row0+r,p.b-1);
         uint block = row*(columns/256)+k0/256;
         uint dst = 18*r;
@@ -108,7 +109,7 @@ void load_quant(uint row0, uint tok0, uint k0) {
     }
 }
 
-void quantized(uint row0, uint tok0, uint k_start, uint k_end, inout float acc[rowsPerLane][4]) {
+void quantized(uint row0, uint tok0, uint k_start, uint k_end, inout float acc[rowsPerLane][colsPerLane]) {
     uint tx = gl_LocalInvocationID.x%rowLanes, ty = gl_LocalInvocationID.x/rowLanes;
     init_pairs();
     [[dont_unroll]] for (uint k0=k_start; k0<k_end; k0+=64) {
@@ -117,15 +118,15 @@ void quantized(uint row0, uint tok0, uint k_start, uint k_end, inout float acc[r
         // Keep only four packed words per operand in flight. Q6 scales each half separately.
         [[dont_unroll]] for (uint part=0; part<(format==14 ? 4u : 2u); ++part) {
             uint bg = format==14 ? part/2 : part;
-            int dot[rowsPerLane][4];
+            int dot[rowsPerLane][colsPerLane];
             [[unroll]] for (uint i=0; i<rowsPerLane; ++i)
-                [[unroll]] for (uint j=0; j<4; ++j) dot[i][j] = 0;
+                [[unroll]] for (uint j=0; j<colsPerLane; ++j) dot[i][j] = 0;
             [[dont_unroll]] for (uint t=0; t<(format==14 ? 1u : 2u); ++t) {
                 uint quad = format==14 ? part : 2*bg+t;
                 [[unroll]] for (uint s=0; s<4; ++s) {
                     [[unroll]] for (uint i=0; i<rowsPerLane; ++i) {
                         int weight = int(W[18*(tx+rowLanes*i)+4*quad+s]);
-                        [[unroll]] for (uint j=0; j<4; ++j)
+                        [[unroll]] for (uint j=0; j<colsPerLane; ++j)
                             dot[i][j] += dotPacked4x8EXT(weight,int(X[5*(ty+(tileSize/4)*j)+quad][s]));
                     }
                 }
@@ -133,7 +134,7 @@ void quantized(uint row0, uint tok0, uint k_start, uint k_end, inout float acc[r
             [[unroll]] for (uint i=0; i<rowsPerLane; ++i) {
                 uint r = tx+rowLanes*i;
                 float scale = format==14 && (part&1)!=0 ? B[bg][r] : D[bg][r];
-                [[unroll]] for (uint j=0; j<4; ++j) {
+                [[unroll]] for (uint j=0; j<colsPerLane; ++j) {
                     vec2 ds = unpackHalf2x16(DS[bg][ty+(tileSize/4)*j]);
                     acc[i][j] = fma(scale*ds.x,float(dot[i][j]),acc[i][j]);
                     if (format==12 || format==13)

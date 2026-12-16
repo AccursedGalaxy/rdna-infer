@@ -6,11 +6,14 @@ uint bank;
 // Eight waves share the activations of 32 output rows. Keep scales
 // separate so every 16-value dot reads an aligned vector.
 const uint xBlocks = gateUp ? 1u : 2u;
-shared ivec4 X[xBlocks * 32u * 16u];
-shared float scales[xBlocks * 32u];
+// Fixed eight-lane reductions need only eight routes in shared memory.
+const bool fixedOrder = (mode & 2u) != 0u;
+const uint routes = fixedOrder ? 8u : 32u;
+shared ivec4 X[xBlocks * routes * 16u];
+shared float scales[xBlocks * routes];
 const uint gridSize = op==21 ? 512u : (gateUp && op==22 ? 2048u : 0u);
 shared uint grid[gridSize==0 ? 1 : gridSize];
-shared uint R[32];
+shared uint R[routes];
 
 uint parity(uint s) {
     s &= 127u;
@@ -134,8 +137,8 @@ void main() {
     uint s_lane = lane & 7u;
     uint row_base_lane = lane & ~7u;
 
-    [[dont_unroll]] for (uint base_t = 0u; base_t < n; base_t += 32u) {
-        uint cnt = min(32u, n - base_t);
+    [[dont_unroll]] for (uint base_t = 0u; base_t < n; base_t += routes) {
+        uint cnt = min(routes, n - base_t);
         if (wave == 0u && lane < cnt) R[lane] = floatBitsToUint(v[list + base_t + lane]);
         barrier();
 
@@ -145,14 +148,14 @@ void main() {
                     uint route = R[t];
                     uint src = p.x + (route >> 3) * tokenStride + (route & 7u) * 130u + 65u * b;
                     uint g = gl_LocalInvocationID.x % 16u, at = src + 1u + 4u * g;
-                    X[b * 512u + x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
-                    if (g == 0u) scales[b * 32u + t] = v[src];
+                    X[b * (routes * 16u) + x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
+                    if (g == 0u) scales[b * routes + t] = v[src];
                 }
             }
             barrier();
         }
 
-        uint P = cnt <= 8u ? 8u : cnt <= 16u ? 4u : 2u;
+        uint P = fixedOrder || cnt <= 8u ? 8u : cnt <= 16u ? 4u : 2u;
         uint T = 8u / P;
         uint s = s_lane & (P - 1u);
         uint tt = s_lane / P;
@@ -185,7 +188,7 @@ void main() {
                 uint b_lds = gateUp ? 0u : b;
                 float sx[8];
                 [[unroll]] for (uint j = 0u; j < 8u; ++j)
-                    if (T * j < cnt) sx[j] = scales[b_lds * 32u + min(T * j + tt, cnt - 1u)];
+                    if (T * j < cnt) sx[j] = scales[b_lds * routes + min(T * j + tt, cnt - 1u)];
 
                 uint qb0 = base0 + b * p.c;
                 uint qb1 = base1 + b * p.c;
@@ -213,7 +216,7 @@ void main() {
                         [[unroll]] for (uint j = 0u; j < 8u; ++j) {
                             if (T * j < cnt) {
                                 uint tok = min(T * j + tt, cnt - 1u);
-                                ivec4 x = X[b_lds * 512u + x_index(tok, g)];
+                                ivec4 x = X[b_lds * (routes * 16u) + x_index(tok, g)];
                                 int dot0 = dotPacked4x8EXT(w0.x, x.x) + dotPacked4x8EXT(w0.y, x.y)
                                          + dotPacked4x8EXT(w0.z, x.z) + dotPacked4x8EXT(w0.w, x.w);
                                 int dot1 = dotPacked4x8EXT(w1.x, x.x) + dotPacked4x8EXT(w1.y, x.y)

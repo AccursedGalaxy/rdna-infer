@@ -59,10 +59,11 @@ void main() {
         if (gl_WorkGroupSize.x == 256) total = (total + partials[2]) + partials[3];
         sum = total;
     } else sum = subgroupAdd(lane < 8 ? partials[lane] : 0.0);
-    float eps = op == 1 || op == 5 ? 1e-6/128.0 : 1e-6;
+    float eps = op == 1 || op == 5 || op == 6 ? 1e-6/128.0 : 1e-6;
     float factor = inversesqrt(fma(sum,1.0/float(p.a),eps));
-    if (op==5) {
-        precise float a = conv*factor;
+    if (op==5 || op==6) {
+        // Pack four consecutive terms per recurrent lane.
+        precise float a = (op==5 ? conv : v[start+i])*factor;
         v[p.dst+row*128+(i/32)*32+4*(i%8)+(i/8)%4] = a*uintBitsToFloat(0x3db504f3u);
         return;
     }

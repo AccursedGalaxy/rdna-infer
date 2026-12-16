@@ -274,7 +274,7 @@ struct Completion {
     ChatRequest chat;
     SamplingParams sampling;
     std::vector<ToolSpec> tools;
-    Tokens prompt;
+    Tokens prompt, response_prefix;
     uint32_t limit;
     bool stream = false, include_usage = false;
 };
@@ -337,6 +337,11 @@ Completion parse_completion(std::string_view body, const ServerConfig &config, c
         }
         r.prompt = tokenize_chat(tokenizer, messages, r.tools, r.chat);
         if (r.prompt.size() >= context) throw BadRequest{"Prompt exceeds context"};
+        if (auto p = field(v, "response_prefix")) {
+            if (r.chat.effort() != "off" || !r.tools.empty())
+                throw BadRequest{"response_prefix requires reasoning off and no tools"};
+            r.response_prefix = tokenizer.encode(p->get<std::string>());
+        }
         r.limit = uint32_t(std::min<int64_t>(limit, context));
         return r;
     } catch (const std::bad_variant_access &) {
@@ -599,6 +604,7 @@ void Server::handle(int fd) {
         ids.insert(ids.end(), r.prompt.begin() + prefix.rendered, r.prompt.end());
         const size_t prompt = ids.size();
         const size_t limit = std::min<size_t>(r.limit, context - prompt);
+        if (r.response_prefix.size() > limit) throw BadRequest{"Response prefix exceeds completion budget"};
         Response response(conn, m.name, ++request_seq_, call_seq_);
         Output output(tokenizer_, r, response);
         std::mt19937_64 rng(r.sampling.seed);
@@ -618,7 +624,11 @@ void Server::handle(int fd) {
             while (ids.size() - prompt < limit) {
                 if (r.stream) conn.check();
                 if (stopping_) throw Disconnected{};
-                auto id = r.sampling.sample(logits, ids, rng);
+                // Commit supplied text through the normal decoder, stop handling and usage counters.
+                size_t step = ids.size() - prompt;
+                auto id = step < r.response_prefix.size() ? r.response_prefix[step]
+                          : r.sampling.temperature == 0   ? engine_.greedy_token()
+                                                          : r.sampling.sample(logits, ids, rng);
                 if (int64_t(id) == m.eos_token_id || std::ranges::find(m.stop_token_ids, id) != m.stop_token_ids.end())
                     break;
                 ids.push_back(id);

@@ -16,7 +16,7 @@ struct Stress : Compute {
     VkQueryPool times{};
     VkPipeline score, load, attention, control;
     static constexpr u32 slices = 8;
-    std::array<VkPipeline,6> select;
+    std::array<VkPipeline,7> select;
     float* data;
     Buffer cache{};
     std::unique_ptr<uint8_t,decltype(&std::free)> host{nullptr,std::free};
@@ -91,6 +91,10 @@ struct Stress : Compute {
 
     void select_rows(VkCommandBuffer cmd, u32 count) {
         Args args{rows,scores,scratch,0,count};
+        if (count<=2048) {
+            dispatch(cmd,select[6],args,1);
+            return;
+        }
         dispatch(cmd,select[0],args,1);
         for (int bit=24; bit>=0; bit-=8) {
             args[5] = bit;
@@ -103,13 +107,13 @@ struct Stress : Compute {
     }
 
     void check_selection() {
-        for (u32 n : {513u,4099u,max_pools}) {
+        for (u32 n : {512u,513u,1023u,2048u,2049u,4099u,max_pools}) {
             std::vector<u32> ids(n);
             std::iota(ids.begin(),ids.end(),0);
             std::vector<float> values(n);
             for (u32 i=0; i<n; ++i) {
                 u32 h = i*2654435761u;
-                values[i] = n==513 ? 0 : n==4099 ? float(h%11) :
+                values[i] = n==513 ? 0 : n==1023 || n==4099 ? float(h%11) :
                             std::bit_cast<float>(0x3f000000u|(h>>9));
             }
             std::memcpy(data+scores,values.data(),n*4);

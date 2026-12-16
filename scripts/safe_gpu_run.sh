@@ -9,6 +9,9 @@ TIMEOUT=60
 MAX_START_C=85
 MAX_RUN_C=95
 COOLDOWN=2
+# Optional earlier stop for diagnostics. Never raise either hardware limit.
+margin=${SAFE_GPU_RUN_MARGIN_C-0}
+[[ $margin =~ ^[0-9]$ ]] || { echo "Invalid SAFE_GPU_RUN_MARGIN_C" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -74,7 +77,12 @@ if [ "$cmd_base" = "test-backend-ops" ] || [ "$cmd_base" = "test-backend-ops.rea
   fi
 fi
 
-lab="$(dirname "$0")/../../vk-evolve/runs/qwen4-lab"
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+lab="$root/../vk-evolve/runs/qwen4-lab"
+stops=("$lab/vulkan-opt/STOP" "$root"/runs/{phase0,phase1a,phase1b,phase5}/STOP)
+if [[ $PWD != "$root" ]]; then
+  stops+=(runs/{phase0,phase1a,phase1b,phase5}/STOP)
+fi
 exec 8<"$0"
 flock -n 8 || { echo "GPU busy" >&2; exit 1; }
 if [[ -d "$lab" ]]; then
@@ -104,7 +112,7 @@ peak_bytes=0
 peak_cpu=0
 peak_c=0
 sample() {
-  local tctl used
+  local stop
   reason="sensor read failure"
   read -r tctl <"$cpu" && read -r cur_c <"$junction" &&
     read -r used <"$gpu/mem_info_vram_used" &&
@@ -114,15 +122,19 @@ sample() {
   (( peak_cpu >= tctl )) || peak_cpu=$tctl
   (( peak_c >= cur_c )) || peak_c=$cur_c
   (( peak_bytes >= used )) || peak_bytes=$used
-  if (( tctl >= 90000 )); then
+  if (( tctl >= (90 - margin) * 1000 )); then
     reason="CPU Tctl limit"
-  elif (( cur_c >= MAX_RUN_C || cur_c >= 95 )); then
+  elif (( cur_c >= MAX_RUN_C || cur_c >= 95 - margin )); then
     reason="GPU junction limit"
   elif (( total - used < 2048*1048576 )); then
     reason="VRAM reserve below 2048 MiB"
-  elif [[ -e "$lab/vulkan-opt/STOP" || -e runs/phase0/STOP || -e runs/phase1a/STOP || -e runs/phase1b/STOP ]]; then
-    reason="STOP file"
   else
+    for stop in "${stops[@]}"; do
+      if [[ -e "$stop" ]]; then
+        reason="STOP file"
+        return 1
+      fi
+    done
     return 0
   fi
   return 1
@@ -143,39 +155,59 @@ if [ "$start_c" -ge "$MAX_START_C" ]; then
   exit 1
 fi
 
-SAFE_GPU_RUN_ACTIVE=1 "$@" &
+# Start a separate process group so a stop also reaches the workload's helpers.
+set +m
+SAFE_GPU_RUN_ACTIVE=1 setsid -- "$@" &
 CHILD_PID=$!
 
+signal_job() {
+  # The first sample can fail before setsid has run.
+  kill "-$1" -- "-$CHILD_PID" 2>/dev/null || kill "-$1" "$CHILD_PID" 2>/dev/null || true
+}
+
 cleanup() {
-  if kill -0 "$CHILD_PID" 2>/dev/null; then
-    kill -TERM "$CHILD_PID" 2>/dev/null || true
-    sleep 1
-    kill -KILL "$CHILD_PID" 2>/dev/null || true
-  fi
+  signal_job TERM
+  sleep 1
+  signal_job KILL
 }
 trap cleanup INT TERM
 
 start_us=${EPOCHREALTIME/./}
+next_log_us=0
 aborted=""
 
 while kill -0 "$CHILD_PID" 2>/dev/null; do
   if ! sample; then
     aborted=$reason
-    cleanup
+    signal_job KILL
     break
   fi
-  if (( ${EPOCHREALTIME/./} - start_us >= TIMEOUT * 1000000 )); then
+  elapsed_us=$(( ${EPOCHREALTIME/./} - start_us ))
+  if (( elapsed_us >= TIMEOUT * 1000000 )); then
     aborted="timeout (${TIMEOUT}s)"
     cleanup
     break
   fi
+  if (( margin > 0 && elapsed_us >= next_log_us )); then
+    echo "[safe_gpu_run] elapsed_ms=$((elapsed_us / 1000)) Tctl_mC=$tctl junction_C=$cur_c free_mib=$(((total - used) / 1048576))" >&2
+    next_log_us=$((elapsed_us + 1000000))
+  fi
   sleep 0.02
 done
+trap - INT TERM
 
 set +e
 wait "$CHILD_PID"
 rc=$?
 set -e
+
+if [[ -z "$aborted" ]] && kill -0 -- "-$CHILD_PID" 2>/dev/null; then
+  aborted="workload exited with helpers still running"
+  signal_job KILL
+fi
+if [[ -z "$aborted" ]] && ! sample; then
+  aborted=$reason
+fi
 
 if [ -n "$aborted" ]; then
   report "ABORTED by safe_gpu_run.sh: $aborted"

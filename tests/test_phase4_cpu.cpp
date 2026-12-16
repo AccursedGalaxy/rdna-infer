@@ -113,6 +113,9 @@ struct MockEngine final : Engine {
     const ModelManifest &manifest() const override { return model; }
     uint32_t max_context() const override { return context; }
     uint32_t current_pos() const override { return live.size(); }
+    uint32_t greedy_token() const override {
+        return std::max_element(logits.begin(), logits.end()) - logits.begin();
+    }
     EngineStats stats() const override { return totals; }
     uint32_t validation_errors() const override { return 0; }
     std::span<const float> advance(std::span<const uint32_t> ids, uint32_t start) {
@@ -852,6 +855,18 @@ void test_server_limits(const Tokenizer &t) {
         CHECK(limited.at("usage").at("completion_tokens") == 2);
         auto one = service.chat(base + R"(,"max_completion_tokens":1})");
         CHECK(choice(one).at("message").at("content") == "o");
+        auto prefixed = service.chat(base + R"(,"response_prefix":"[","max_tokens":2})");
+        CHECK(choice(prefixed).at("message").at("content") == "[k");
+        CHECK(prefixed.at("usage").at("completion_tokens") == 2);
+        CHECK(prefixed.at("usage").at("prompt_tokens") == one.at("usage").at("prompt_tokens"));
+        auto prefix_stream = service.http(Loopback::post(
+            base + R"(,"response_prefix":"[","stop":"k","stream":true})"), 200, true);
+        CHECK(prefix_stream.find(R"("content":"[")") != prefix_stream.npos);
+        CHECK(prefix_stream.find(R"("finish_reason":"stop")") != prefix_stream.npos);
+        CHECK(service.chat(base + R"(,"response_prefix":"[1","max_tokens":1})", 400).find("error"));
+        CHECK(service.chat(base + R"(,"response_prefix":1})", 400).find("error"));
+        CHECK(service.chat(base + R"(,"response_prefix":"[","enable_thinking":true})", 400).find("error"));
+        CHECK(service.chat(base + R"(,"response_prefix":"[","tools":[{"name":"f"}]})", 400).find("error"));
         auto thinking = service.chat(base + R"(,"enable_thinking":true,"reasoning_effort":"low",
             "max_tokens":2,"top_k":1,"top_p":0.9,"min_p":0.1,"repetition_penalty":1.1})");
         CHECK(choice(thinking).at("message").at("reasoning_content") == "ok");

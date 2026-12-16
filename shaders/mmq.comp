@@ -4,28 +4,77 @@
 #define MATRIX
 #include "slice.glsl"
 
+#ifdef COMPACT
+// One wave handles eight rows and up to four prompt tokens.
+const uint tileSize = 8;
+#else
 const uint tileSize = 32;
+#endif
 #include "mmq_tile.glsl"
+
+#ifdef COMPACT
+// One wave per Q8 row. Integer dots are independent, scale terms are ordered.
+float q8_row(uint row, uint x, uint first, uint end) {
+    float sum = 0;
+    for (uint k=first; k<end; k+=1024) {
+        uint count = min((end-k)/32,32u);
+        uint block = k/32+min(gl_SubgroupInvocationID,count-1);
+        uint at = p.y/4+(row*(columns/64)+block/2)*17+8*(block%2);
+        uint src = x+(block/4)*36;
+        uint a = w[at];
+        float scale = unpackHalf2x16(a)[block%2]*unpackHalf2x16(floatBitsToUint(v[src+32+block%4])).x;
+        int dot = 0;
+        [[unroll]] for (uint j=0; j<8; ++j) {
+            uint b = w[at+j+1];
+            uint weight = (block&1)==0 ? (a>>16)|(b<<16) : b;
+            dot += dotPacked4x8EXT(int(weight),floatBitsToInt(v[src+8*(block%4)+j]));
+            a = b;
+        }
+        for (uint j=0; j<count; ++j)
+            sum = fma(subgroupShuffle(scale,j),float(subgroupShuffle(dot,j)),sum);
+    }
+    return sum;
+}
+
+void q8_rows(uint first, uint end) {
+    uint tok = gl_WorkGroupID.z;
+    uint x = p.x+tok*tokenStride;
+    uint row = gl_WorkGroupID.x;
+    float sum = q8_row(row,x,first,end);
+    if (gl_SubgroupInvocationID!=0) return;
+    if (gl_NumWorkGroups.y==1 && columns==8192) {
+        sum *= 0.25;
+        if (row<256) sum = silu(sum);
+    }
+    v[p.dst+tok*tokenStride+gl_WorkGroupID.y*p.b+row] = sum;
+}
+#endif
 
 void main() {
     p = baseArgs;
     uint row0 = tileSize * gl_WorkGroupID.x;
     uint tok0 = tileSize * gl_WorkGroupID.z;
     uint tid = gl_LocalInvocationID.x;
-    uint tx = tid & 15u;
-    uint ty = tid >> 4;
-    float acc[2][4];
-    [[unroll]] for (uint i=0; i<2; ++i)
-        [[unroll]] for (uint j=0; j<4; ++j) acc[i][j] = 0.0;
+    uint tx = tid % rowLanes;
+    uint ty = tid / rowLanes;
+    float acc[rowsPerLane][colsPerLane];
+    [[unroll]] for (uint i=0; i<rowsPerLane; ++i)
+        [[unroll]] for (uint j=0; j<colsPerLane; ++j) acc[i][j] = 0.0;
 
     uint k_chunk = columns / gl_NumWorkGroups.y;
     uint k_start = gl_WorkGroupID.y * k_chunk;
     uint k_end = k_start + k_chunk;
 
+#ifdef COMPACT
+    if (format==8) {
+        q8_rows(k_start,k_end);
+        return;
+    }
+#endif
     if (format==0 || format==30) {
         [[dont_unroll]] for (uint k0=k_start; k0<k_end; k0+=32) {
             [[unroll]] for (uint it=0; it<2; ++it) {
-                uint r = tid/8 + 16*it;
+                uint r = tid/8 + (tileSize/2)*it;
                 uint k = k0 + 4*(tid%8);
                 uint src = p.x + min(tok0+r,p.h-1)*tokenStride + k;
                 X[9*r+tid%8] = floatBitsToUint(vec4(v[src],v[src+1],v[src+2],v[src+3]));
@@ -44,30 +93,23 @@ void main() {
             [[dont_unroll]] for (uint k = 0; k < 32u; k += 4u) {
                 [[unroll]] for (uint s = 0; s < 4u; ++s) {
                     uint kk = k + s;
-                    float w0 = uintBitsToFloat(W[34*tx+kk]);
-                    float w1 = uintBitsToFloat(W[34*(tx+16)+kk]);
-                    float x0 = uintBitsToFloat(X[9*ty+k/4][s]);
-                    float x1 = uintBitsToFloat(X[9*(ty+8)+k/4][s]);
-                    float x2 = uintBitsToFloat(X[9*(ty+16)+k/4][s]);
-                    float x3 = uintBitsToFloat(X[9*(ty+24)+k/4][s]);
-                    acc[0][0] = fma(w0, x0, acc[0][0]);
-                    acc[0][1] = fma(w0, x1, acc[0][1]);
-                    acc[0][2] = fma(w0, x2, acc[0][2]);
-                    acc[0][3] = fma(w0, x3, acc[0][3]);
-                    acc[1][0] = fma(w1, x0, acc[1][0]);
-                    acc[1][1] = fma(w1, x1, acc[1][1]);
-                    acc[1][2] = fma(w1, x2, acc[1][2]);
-                    acc[1][3] = fma(w1, x3, acc[1][3]);
+                    [[unroll]] for (uint i=0; i<rowsPerLane; ++i) {
+                        float w0 = uintBitsToFloat(W[34*(tx+rowLanes*i)+kk]);
+                        [[unroll]] for (uint j=0; j<colsPerLane; ++j) {
+                            float x0 = uintBitsToFloat(X[9*(ty+8*j)+k/4][s]);
+                            acc[i][j] = fma(w0, x0, acc[i][j]);
+                        }
+                    }
                 }
             }
             barrier();
         }
     } else quantized(row0,tok0,k_start,k_end,acc);
 
-    [[unroll]] for (uint i = 0; i < 2u; ++i) {
-        uint m = row0 + tx + 16u * i;
+    [[unroll]] for (uint i = 0; i < rowsPerLane; ++i) {
+        uint m = row0 + tx + rowLanes * i;
         if (m < p.b) {
-            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+            [[unroll]] for (uint j = 0; j < colsPerLane; ++j) {
                 uint n = tok0 + ty + 8u * j;
                 if (n < p.h) {
                     float val = acc[i][j];

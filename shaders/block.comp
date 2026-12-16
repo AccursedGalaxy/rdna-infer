@@ -108,19 +108,13 @@ void main() {
     } else if (op == 5) { // eight columns per wave, 16 rows per lane
         uint col = 8*row + lane/8;
         uint head = col/128;
-#ifdef PREFILL
+#if defined(PREFILL) && !defined(PERSISTENT)
         uint j = lane%8;
         float s[16], k[16];
-#ifdef PERSISTENT
-        uint at4 = p.z/4+col*32+j;
-#else
         uint at4 = p.z/4+col*32+2*(j%4)+j/4;
-#endif
         [[unroll]] for (uint t=0; t<4; ++t) {
             vec4 a = state4[at4+8*t];
-#ifndef PERSISTENT
             a = transpose4(a,j);
-#endif
             for (uint r=0; r<4; ++r) s[4*t+r] = a[r];
         }
         [[dont_unroll]]
@@ -146,9 +140,7 @@ void main() {
         }
         [[unroll]] for (uint t=0; t<4; ++t) {
             vec4 a = vec4(s[4*t],s[4*t+1],s[4*t+2],s[4*t+3]);
-#ifndef PERSISTENT
             a = transpose4(a,j);
-#endif
             state4[at4+8*t] = a;
         }
 #else
@@ -158,7 +150,7 @@ void main() {
         uint src = state+stateOffset(slot,0);
         vec4 s[4], k[4];
         for (uint t=0; t<4; ++t) s[t] = load_terms(src,t);
-        for (uint b=0; b<batch; ++b) {
+        for (uint b=0; b<steps; ++b) {
             uint at = b*tokenStride;
             uint q = p.x+at+(head%16)*128+j;
             float decay = exp(v[p.a+at+32+head]);
@@ -175,7 +167,9 @@ void main() {
             for (uint t=0; t<4; ++t) {
                 vec4 query = load_terms(q,t);
                 s[t] = fma(k[t],vec4(delta),s[t]);
-                if (mode<2) quads[dst/4+8*t] = s[t];
+                if (mode<2) {
+                    if (b+1==steps) quads[dst/4+8*t] = s[t];
+                }
                 else for (uint r=0; r<4; ++r) v[dst+32*t+8*r] = s[t][r];
                 for (uint r=0; r<4; ++r) value = fma(s[t][r],query[r],value);
             }
@@ -218,16 +212,18 @@ void main() {
         for (uint j = 0; j < 8; ++j) {
             precise float term = v[p.x+2048*j+i]*v[p.y+j];
 #ifndef PREFILL
-            v[p.z+2048*j+i] = term;
+            if (mode==0) v[p.z+2048*j+i] = term;
 #endif
             sum += term;
         }
         precise float shared_value = v[p.a+i]*sigmoid(v[p.f]);
         precise float result = sum+shared_value;
 #ifndef PREFILL
-        v[p.dst+i] = sum;
-        v[p.g+i] = shared_value;
-        v[p.b+i] = result;
+        if (mode==0) {
+            v[p.dst+i] = sum;
+            v[p.g+i] = shared_value;
+            v[p.b+i] = result;
+        }
 #endif
         for (uint j=0; j<4; ++j) {
             uint at = 2048*j+i;

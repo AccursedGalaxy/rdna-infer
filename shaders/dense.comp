@@ -122,20 +122,22 @@ void packed_k(uint row, uint lane, inout float acc[batch]) {
     }
 }
 
+shared int iq4Lut[256];
 int iq4_pair(uint q) {
+    if (op==123) return iq4Lut[q&255];
     return floatBitsToInt(v[p.z+(q&255)]);
 }
 
 void iq4(uint row, uint lane, inout float acc[batch]) {
     uint g = lane%8;
-    for (uint b = lane/8; b < columns/256; b += gl_WorkGroupSize.x/8) {
+    for (uint b = lane/8; b < columns/256; b += op==123 ? 8 : gl_WorkGroupSize.x/8) {
         uint base = p.y + 136*(row*(columns/256)+b);
         uint at = (base+8+16*g)/4;
         uvec4 packed = uvec4(w[at],w[at+1],w[at+2],w[at+3]);
         uint lo = (byte_at(base+4+g/2) >> (4*(g%2))) & 15;
         uint hi = (byte_at(base+2+g/4) >> (2*(g%4))) & 3;
         float scale = fp16(base)*float(int(lo + 16*hi)-32);
-        if (gl_WorkGroupSize.x==256) {
+        if (gl_WorkGroupSize.x==256 && op!=123) {
             uint x = p.x+9*(8*b+g);
             int total[batch];
             for (uint t=0; t<batch; ++t) total[t]=0;
@@ -175,29 +177,56 @@ void main() {
     uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
     float sum[batch];
     for (uint t=0; t<batch; ++t) sum[t]=0;
+    if (op==123) {
+        // Four independent Wave64 rows share the signed IQ4 pair table.
+        iq4Lut[lane] = floatBitsToInt(v[p.z+lane]);
+        barrier();
+        row = 4*row+gl_SubgroupID;
+        iq4(row,gl_SubgroupInvocationID,sum);
+        float result = subgroupAdd(sum[0]);
+        if (gl_SubgroupInvocationID==0) v[p.dst+row] = result;
+        return;
+    }
     if (op==12 || op==112) q4k(row,lane,sum);
     else if (op==13 && gl_WorkGroupSize.x==64) q5_float(row,lane,sum);
     else if (op==13 || op==113) packed_k(row,lane,sum);
     else if (op==23) iq4(row,lane,sum);
-    else if (op == 8) {
-        for (uint k = 8*lane; k < columns; k += 8*gl_WorkGroupSize.x) {
-            uint base = p.y + 34*((row*columns+k)/32);
-            // The first lane's window includes the shared Q8_0 scale.
-            uint at = base/4 + (k%32)/4;
-            uvec3 words = uvec3(w[at],w[at+1],w[at+2]);
-            uint scales = subgroupQuadBroadcast(words.x,0);
-            float scale = unpackHalf2x16(scales)[(base/2)&1];
-            uvec2 packed = (base&2)==0 ? (words.xy>>16) | (words.yz<<16) : words.yz;
-            vec4 a, b;
-            for (int t = 0; t < 4; ++t) {
-                a[t] = float(bitfieldExtract(int(packed.x),8*t,8));
-                b[t] = float(bitfieldExtract(int(packed.y),8*t,8));
-            }
-            for (uint t=0; t<batch; ++t) {
-                uint x = p.x+t*tokenStride+k;
-                sum[t] += scale*(dot(a,values(x)) + dot(b,values(x+4)));
+    else if (op == 8 || op == 108 || op == 208) {
+        // Four 256-column Q8 rows share each pair of activation loads.
+        const uint rows = op==108 ? 4 : op==208 ? 2 : 1;
+        if (op==108) row *= rows;
+        float acc[batch*rows];
+        for (uint t=0; t<batch*rows; ++t) acc[t]=0;
+        for (uint r=0; r<rows; ++r) {
+            for (uint k = 8*lane; k < columns; k += 8*gl_WorkGroupSize.x) {
+                uint index = row+(op==208 ? 512*r : r);
+                uint base = p.y + 34*((index*columns+k)/32);
+                // The first lane's window includes the shared Q8_0 scale.
+                uint at = base/4 + (k%32)/4;
+                uvec3 words = uvec3(w[at],w[at+1],w[at+2]);
+                uint scales = subgroupQuadBroadcast(words.x,0);
+                float scale = unpackHalf2x16(scales)[(base/2)&1];
+                uvec2 packed = (base&2)==0 ? (words.xy>>16) | (words.yz<<16) : words.yz;
+                vec4 a, b;
+                for (int t = 0; t < 4; ++t) {
+                    a[t] = float(bitfieldExtract(int(packed.x),8*t,8));
+                    b[t] = float(bitfieldExtract(int(packed.y),8*t,8));
+                }
+                for (uint t=0; t<batch; ++t) {
+                    uint x = p.x+t*tokenStride+k;
+                    acc[r*batch+t] += scale*(dot(a,values(x)) + dot(b,values(x+4)));
+                }
             }
         }
+        if (op==208) {
+            // The shared expert has contiguous Q8 gate and up matrices.
+            float gate = subgroupAdd(acc[0]), up = subgroupAdd(acc[1]);
+            if (lane==0) v[p.dst+row] = silu(gate)*up;
+        } else {
+            for (uint r=0; r<rows; ++r)
+                for (uint t=0; t<batch; ++t) store_sum(row+r,acc[r*batch+t],t);
+        }
+        return;
     } else {
         precise float acc[batch];
         for (uint t=0; t<batch; ++t) acc[t]=0;

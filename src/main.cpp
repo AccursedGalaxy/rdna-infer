@@ -47,7 +47,7 @@ Options parse(int argc, char **argv) {
     s.top_p = 0.95f;
     s.top_k = 20;
     s.seed = std::random_device{}();
-    bool steps = false;
+    bool steps = false, chunk = false;
     for (int i = 3; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&]() {
@@ -56,8 +56,13 @@ Options parse(int argc, char **argv) {
         };
         if (arg == "--ctx")
             o.config.max_context = number<uint32_t>(next());
-        else if (arg == "--chunk")
+        else if (arg == "--chunk") {
             o.config.prefill_chunk = number<uint32_t>(next());
+            chunk = true;
+        } else if (arg == "--stable-prefill")
+            o.config.stable_prefill = true;
+        else if (arg == "--legacy-prefill")
+            o.config.stable_prefill = false;
         else if (arg == "--vram-reserve-mb")
             o.config.vram_reserve_mb = number<uint32_t>(next());
         else if (arg == "--reasoning-effort")
@@ -113,6 +118,7 @@ Options parse(int argc, char **argv) {
         } else
             throw std::invalid_argument("Unknown option " + arg);
     }
+    if (!chunk && !o.config.stable_prefill) o.config.prefill_chunk = 256;
     o.chat.effort();
     if (serving) {
         o.server.default_reasoning_effort = o.chat.reasoning_effort.value_or("high");
@@ -217,6 +223,7 @@ bool parity(Engine &engine, const Options &o) {
     bool exact = true;
     for (uint32_t i = o.decode_from_checkpoint; i <= o.steps; ++i) {
         auto winner = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        if (engine.greedy_token() != winner) throw std::runtime_error("GPU winner differs from logits");
         std::cout << (i ? "decode" : "prefill") << " pos=" << ids.size() << " token=" << winner;
         if (compare || (!i && !o.prefill_reference.empty())) {
             auto name = !i       ? "prompt_logits.bin"
@@ -326,7 +333,7 @@ void generate(Engine &engine, const Options &o) {
         auto logits = cache.prefill(engine, ids);
         StreamingDecoder decoder(tokenizer);
         for (uint32_t i = 0; i < o.max_tokens && ids.size() < engine.max_context(); ++i) {
-            auto id = o.sampling.sample(logits, ids, rng);
+            auto id = o.sampling.temperature == 0 ? engine.greedy_token() : o.sampling.sample(logits, ids, rng);
             if (int64_t(id) == m.eos_token_id ||
                 std::ranges::find(m.stop_token_ids, id) != m.stop_token_ids.end())
                 break;
@@ -354,10 +361,11 @@ int main(int argc, char **argv) {
                          "  [--system TEXT] [--max-tokens N] [--temp F] [--top-p F] [--top-k N]\n"
                          "  [--min-p F] [--repeat-penalty F] [--seed N] [--ctx N] [--chunk N]\n"
                          "  [--vram-reserve-mb N] [--reasoning-effort off|low|high|xhigh]\n"
-                         "  [--no-think] [--raw] [--stats] [--validate]\n"
+                         "  [--no-think] [--raw] [--stats] [--validate] [--stable-prefill|--legacy-prefill]\n"
                          "       rdna-infer serve <model-dir> [--host HOST] [--port PORT] [--ctx N] [--chunk N]\n"
                          "  [--vram-reserve-mb N] [--prefix-cache-mb N] [--reasoning-effort off|low|high|xhigh]\n"
-                         "  [--no-think] [--validate]\n";
+                         "  [--no-think] [--validate] [--stable-prefill|--legacy-prefill]\n"
+                         "  Stable prefill defaults to chunk 512. Legacy prefill uses chunk 256 for replay.\n";
             return argc > 1 && std::string_view(argv[argc - 1]) == "--help" ? 0 : 2;
         }
         auto o = parse(argc, argv);

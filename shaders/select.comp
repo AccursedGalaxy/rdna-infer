@@ -7,6 +7,55 @@ layout(local_size_x=64) in;
 layout(binding=1,std430) buffer Scratch { uint u[]; };
 shared uint bins[256];
 
+uvec2 find_bucket(uint lane, uint count[4], uint target) {
+    uint before = subgroupExclusiveAdd(count[0]+count[1]+count[2]+count[3]);
+    uvec2 winner = uvec2(0);
+    for (uint j=0; j<4; ++j) {
+        if (before<target && target<=before+count[j])
+            winner = uvec2(255-4*lane-j,target-before);
+        before += count[j];
+    }
+    return subgroupMax(winner);
+}
+
+// A single wave can retain short score lists across all four radix passes.
+shared uint scores[2048];
+void select_wave(uint lane, uint positions) {
+    uint n = positions/4;
+    for (uint j=lane; j<n; j+=64) scores[j] = u[p.x+j];
+    uint prefix = 0, target = 512;
+    for (int bit=24; bit>=0; bit-=8) {
+        for (uint j=lane; j<256; j+=64) bins[j] = 0;
+        barrier();
+        for (uint j=lane; j<n; j+=64) {
+            uint s = scores[j];
+            if ((s&(0xffffff00u<<bit))==prefix) atomicAdd(bins[(s>>bit)&255],1);
+        }
+        barrier();
+        uint count[4];
+        for (uint j=0; j<4; ++j) count[j] = bins[255-4*lane-j];
+        uvec2 winner = find_bucket(lane,count,target);
+        prefix |= winner.x<<bit;
+        target = winner.y;
+        barrier();
+    }
+    // Keep ties in input order. The unfinished pool follows the full pools.
+    uint ties = 0, written = 0;
+    for (uint base=0; base<n; base+=64) {
+        uint i = base+lane;
+        uint s = i<n ? scores[i] : 0;
+        uint tied = uint(i<n && s==prefix);
+        uint tie = ties+subgroupExclusiveAdd(tied);
+        uint keep = uint(i<n && (s>prefix || (tied!=0 && tie<target)));
+        uint dst = written+subgroupExclusiveAdd(keep);
+        ties += subgroupAdd(tied);
+        written += subgroupAdd(keep);
+        if (keep!=0)
+            for (uint j=0; j<4; ++j) u[p.dst+4*dst+j] = 4*i+j;
+    }
+    if (lane<positions%4) u[p.dst+2048+lane] = positions-1-lane;
+}
+
 // Nonnegative FP32 scores sort by unsigned bits. Each pass fixes one byte
 // of the threshold and carries the rank within the winning bucket.
 void main() {
@@ -23,7 +72,12 @@ void main() {
     uint positions = p.c==0 ? p.a*4 : u[p.c];
     uint n = positions/4;
     uint key = p.y+256, rank = key+1, offsets = rank+1;
-    if (op==0) {
+    if (op==6) {
+        if (n<=512) {
+            for (uint j=lane; j<4*n; j+=64) u[p.dst+j] = j;
+            if (lane<positions%4) u[p.dst+4*n+lane] = positions-1-lane;
+        } else select_wave(lane,positions);
+    } else if (op==0) {
         for (uint j=lane; j<256; j+=64) u[p.y+j] = 0;
         if (lane==0) {
             u[key] = 0;
@@ -42,22 +96,14 @@ void main() {
         for (uint j=lane; j<256; j+=64)
             if (bins[j]!=0) atomicAdd(u[p.y+j],bins[j]);
     } else if (op==2) {
-        uint target = subgroupShuffle(lane==0 ? u[rank] : 0,0), total = 0;
+        uint target = subgroupShuffle(lane==0 ? u[rank] : 0,0);
         uint counts[4];
         for (uint j=0; j<4; ++j) {
             uint at = p.y+255-4*lane-j;
             counts[j] = u[at];
-            total += counts[j];
             u[at] = 0;
         }
-        uint before = subgroupExclusiveAdd(total);
-        uvec2 winner = uvec2(0);
-        for (uint j=0; j<4; ++j) {
-            if (before<target && target<=before+counts[j])
-                winner = uvec2(255-4*lane-j,target-before);
-            before += counts[j];
-        }
-        winner = subgroupMax(winner);
+        uvec2 winner = find_bucket(lane,counts,target);
         if (lane==0) {
             u[key] |= winner.x<<p.b;
             u[rank] = winner.y;

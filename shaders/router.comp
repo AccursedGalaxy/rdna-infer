@@ -89,15 +89,32 @@ bool touch_hits(uint ids, uint rank, uint id) {
 void main() {
     uint lane = gl_SubgroupInvocationID;
     if (op==1) {
-        uint rank = gl_WorkGroupID.x/64;
+#ifdef PERSISTENT
+        const uint waves = 16;
+#else
+        const uint waves = 64;
+#endif
+        uint rank = gl_WorkGroupID.x/waves;
         uint ids = p.dst+tokenIndex*tokenStride;
         uint slot = get(ids+16+rank);
         if ((slot>>31)==0) return;
         slot &= 0x7fffffffu;
         uint src = get(ids+rank)*p.y;
         uint dst = (slot/8)*p.z;
+#ifdef PERSISTENT
+        // One 4 KiB page per wave, four independent reads per iteration.
+        for (uint j=256*(gl_WorkGroupID.x%waves)+lane; j<p.y; j+=256*waves) {
+            uvec4 a = banks[p.x].data[src+j], b = banks[p.x].data[src+j+64];
+            uvec4 c = banks[p.x].data[src+j+128], d = banks[p.x].data[src+j+192];
+            pool[slot%8].data[dst+j] = a;
+            pool[slot%8].data[dst+j+64] = b;
+            pool[slot%8].data[dst+j+128] = c;
+            pool[slot%8].data[dst+j+192] = d;
+        }
+#else
         for (uint j=gl_GlobalInvocationID.x%4096; j<p.y; j+=4096)
             pool[slot%8].data[dst+j] = banks[p.x].data[src+j];
+#endif
         return;
     }
     if (batch>1) {
