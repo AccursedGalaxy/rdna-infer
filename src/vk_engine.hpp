@@ -1,0 +1,27 @@
+#pragma once
+
+#include "engine.hpp"
+
+namespace rdna {
+
+class VkEngine final : public Engine {
+public:
+    VkEngine(const ModelManifest &manifest, const EngineConfig &cfg);
+    ~VkEngine() override;
+    const ModelManifest &manifest() const override;
+    uint32_t max_context() const override;
+    uint32_t current_pos() const override;
+    std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos) override;
+    std::span<const float> decode(std::span<const uint32_t> full_tokens) override;
+    StateSnapshot snapshot() const override;
+    void restore(const StateSnapshot &snap) override;
+    void reset() override;
+    EngineStats stats() const override;
+    uint32_t validation_errors() const override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace rdna

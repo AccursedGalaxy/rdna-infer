@@ -1,8 +1,10 @@
 """Pack Swift expert banks using the pinned offline gguf-py reader and grids."""
 import argparse
 import hashlib
+import json
 import struct
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import gguf
 import numpy as np
@@ -11,6 +13,82 @@ from gguf.quants import IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS
 HEADER = 8192
 EXPERTS = 256
 BLOCKS = 4096  # 2048 * 512 / 256
+
+
+def export_metadata(reader, source, directory, verify_only=False):
+    def field(key, default=None):
+        return reader.fields[key].contents() if key in reader.fields else default
+
+    arch = field("general.architecture")
+    prefix = arch + "."
+    params = {}
+    for key in reader.fields:
+        if key.startswith(prefix):
+            value = field(key)
+            if isinstance(value, (int, float)) or (
+                    isinstance(value, list) and all(isinstance(x, (int, float)) for x in value)):
+                params[key[len(prefix):]] = value
+
+    pre = field("tokenizer.ggml.pre", field("tokenizer.ggml.model", "gpt2"))
+    tokens = field("tokenizer.ggml.tokens")
+    types = field("tokenizer.ggml.token_type", [1] * len(tokens))
+    merges = field("tokenizer.ggml.merges", [])
+    ids = {token: i for i, token in enumerate(tokens)}
+    if not tokens or len(ids) != len(tokens) or len(types) != len(tokens):
+        raise ValueError("Invalid vocabulary or token types")
+    eos = field("tokenizer.ggml.eos_token_id", -1)
+    pad = field("tokenizer.ggml.padding_token_id", -1)
+    bos = field("tokenizer.ggml.bos_token_id", -1)
+    if any(i < -1 or i >= len(tokens) for i in (eos, pad, bos)):
+        raise ValueError("Invalid special token ID")
+    template = field("tokenizer.chat_template", "")
+    qwen4 = arch.startswith("qwen4") or pre == "qwen4" or "Reasoning effort is set to " in template
+    manifest = {
+        "format_version": 1, "name": field("general.name") or source.stem,
+        "arch": arch, "context_length": params["context_length"], "vocab_size": len(tokens),
+        "bos_token_id": bos, "eos_token_id": eos, "pad_token_id": pad,
+        "add_bos_token": field("tokenizer.ggml.add_bos_token", False),
+        "add_eos_token": field("tokenizer.ggml.add_eos_token", False),
+        "stop_token_ids": list(dict.fromkeys(i for i in (eos, pad) if i >= 0)),
+        "tokenizer_file": "tokenizer.bin", "slabs_index": "full.tsv",
+        "chat_format": "qwen4" if qwen4 else "",
+        "tool_format": "qwen4_xml" if qwen4 else "",
+        "arch_params": params,
+    }
+    if (directory / "mtp.tsv").is_file():
+        manifest["mtp_index"] = "mtp.tsv"
+
+    # Stage both files on the same filesystem before replacing existing metadata.
+    with TemporaryDirectory(dir=directory) as tmp:
+        index = Path(tmp) / "manifest.json"
+        index.write_text(json.dumps(manifest, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+                         encoding="utf-8")
+        binary = Path(tmp) / "tokenizer.bin"
+        with binary.open("wb") as out:
+            def string(value):
+                data = value.encode("utf-8")
+                out.write(struct.pack("<I", len(data)))
+                out.write(data)
+
+            out.write(struct.pack("<8sI", b"RDNATOK1", 1))
+            string(pre)
+            # Missing IDs use -1. Pair order is the merge rank.
+            out.write(struct.pack("<IIiii", len(tokens), len(merges), eos, pad, bos))
+            for token, kind in zip(tokens, types):
+                string(token)
+                out.write(struct.pack("<B", kind))
+            for merge in merges:
+                left, right = merge.split(" ")
+                if left + right not in ids:
+                    raise ValueError(f"Missing merge result: {merge!r}")
+                out.write(struct.pack("<II", ids[left], ids[right]))
+        for path in (binary, index):
+            target = directory / path.name
+            if verify_only:
+                if path.read_bytes() != target.read_bytes():
+                    raise ValueError(f"{target}: metadata differs")
+            else:
+                path.replace(target)
 
 
 def layout(reader, layer):
@@ -199,18 +277,24 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--verify-only", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--meta-only", action="store_true", help="Export only manifest and tokenizer")
     mode.add_argument("--mtp-only", action="store_true", help="Pack only the Block 40 sidecar")
     mode.add_argument("--slice-lookup", type=Path, help="Pack layers 0–3, lookup and projection")
     mode.add_argument("--full-lookup", type=Path, help="Pack all 40 decode layers and the head")
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     reader = gguf.GGUFReader(args.gguf)
+    if args.meta_only:
+        export_metadata(reader, args.gguf, args.directory, args.verify_only)
+        raise SystemExit(0)
     if args.mtp_only:
         slice_pack(reader, None, args.directory, args.verify_only, mtp=True)
         raise SystemExit(0)
     if args.slice_lookup or args.full_lookup:
         slice_pack(reader, gguf.GGUFReader(args.slice_lookup or args.full_lookup),
                    args.directory, args.verify_only, bool(args.full_lookup))
+        if args.full_lookup and not args.verify_only:
+            export_metadata(reader, args.gguf, args.directory)
         raise SystemExit(0)
     for layer in (0, 37):
         path = args.directory / f"layer{layer}.slab"

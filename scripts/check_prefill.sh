@@ -3,7 +3,7 @@
 set -euo pipefail
 mode=${1:?expected validate or bench}
 out=$(realpath "${2:?expected evidence directory}")
-exe=$(realpath build/rdna-infer)
+exe=$(realpath build/vk_slice)
 build=$(dirname "$exe")
 root=$(git rev-parse --path-format=absolute --git-common-dir)
 cd "$root/.."  # Use the shared guard, lock and STOP files.

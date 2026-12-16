@@ -111,9 +111,16 @@ void main() {
 #ifdef PREFILL
         uint j = lane%8;
         float s[16], k[16];
+#ifdef PERSISTENT
+        uint at4 = p.z/4+col*32+j;
+#else
         uint at4 = p.z/4+col*32+2*(j%4)+j/4;
+#endif
         [[unroll]] for (uint t=0; t<4; ++t) {
-            vec4 a = transpose4(state4[at4+8*t],j);
+            vec4 a = state4[at4+8*t];
+#ifndef PERSISTENT
+            a = transpose4(a,j);
+#endif
             for (uint r=0; r<4; ++r) s[4*t+r] = a[r];
         }
         [[dont_unroll]]
@@ -139,7 +146,10 @@ void main() {
         }
         [[unroll]] for (uint t=0; t<4; ++t) {
             vec4 a = vec4(s[4*t],s[4*t+1],s[4*t+2],s[4*t+3]);
-            state4[at4+8*t] = transpose4(a,j);
+#ifndef PERSISTENT
+            a = transpose4(a,j);
+#endif
+            state4[at4+8*t] = a;
         }
 #else
         uint j = (lane%8)*(mode<2 ? 4 : 1);

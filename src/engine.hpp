@@ -1,0 +1,55 @@
+#pragma once
+
+#include "manifest.hpp"
+
+#include <memory>
+#include <span>
+
+namespace rdna {
+
+struct EngineConfig {
+    std::filesystem::path model_dir;
+    uint32_t max_context = 32768, prefill_chunk = 256, vram_reserve_mb = 2048;
+    bool validation = false;
+};
+
+struct EngineStats {
+    uint64_t prefill_tokens = 0, decode_tokens = 0;
+    double prefill_ms = 0, decode_ms = 0;
+    uint32_t cached_prefix_tokens = 0;
+    uint64_t free_vram_bytes = 0;
+    uint32_t cache_slots = 0;
+    uint64_t lru_hits = 0, lru_misses = 0;
+};
+
+struct StateSnapshot {
+    uint32_t pos = 0;
+    std::vector<uint32_t> token_history;
+    // Engine-private recurrent state, key rings, pooled keys and live KV planes.
+    std::vector<std::byte> state;
+
+    size_t byte_size() const {
+        return sizeof(*this) + token_history.capacity() * sizeof(uint32_t) + state.capacity();
+    }
+};
+
+class Engine {
+public:
+    virtual ~Engine() = default;
+    virtual const ModelManifest &manifest() const = 0;
+    virtual uint32_t max_context() const = 0;
+    virtual uint32_t current_pos() const = 0;
+
+    // Logits remain valid until the next state-changing operation.
+    virtual std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos) = 0;
+    virtual std::span<const float> decode(std::span<const uint32_t> full_tokens) = 0;
+    virtual StateSnapshot snapshot() const = 0;
+    virtual void restore(const StateSnapshot &snap) = 0;
+    virtual void reset() = 0;
+    virtual EngineStats stats() const = 0;
+    virtual uint32_t validation_errors() const = 0;
+};
+
+std::unique_ptr<Engine> create_engine(const ModelManifest &manifest, const EngineConfig &cfg);
+
+} // namespace rdna

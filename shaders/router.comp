@@ -10,6 +10,16 @@ uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }
 #include "lru.glsl"
 
+uint address(uint slot) {
+#ifdef PERSISTENT
+    // Preserve the miss bit while translating a layer slot to a striped page.
+    uint page = p.c + ((slot & 255u)/8)*p.d;
+    return (slot & 0x80000007u) | (page << 3);
+#else
+    return slot;
+#endif
+}
+
 // Misses and batched requests update the global LRU in rank order.
 shared uint owner[256];
 void resolve(uint ids, uint token) {
@@ -28,7 +38,7 @@ void resolve(uint ids, uint token) {
         }
         uint slot = touch(key,head);
         misses += slot>>31;
-        put(ids+16+rank,slot);
+        put(ids+16+rank,address(slot));
     }
     put(p.z,head);
     put(p.b+p.a,misses);
@@ -71,7 +81,7 @@ bool touch_hits(uint ids, uint rank, uint id) {
         put(p.z+1+3*head,left);
         put(p.b+p.a,0);
     }
-    put(ids+16+rank,slot);
+    put(ids+16+rank,address(slot));
     return true;
 }
 

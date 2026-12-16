@@ -21,12 +21,13 @@ struct Compute {
     VkQueue compute, transfer;
     float timestamp_ns;
     VkCommandPool pool;
-    VkDescriptorSetLayout layout;
-    VkDescriptorPool descriptors;
+    VkDescriptorSetLayout layout{};
+    VkDescriptorPool descriptors{};
     VkDescriptorSet set;
-    VkPipelineLayout pipeline_layout;
+    VkPipelineLayout pipeline_layout{};
     Buffer weights{}, vectors{};
     std::atomic_uint errors{0};
+    bool persistent, memory_budget = false;
 
     static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
             VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void* user) {
@@ -36,7 +37,7 @@ struct Compute {
         return VK_FALSE;
     }
 
-    explicit Compute(bool timed = false, bool prompt = false) {
+    explicit Compute(bool timed = false, bool prompt = false, bool session = false) : persistent(session) {
         require(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -58,7 +59,7 @@ struct Compute {
         ci.pApplicationInfo = &app;
         ci.enabledLayerCount = ci.enabledExtensionCount = 1;
         if (timed) {
-            require(!std::getenv("RADV_DEBUG") && !std::getenv("VK_INSTANCE_LAYERS"),
+            require(session || (!std::getenv("RADV_DEBUG") && !std::getenv("VK_INSTANCE_LAYERS")),
                     "Remove diagnostics only for validated timing runs");
             ci.enabledLayerCount = 0;
         }
@@ -96,7 +97,7 @@ struct Compute {
             }
         }
         require(physical, "No AMD RADV device");
-        std::printf("device=%s driver=%s host_alignment=%llu\n", props.properties.deviceName,
+        if (!session) std::printf("device=%s driver=%s host_alignment=%llu\n", props.properties.deviceName,
                     driver.driverInfo, (unsigned long long)host_props.minImportedHostPointerAlignment);
         require(props.properties.apiVersion >= VK_API_VERSION_1_3 &&
                 host_props.minImportedHostPointerAlignment && host_props.minImportedHostPointerAlignment <= 4096 &&
@@ -131,7 +132,15 @@ struct Compute {
         features.shaderFloat64 = VK_TRUE;
         features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
         const char* ext[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
-                             VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME};
+                             VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME,
+                             VK_EXT_MEMORY_BUDGET_EXTENSION_NAME};
+        if (session && prompt) {
+            VK_CHECK(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,nullptr));
+            std::vector<VkExtensionProperties> extensions(count);
+            VK_CHECK(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,extensions.data()));
+            for (const auto& e : extensions)
+                if (!std::strcmp(e.extensionName,ext[2])) memory_budget = true;
+        }
         VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE dot{};
         dot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE;
         dot.shaderMixedFloatDotProductFloat16AccFloat32 = VK_TRUE;
@@ -142,7 +151,7 @@ struct Compute {
         dc.pEnabledFeatures = &features;
         dc.queueCreateInfoCount = 1;
         dc.pQueueCreateInfos = &queues;
-        dc.enabledExtensionCount = prompt ? 2 : 1;
+        dc.enabledExtensionCount = prompt ? 2 + memory_budget : 1;
         dc.ppEnabledExtensionNames = ext;
         VK_CHECK(vkCreateDevice(physical, &dc, nullptr, &device));
         vkGetDeviceQueue(device, 1, 0, &compute);
@@ -336,7 +345,7 @@ struct Compute {
             vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
         destroy(instance, messenger, nullptr);
         vkDestroyInstance(instance, nullptr);
-        std::printf("val_errors=%u\n", errors.load());
+        if (!persistent) std::printf("val_errors=%u\n", errors.load());
         require(!errors, "Validation failed");
     }
 };

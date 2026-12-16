@@ -19,10 +19,15 @@ void main() {
     uint wave = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
 
+    uint column = tid;
+#ifdef PERSISTENT
+    // Decode groups the four terms owned by each lane in a vec4.
+    column = (tid & ~31u) + 4u*(tid%8u) + (tid/8u)%4u;
+#endif
     // Load 16x128 state stripe once into LDS.
     [[dont_unroll]] for (uint lv = 0u; lv < 16u; ++lv) {
         uint col = head * 128u + vbase + lv;
-        S[lv][tid] = v[p.z + col * 128u + tid];
+        S[lv][tid] = v[p.z + col * 128u + column];
     }
     barrier();
 
@@ -122,6 +127,6 @@ void main() {
     // Store final 16x128 state stripe once back to VRAM.
     [[dont_unroll]] for (uint lv = 0u; lv < 16u; ++lv) {
         uint col = head * 128u + vbase + lv;
-        v[p.z + col * 128u + tid] = S[lv][tid];
+        v[p.z + col * 128u + column] = S[lv][tid];
     }
 }

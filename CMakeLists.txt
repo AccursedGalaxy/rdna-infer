@@ -8,6 +8,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Vulkan REQUIRED)
 
 add_compile_options(-Wall -Wextra -Wpedantic -ffp-contract=off)
+find_package(Threads REQUIRED)
+add_library(rdna_core STATIC src/tokenizer.cpp src/chat.cpp src/server.cpp)
+target_link_libraries(rdna_core PUBLIC Threads::Threads)
+target_include_directories(rdna_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_executable(test_phase4_cpu tests/test_phase4_cpu.cpp)
+target_link_libraries(test_phase4_cpu PRIVATE rdna_core)
+enable_testing()
+add_test(NAME phase4_cpu COMMAND test_phase4_cpu)
+
 add_executable(expert_reference probes/expert_reference.cpp)
 add_executable(prefill_state_test probes/prefill_state_test.cpp)
 
@@ -54,9 +63,10 @@ foreach(probe vk_expert_parity vk_async_overlap_probe vk_expert_bridge)
 endforeach()
 
 add_executable(vk_slice probes/vk_slice.cpp)
-add_custom_command(TARGET vk_slice POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:vk_slice>
-            ${CMAKE_CURRENT_BINARY_DIR}/rdna-infer VERBATIM)
+# Retire the probe alias in existing build trees before linking the CLI.
+if(IS_SYMLINK "${CMAKE_CURRENT_BINARY_DIR}/rdna-infer")
+    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/rdna-infer")
+endif()
 target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 foreach(kernel projection dense block norm router routed qsa nextn
@@ -80,6 +90,16 @@ foreach(kernel projection dense block norm router routed qsa nextn
         COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${spv}
         DEPENDS shaders/${source}.comp shaders/slice.glsl shaders/q8k.glsl shaders/lru.glsl shaders/dot2.glsl ${tile_source} VERBATIM)
     target_sources(vk_slice PRIVATE ${spv})
+    list(APPEND engine_shaders ${spv})
+    if(kernel MATCHES "^(prefill_gdn_apply|prefill_block|router|qsa)$")
+        set(variant ${CMAKE_CURRENT_BINARY_DIR}/engine_${kernel}.spv)
+        add_custom_command(OUTPUT ${variant}
+            COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${flags} -DPERSISTENT=1
+                    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}.comp -o ${variant}
+            COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${variant}
+            DEPENDS shaders/${source}.comp shaders/slice.glsl shaders/lru.glsl VERBATIM)
+        list(APPEND engine_shaders ${variant})
+    endif()
 endforeach()
 
 set(selection ${CMAKE_CURRENT_BINARY_DIR}/select.spv)
@@ -91,3 +111,11 @@ add_custom_command(OUTPUT ${selection}
 add_executable(vk_qsa_stress probes/vk_qsa_stress.cpp ${selection} ${CMAKE_CURRENT_BINARY_DIR}/qsa.spv)
 target_link_libraries(vk_qsa_stress PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_qsa_stress PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+
+add_library(rdna_engine STATIC src/vk_engine.cpp ${engine_shaders} ${selection})
+add_dependencies(rdna_engine expert_shader live_shader)
+target_compile_definitions(rdna_engine PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(rdna_engine PRIVATE probes)
+target_link_libraries(rdna_engine PUBLIC rdna_core PRIVATE Vulkan::Vulkan)
+add_executable(rdna-infer src/main.cpp)
+target_link_libraries(rdna-infer PRIVATE rdna_core rdna_engine Vulkan::Vulkan)

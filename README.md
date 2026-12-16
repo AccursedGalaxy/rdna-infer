@@ -4,7 +4,7 @@ Bare-metal C++20 Vulkan inference engine for consumer 16 GB AMD GPUs, built for 
 
 It uses the Vulkan C API directly with no `ggml`, no GGUF runtime loader, and no ROCm stack. Weights are packed offline into GPU-native slabs, cold experts stream from host RAM over PCIe, hot experts stay in a per-layer VRAM LRU cache, sparse KV history lives in host RAM, and every compute shader is written in GLSL and checked against Mesa RADV ACO disassembly.
 
-## Measured performance
+## Phase 3 probe performance
 
 All numbers below were measured on a single AMD Radeon RX 6800 XT (`gfx1030`, 16,368 MiB VRAM, 72 CUs, 512 GB/s GDDR6, PCIe 4.0 x16) running `Mesa 26.2.5-arch1.1` (Vulkan `1.4.354`), `amdgpu` power profile `auto` (`0 BOOTUP_DEFAULT`), `pp_dpm_mclk` at `1000 MHz`, and an AMD Ryzen 7 5800X with 32 GiB DDR4. Results are specific to this hardware and should not be extrapolated to untested GPUs.
 
@@ -37,29 +37,88 @@ Every kernel and run passed:
 
 ## Build
 
-Requires CMake 3.20+, a C++20 compiler, Vulkan headers and loader, and `glslc`.
+Requires CMake 3.20+, a C++20 compiler, Vulkan headers and loader, `glslc` and `spirv-val`.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target vk_slice -j 1
+cmake --build build --target rdna-infer -j 2
+cmake --build build --target vk_slice -j 2
+cmake --build build --target test_phase4_cpu -j 2
+./build/test_phase4_cpu
 ```
 
-## Running and benchmarking
+## Running and serving
 
-GPU binaries should be run through `scripts/safe_gpu_run.sh`, which enforces junction temperature, CPU thermal, and timeout guards.
+Run GPU binaries through `scripts/safe_gpu_run.sh` with exclusive GPU access. The guard checks CPU and GPU temperatures and enforces a timeout.
+
+### 1. Pack a model bundle once
+
+`tools/pack_slab.py` converts a GGUF checkpoint into packed slabs plus `manifest.json` and `tokenizer.bin`:
+
+```sh
+python3 tools/pack_slab.py <model.gguf> <model-dir> --full-lookup <ngram-lookup.gguf>
+```
+
+If slabs are already packed in `<model-dir>`, export only the manifest and tokenizer with `--meta-only`.
+
+### 2. Run from the CLI
+
+`rdna-infer run` loads the bundle directly in C++20 with no Python runtime. Use `-i` for an interactive session and `--raw` to bypass the chat template.
+
+```sh
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
+  ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer run <model-dir> -p "Write a C function that returns the larger of two integers." --stats --validate
+```
+
+### 3. Serve any OpenAI-compatible harness
+
+`rdna-infer serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming JSON), `/v1/models`, and `/health`, with native Qwen4 tool calling, `<think>` reasoning separation, automatic VRAM LRU sizing (keeping at least 2,048 MiB free by default), and automatic host-RAM prefix caching across turns.
+
+```sh
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
+  ./scripts/safe_gpu_run.sh --timeout 3600 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer serve <model-dir> --host 127.0.0.1 --port 8080 --ctx 32768 --chunk 256
+```
+
+Point OpenCode, Aider, Cline, or any OpenAI-compatible client at `http://127.0.0.1:8080/v1` with model `Swift`. For OpenCode (`opencode.json`):
+
+```json
+{
+  "provider": {
+    "rdna": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "rdna-infer",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
+      "models": {
+        "Swift": {
+          "name": "Swift-Qwen4-35B-A3B",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": { "context": 32768, "output": 4096 }
+        }
+      }
+    }
+  }
+}
+```
+
+Verified live with OpenCode (`opencode v2.5.1`) on RX 6800 XT: 11,847-token cold system+tools prompt prefilled in 8.43 s (1,406 tok/s), emitted a valid `read` tool call at 87.4 tok/s, and reused 11,886/11,938 prefix tokens (99.56% hit) on turn 2 in 81.9 ms prefill at 85.7 tok/s decode (`2,236 MiB` free VRAM, `77 C` peak junction).
+
+The Phase 3 probe benchmarks still use `vk_slice`.
 
 ```sh
 # 16K cold prefill (timed)
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
   ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
-  ./build/rdna-infer prefill runs/phase1b runs/phase2-deep-context/16.txt --chunk 256 --timed
+  ./build/vk_slice prefill runs/phase1b runs/phase2-deep-context/16.txt --chunk 256 --timed
 
 # Decode benchmark at 16K or 128K
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
   ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
-  ./build/rdna-infer bench runs/phase1b runs/phase2-deep-context/c16 runs/phase2-deep-context/c16 79
+  ./build/vk_slice bench runs/phase1b runs/phase2-deep-context/c16 runs/phase2-deep-context/c16 79
 ```
 
 ## Status
 
-Phases 0 through 3 (kill-switches, 4-layer vertical slice, 40-layer engine, deep-context 128K decode, and fast prefill) are complete and merged on `main`. See `STATUS.md` for the detailed milestone log.
+Phases 0 through 4 (kill-switches, 4-layer slice, 40-layer engine, deep-context 128K decode, fast prefill, and the native C++20 CLI + OpenAI-compatible server with tool calling and prefix caching) are implemented. Single-token decode stays the default because Phase 1d measured MTP-4 slower than single-token decode (69.8 vs 86-101 tok/s). See `STATUS.md` for the detailed milestone log.

@@ -407,7 +407,7 @@ void main() {
         v[p.dst+i] = v[p.x+i]*sigmoid(v[p.y+(i/256)*512+256+i%256]);
     } else if (op == 8) {
         if (positions%4!=0) { v[p.dst+i] = 0; return; }
-#ifdef PREFILL
+#if defined(PREFILL) || defined(PERSISTENT)
         uint at = p.x + ((positions-4)%p.z)*128;
 #else
         uint at = p.x + (p.h==0 ? 0 : (positions-4)*128);
@@ -419,7 +419,7 @@ void main() {
         // Both raw and pooled index keys pass through a Q8_0 cache row.
         if ((p.y==1 && positions!=p.c) || (p.y==3 && positions%4!=0)) return;
         uint dst = p.dst;
-#ifdef PREFILL
+#if defined(PREFILL) || defined(PERSISTENT)
         if (p.y==2) {
             dst += 128*((positions-1)%p.z);
             // Preserve the unquantized tail for the next checkpoint.
