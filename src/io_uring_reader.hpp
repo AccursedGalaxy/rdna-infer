@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <liburing.h>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -65,19 +67,40 @@ public:
     uint32_t submit_batch(const std::vector<ReadReq> &reqs) {
         if (reqs.empty()) return 0;
         if (!ring_ready_) {
-            for (const auto &r : reqs) {
+            auto do_one = [&](const ReadReq &r) {
                 uint8_t *out = static_cast<uint8_t *>(r.dst);
                 uint32_t rem = r.bytes;
                 uint64_t off = r.offset;
                 while (rem > 0) {
                     ssize_t n = ::pread(fds_.at(r.layer), out, rem, off);
                     if (n < 0 && errno == EINTR) continue;
-                    if (n <= 0) throw std::runtime_error("pread bank read failed");
+                    if (n <= 0) return false;
                     out += n;
                     off += uint64_t(n);
                     rem -= uint32_t(n);
                 }
+                return true;
+            };
+            if (reqs.size() == 1) {
+                if (!do_one(reqs[0])) throw std::runtime_error("pread bank read failed");
+                return 1;
             }
+            const size_t n_threads = std::min<size_t>(4, reqs.size());
+            std::atomic<size_t> next_idx{0};
+            std::atomic<bool> failed{false};
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads - 1);
+            auto worker = [&] {
+                for (;;) {
+                    size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= reqs.size()) break;
+                    if (!do_one(reqs[i])) failed.store(true, std::memory_order_relaxed);
+                }
+            };
+            for (size_t t = 1; t < n_threads; ++t) workers.emplace_back(worker);
+            worker();
+            for (auto &w : workers) w.join();
+            if (failed.load(std::memory_order_relaxed)) throw std::runtime_error("pread bank read failed");
             return uint32_t(reqs.size());
         }
         for (size_t i = 0; i < reqs.size(); ++i) {

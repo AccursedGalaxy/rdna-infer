@@ -17,6 +17,9 @@
 #include <map>
 #include <numeric>
 #include <thread>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include <tuple>
 
 namespace rdna {
@@ -24,6 +27,30 @@ namespace {
 
 constexpr u32 cpu_layers = 12, max_expert_stride = 1024 * 4096;
 constexpr u32 gather_stride = 2 * (8 * 12 + 128), prefill_stride = 256u << 10;
+
+#if defined(__x86_64__)
+__attribute__((target("avx2"))) static void stream_copy_4k(void *dst, const void *src, size_t bytes) {
+    auto *d = static_cast<__m256i *>(dst);
+    const auto *s = static_cast<const __m256i *>(src);
+    const size_t n = bytes / 128;
+    for (size_t i = 0; i < n; ++i) {
+        __m256i v0 = _mm256_loadu_si256(s + 4 * i + 0);
+        __m256i v1 = _mm256_loadu_si256(s + 4 * i + 1);
+        __m256i v2 = _mm256_loadu_si256(s + 4 * i + 2);
+        __m256i v3 = _mm256_loadu_si256(s + 4 * i + 3);
+        _mm256_stream_si256(d + 4 * i + 0, v0);
+        _mm256_stream_si256(d + 4 * i + 1, v1);
+        _mm256_stream_si256(d + 4 * i + 2, v2);
+        _mm256_stream_si256(d + 4 * i + 3, v3);
+    }
+    _mm_sfence();
+    const size_t done = n * 128;
+    if (done < bytes)
+        std::memcpy(static_cast<uint8_t *>(dst) + done, static_cast<const uint8_t *>(src) + done, bytes - done);
+}
+#else
+static void stream_copy_4k(void *dst, const void *src, size_t bytes) { std::memcpy(dst, src, bytes); }
+#endif
 
 u32 param_u32(const json::Value &params, std::string_view key, u32 fallback) {
     if (auto *v = params.find(key)) {
@@ -136,7 +163,7 @@ struct VkEngine::Impl : Compute {
     bool tiered_mode = false;
     u32 tier_slot_stride = 0, tier_l1_slots = 0, tier_gtt_chunk_slots = 0;
     static constexpr u32 tier_stage_slots = 32;
-    ExclusiveTierPlanner tier_planner;
+    ZeroD2HTierPlanner tier_planner;
     IoUringBankReader uring_reader;
     std::vector<Buffer> l2_gtt_bufs;
     std::vector<uint8_t *> l2_gtt_ptrs;
@@ -145,12 +172,17 @@ struct VkEngine::Impl : Compute {
     Buffer tier_stage_buf{};
     uint8_t *tier_stage_ptr = nullptr;
     VkCommandBuffer tier_copy_cmd{};
+    ZeroD2HTierPlanner::TransferPlan tier_plan;
+    std::vector<IoUringBankReader::ReadReq> tier_nvme_reqs;
     std::vector<VkCommandBuffer> tier_pre, tier_post;
     VkCommandBuffer tier_head{};
     std::vector<u32> tier_ids_at;
     uint64_t tier_l1_hits = 0, tier_l2_gtt_hits = 0, tier_l2_ram_hits = 0, tier_l3_misses = 0;
-    uint64_t tier_prefetches = 0;
+    uint64_t dec_l1_hits = 0, dec_l2_gtt_hits = 0, dec_l2_ram_hits = 0, dec_l3_misses = 0;
+    uint64_t tier_prefetches = 0, tier_gtt_to_ram_cnt = 0;
     double tier_nvme_ms = 0, tier_cpu_ms = 0, tier_gpu_ms = 0;
+    double dec_hit_gpu_ms = 0, dec_miss_gpu_ms = 0;
+    uint64_t dec_hit_layers = 0, dec_miss_layers = 0;
     uint64_t tier_d2h_cnt = 0, tier_h2d_cnt = 0;
     bool tier_prefetch_enabled = true;
     RoutePrefetcher route_prefetcher;
@@ -334,10 +366,9 @@ struct VkEngine::Impl : Compute {
         nvme_bounce = static_cast<uint8_t *>(std::aligned_alloc(4096, (stage_bytes + 4095) & ~size_t(4095)));
         require(nvme_bounce != nullptr, "Failed to allocate aligned NVMe bounce buffer");
 
-        // Allocate exclusive L2-GTT in <= 1 GiB chunks so each VkDeviceMemory stays well below limits.
-        const u32 need_l2 = total_experts > tier_l1_slots ? total_experts - tier_l1_slots : 0;
+        // Allocate L2-GTT in <= 1 GiB chunks so each VkDeviceMemory stays well below limits.
         const uint64_t gtt_for_l2 = remaining(gtt_budget, stage_bytes + (256ull << 20));
-        u32 l2_gtt_slots = u32(std::min<uint64_t>(gtt_for_l2 / tier_slot_stride, need_l2));
+        u32 l2_gtt_slots = u32(std::min<uint64_t>(gtt_for_l2 / tier_slot_stride, total_experts));
         tier_gtt_chunk_slots = std::max<u32>(1u, u32((1024ull << 20) / tier_slot_stride));
         u32 rem_gtt = l2_gtt_slots;
         while (rem_gtt > 0) {
@@ -349,10 +380,10 @@ struct VkEngine::Impl : Compute {
             rem_gtt -= chunk;
         }
 
-        // Allocate exclusive L2-RAM in regular page-aligned host RAM (breaks 15.62 GiB GTT cap).
-        const u32 rem_after_gtt = need_l2 > l2_gtt_slots ? need_l2 - l2_gtt_slots : 0;
+        // Allocate L2-RAM in regular page-aligned host RAM (breaks 15.62 GiB GTT cap).
+        const u32 rem_after_gtt = total_experts > l2_gtt_slots ? total_experts - l2_gtt_slots : 0;
         const uint64_t ram_avail = available_ram_bytes();
-        const uint64_t ram_for_l2 = remaining(ram_avail, 4096ull << 20);
+        const uint64_t ram_for_l2 = remaining(ram_avail, 2560ull << 20);
         u32 l2_ram_slots = u32(std::min<uint64_t>(ram_for_l2 / tier_slot_stride, rem_after_gtt));
         if (l2_ram_slots > 0) {
             size_t ram_bytes = (size_t(l2_ram_slots) * tier_slot_stride + 4095) & ~size_t(4095);
@@ -372,11 +403,11 @@ struct VkEngine::Impl : Compute {
             fs::create_directories(dump_dir);
             route_dump.open(fs::path(dump_dir) / "routes.csv", std::ios::trunc);
         }
-        std::cerr << "[rdna-infer] 3-tier exclusive cache: L1=" << tier_l1_slots << " VRAM ("
+        std::cerr << "[rdna-infer] 3-tier zero-D2H cache: L1=" << tier_l1_slots << " VRAM ("
                   << (uint64_t(tier_l1_slots) * tier_slot_stride >> 20) << " MiB), L2-GTT=" << l2_gtt_slots
                   << " (" << (uint64_t(l2_gtt_slots) * tier_slot_stride >> 20) << " MiB), L2-RAM=" << l2_ram_slots
-                  << " (" << (uint64_t(l2_ram_slots) * tier_slot_stride >> 20) << " MiB), total="
-                  << (tier_l1_slots + l2_gtt_slots + l2_ram_slots) << "/" << total_experts << " experts\n";
+                  << " (" << (uint64_t(l2_ram_slots) * tier_slot_stride >> 20) << " MiB), L2_total="
+                  << (l2_gtt_slots + l2_ram_slots) << "/" << total_experts << " experts\n";
     }
 
     u32 tier_slot_address(u32 l1_slot) const {
@@ -396,69 +427,80 @@ struct VkEngine::Impl : Compute {
         return {l2_gtt_bufs[c].handle, uint64_t(s) * tier_slot_stride};
     }
 
-    // Execute a resolved TransferPlan: CPU/NVMe transfers first, then record GPU D2H + H2D into tier_copy_cmd.
-    // Returns true if tier_copy_cmd has GPU copies that must be submitted before compute.
-    bool execute_tier_plan(const ExclusiveTierPlanner::TransferPlan &plan) {
+    // Execute a resolved Zero-D2H TransferPlan: CPU/NVMe transfers first, then record H2D ONLY into tier_copy_cmd.
+    // Returns true if tier_copy_cmd has GPU H2D copies that must be submitted before compute.
+    bool execute_tier_plan(const ZeroD2HTierPlanner::TransferPlan &plan, bool is_decode = false) {
         tier_l1_hits += plan.l1_hits;
         tier_l2_gtt_hits += plan.l2_gtt_hits;
         tier_l2_ram_hits += plan.l2_ram_hits;
         tier_l3_misses += plan.l3_misses;
+        if (is_decode) {
+            dec_l1_hits += plan.l1_hits;
+            dec_l2_gtt_hits += plan.l2_gtt_hits;
+            dec_l2_ram_hits += plan.l2_ram_hits;
+            dec_l3_misses += plan.l3_misses;
+        }
         counters.lru_hits += plan.l1_hits;
         counters.lru_misses += plan.l2_gtt_hits + plan.l2_ram_hits + plan.l3_misses;
 
-        // 1. CPU demotions: L2-GTT -> L2-RAM before GPU D2H overwrites those GTT slots.
+        // 1. CPU demotions: L2-GTT -> L2-RAM before NVMe reads overwrite those GTT slots.
         for (const auto &c : plan.gtt_to_ram) {
-            std::memcpy(l2_ram_buf + size_t(c.ram_slot) * tier_slot_stride, l2_gtt_ptr(c.gtt_slot),
-                        tier_slot_stride);
+            stream_copy_4k(l2_ram_buf + size_t(c.ram_slot) * tier_slot_stride, l2_gtt_ptr(c.gtt_slot),
+                           tier_slot_stride);
         }
+        tier_gtt_to_ram_cnt += plan.gtt_to_ram.size();
 
-        if (plan.d2h.empty() && plan.h2d.empty()) return false;
+        if (plan.h2d.empty()) return false;
 
-        // Handle staging waves if a prefill layer needs > tier_stage_slots staging transfers.
-        const size_t total_staged = plan.nvme_reads.size() + plan.ram_to_stg.size();
-        if (total_staged <= tier_stage_slots) {
-            // Fast path (always taken in decode, and most prefill layers): single batched io_uring + single copy cmd.
-            std::vector<IoUringBankReader::ReadReq> reqs;
-            reqs.reserve(plan.nvme_reads.size());
-            for (const auto &r : plan.nvme_reads) {
-                u32 l = r.key / 256, eid = r.key % 256;
-                reqs.push_back({l, uint64_t(eid) * strides[l], strides[l],
-                                nvme_bounce + size_t(r.stage_idx) * tier_slot_stride});
+        // 2. NVMe reads in waves of tier_stage_slots -> bounce -> L2-GTT (or stage if no GTT).
+        const bool fast_ram = plan.ram_to_stg.size() <= tier_stage_slots;
+        bool ram_copied = false;
+        for (size_t i = 0; i < plan.nvme_reads.size(); i += tier_stage_slots) {
+            size_t end = std::min(plan.nvme_reads.size(), i + tier_stage_slots);
+            tier_nvme_reqs.clear();
+            for (size_t j = i; j < end; ++j) {
+                u32 l = plan.nvme_reads[j].key / 256, eid = plan.nvme_reads[j].key % 256;
+                tier_nvme_reqs.push_back({l, uint64_t(eid) * strides[l], strides[l],
+                                          nvme_bounce + (j - i) * tier_slot_stride});
             }
-            uint32_t submitted = uring_reader.submit_batch(reqs);
-            for (const auto &p : plan.ram_to_stg) {
-                std::memcpy(tier_stage_ptr + size_t(p.stage_idx) * tier_slot_stride,
-                            l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride, tier_slot_stride);
+            auto t_nv = Clock::now();
+            uint32_t submitted = uring_reader.submit_batch(tier_nvme_reqs);
+            if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) {
+                for (const auto &p : plan.ram_to_stg) {
+                    stream_copy_4k(tier_stage_ptr + size_t(p.stage_idx) * tier_slot_stride,
+                                   l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride, tier_slot_stride);
+                }
+                ram_copied = true;
             }
             if (submitted) {
-                auto t0 = Clock::now();
                 uring_reader.wait_batch(submitted);
-                tier_nvme_ms += elapsed(t0);
-                for (const auto &r : plan.nvme_reads) {
+                tier_nvme_ms += elapsed(t_nv);
+                for (size_t j = i; j < end; ++j) {
+                    const auto &r = plan.nvme_reads[j];
                     u32 l = r.key / 256;
-                    std::memcpy(tier_stage_ptr + size_t(r.stage_idx) * tier_slot_stride,
-                                nvme_bounce + size_t(r.stage_idx) * tier_slot_stride, strides[l]);
+                    uint8_t *dst = (r.gtt_slot != SlotLRU::NIL)
+                                       ? l2_gtt_ptr(r.gtt_slot)
+                                       : (tier_stage_ptr + size_t(r.stage_idx) * tier_slot_stride);
+                    stream_copy_4k(dst, nvme_bounce + (j - i) * tier_slot_stride, strides[l]);
                 }
             }
-            tier_d2h_cnt += plan.d2h.size();
+        }
+        if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) {
+            for (const auto &p : plan.ram_to_stg) {
+                stream_copy_4k(tier_stage_ptr + size_t(p.stage_idx) * tier_slot_stride,
+                               l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride, tier_slot_stride);
+            }
+            ram_copied = true;
+        }
+
+        // 3. Fast path (always in decode, and when L2-RAM promotes <= 32): ONE H2D command buffer!
+        if (fast_ram) {
             tier_h2d_cnt += plan.h2d.size();
             VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
             VkCommandBufferBeginInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             VK_CHECK(vkBeginCommandBuffer(tier_copy_cmd, &bi));
-            if (!plan.d2h.empty()) {
-                barrier(tier_copy_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-                for (const auto &d : plan.d2h) {
-                    auto [dst_buf, dst_off] = l2_gtt_loc(d.gtt_slot);
-                    VkBufferCopy reg{uint64_t(d.l1_slot / 8) * tier_slot_stride, dst_off, tier_slot_stride};
-                    vkCmdCopyBuffer(tier_copy_cmd, cache[d.l1_slot & 7u].handle, dst_buf, 1, &reg);
-                }
-                barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
-            }
             for (const auto &h : plan.h2d) {
                 VkBuffer src_buf = tier_stage_buf.handle;
                 uint64_t src_off = uint64_t(h.src_slot) * tier_slot_stride;
@@ -472,7 +514,7 @@ struct VkEngine::Impl : Compute {
             return true;
         }
 
-        // Prefill cold-burst path (> 32 staged experts): flush D2H + non-staged H2D first, then staged in waves of 32.
+        // Prefill burst path (> 32 L2-RAM promotes): flush L2-RAM promotes in waves of 32, then L2-GTT H2D.
         auto run_copy = [&](auto &&record) {
             VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
             VkCommandBufferBeginInfo bi{};
@@ -483,42 +525,13 @@ struct VkEngine::Impl : Compute {
             VK_CHECK(vkEndCommandBuffer(tier_copy_cmd));
             submit(tier_copy_cmd);
         };
-        if (!plan.d2h.empty()) {
-            run_copy([&] {
-                barrier(tier_copy_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-                for (const auto &d : plan.d2h) {
-                    auto [dst_buf, dst_off] = l2_gtt_loc(d.gtt_slot);
-                    VkBufferCopy reg{uint64_t(d.l1_slot / 8) * tier_slot_stride, dst_off, tier_slot_stride};
-                    vkCmdCopyBuffer(tier_copy_cmd, cache[d.l1_slot & 7u].handle, dst_buf, 1, &reg);
-                }
-                barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
-            });
-        }
-        // Direct L2-GTT -> L1 copies
-        std::vector<ExclusiveTierPlanner::GpuH2D> gtt_h2d;
-        for (const auto &h : plan.h2d)
-            if (!h.from_stage) gtt_h2d.push_back(h);
-        if (!gtt_h2d.empty()) {
-            run_copy([&] {
-                for (const auto &h : gtt_h2d) {
-                    auto [src_buf, src_off] = l2_gtt_loc(h.src_slot);
-                    VkBufferCopy reg{src_off, uint64_t(h.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
-                    vkCmdCopyBuffer(tier_copy_cmd, src_buf, cache[h.l1_slot & 7u].handle, 1, &reg);
-                }
-                barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-            });
-        }
-        // L2-RAM promotes in waves of tier_stage_slots
         for (size_t i = 0; i < plan.ram_to_stg.size(); i += tier_stage_slots) {
             size_t end = std::min(plan.ram_to_stg.size(), i + tier_stage_slots);
             for (size_t j = i; j < end; ++j) {
                 std::memcpy(tier_stage_ptr + (j - i) * tier_slot_stride,
                             l2_ram_buf + size_t(plan.ram_to_stg[j].ram_slot) * tier_slot_stride, tier_slot_stride);
             }
+            tier_h2d_cnt += (end - i);
             run_copy([&] {
                 for (size_t j = i; j < end; ++j) {
                     u32 l1s = plan.ram_to_stg[j].l1_slot;
@@ -530,34 +543,27 @@ struct VkEngine::Impl : Compute {
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
             });
         }
-        // L3-NVMe reads in waves of tier_stage_slots
-        for (size_t i = 0; i < plan.nvme_reads.size(); i += tier_stage_slots) {
-            size_t end = std::min(plan.nvme_reads.size(), i + tier_stage_slots);
-            std::vector<IoUringBankReader::ReadReq> reqs;
-            reqs.reserve(end - i);
-            for (size_t j = i; j < end; ++j) {
-                u32 l = plan.nvme_reads[j].key / 256, eid = plan.nvme_reads[j].key % 256;
-                reqs.push_back({l, uint64_t(eid) * strides[l], strides[l],
-                                nvme_bounce + (j - i) * tier_slot_stride});
+        std::vector<ZeroD2HTierPlanner::GpuH2D> gtt_h2d;
+        for (const auto &h : plan.h2d)
+            if (!h.from_stage) gtt_h2d.push_back(h);
+        if (!gtt_h2d.empty()) {
+            tier_h2d_cnt += gtt_h2d.size();
+            VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            VK_CHECK(vkBeginCommandBuffer(tier_copy_cmd, &bi));
+            for (const auto &h : gtt_h2d) {
+                auto [src_buf, src_off] = l2_gtt_loc(h.src_slot);
+                VkBufferCopy reg{src_off, uint64_t(h.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
+                vkCmdCopyBuffer(tier_copy_cmd, src_buf, cache[h.l1_slot & 7u].handle, 1, &reg);
             }
-            uring_reader.read_batch_sync(reqs);
-            for (size_t j = i; j < end; ++j) {
-                u32 l = plan.nvme_reads[j].key / 256;
-                std::memcpy(tier_stage_ptr + (j - i) * tier_slot_stride,
-                            nvme_bounce + (j - i) * tier_slot_stride, strides[l]);
-            }
-            run_copy([&] {
-                for (size_t j = i; j < end; ++j) {
-                    u32 l1s = plan.nvme_reads[j].l1_slot;
-                    VkBufferCopy reg{uint64_t(j - i) * tier_slot_stride, uint64_t(l1s / 8) * tier_slot_stride,
-                                     tier_slot_stride};
-                    vkCmdCopyBuffer(tier_copy_cmd, tier_stage_buf.handle, cache[l1s & 7u].handle, 1, &reg);
-                }
-                barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-            });
+            barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            VK_CHECK(vkEndCommandBuffer(tier_copy_cmd));
+            return true;
         }
-        return false; // Already submitted synchronously
+        return false;
     }
 
     // Only the LRU metadata changes representation. Weights stay at their native
@@ -793,8 +799,19 @@ struct VkEngine::Impl : Compute {
                           << "% (L2-GTT=" << tier_l2_gtt_hits << " L2-RAM=" << tier_l2_ram_hits
                           << " L3-NVMe=" << tier_l3_misses << " prefetches=" << tier_prefetches
                           << " d2h=" << tier_d2h_cnt << " h2d=" << tier_h2d_cnt
+                          << " gtt2ram=" << tier_gtt_to_ram_cnt
                           << " dec_cpu_ms=" << tier_cpu_ms << " dec_gpu_ms=" << tier_gpu_ms
                           << " nvme_ms=" << tier_nvme_ms << " uring=" << uring_reader.using_io_uring() << ")\n";
+                uint64_t dec_acc = dec_l1_hits + dec_l2_gtt_hits + dec_l2_ram_hits + dec_l3_misses;
+                if (dec_acc > 0) {
+                    double dl1 = 100.0 * double(dec_l1_hits) / double(dec_acc);
+                    double dl12 = 100.0 * double(dec_l1_hits + dec_l2_gtt_hits + dec_l2_ram_hits) / double(dec_acc);
+                    std::cerr << "[rdna-infer] 3-tier decode: acc=" << dec_acc << " L1=" << dl1 << "% L1+L2=" << dl12
+                              << "% (L2-GTT=" << dec_l2_gtt_hits << " L2-RAM=" << dec_l2_ram_hits
+                              << " L3-NVMe=" << dec_l3_misses
+                              << " hit_layers=" << dec_hit_layers << " (" << dec_hit_gpu_ms << "ms)"
+                              << " miss_layers=" << dec_miss_layers << " (" << dec_miss_gpu_ms << "ms))\n";
+                }
             }
             if (tier_stage_ptr) vkUnmapMemory(device, tier_stage_buf.memory);
             if (tier_stage_buf.handle) release(tier_stage_buf);
@@ -1627,9 +1644,9 @@ struct VkEngine::Impl : Compute {
                 }
                 auto t_cpu = Clock::now();
                 route_prefetcher.record_token_layer(cur_tok, step_idx, l, eids);
-                auto plan = tier_planner.resolve(keys);
-                bool has_copy = execute_tier_plan(plan);
-                for (u32 r = 0; r < 8; ++r) put(ids_off + 16 + r, tier_slot_address(plan.l1_slots[r]));
+                tier_planner.resolve_into(keys, tier_plan);
+                bool has_copy = execute_tier_plan(tier_plan, /*is_decode=*/true);
+                for (u32 r = 0; r < 8; ++r) put(ids_off + 16 + r, tier_slot_address(tier_plan.l1_slots[r]));
                 tier_cpu_ms += elapsed(t_cpu);
                 VkCommandBuffer batch_cmds[3];
                 u32 n_cmds = 0;
@@ -1637,7 +1654,7 @@ struct VkEngine::Impl : Compute {
                 batch_cmds[n_cmds++] = tier_post[l];
                 batch_cmds[n_cmds++] = (l + 1 < layers) ? tier_pre[l + 1] : tier_head;
 
-                // Submit GPU work asynchronously, then overlap speculative io_uring L3->L2-RAM prefetch!
+                // Submit GPU compute + H2D (ZERO D2H!), then overlap speculative io_uring L3->L2-RAM prefetch!
                 auto t_gpu = Clock::now();
                 VkSubmitInfo sinfo{};
                 sinfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1665,7 +1682,15 @@ struct VkEngine::Impl : Compute {
                 VK_CHECK(vkWaitForFences(device, 1, &completed, VK_TRUE, UINT64_MAX));
                 VK_CHECK(vkResetFences(device, 1, &completed));
                 if (pf_submitted) uring_reader.wait_batch(pf_submitted);
-                tier_gpu_ms += elapsed(t_gpu);
+                double gpu_dt = elapsed(t_gpu);
+                tier_gpu_ms += gpu_dt;
+                if (has_copy) {
+                    ++dec_miss_layers;
+                    dec_miss_gpu_ms += gpu_dt;
+                } else {
+                    ++dec_hit_layers;
+                    dec_hit_gpu_ms += gpu_dt;
+                }
             }
             if (route_dump.is_open()) ++route_step;
             winner = std::bit_cast<u32>(data[decode_winner + 1]);
@@ -1765,7 +1790,7 @@ struct VkEngine::Impl : Compute {
         std::vector<u32> unique_keys;
         unique_keys.reserve(256);
 
-        const u32 step_chunk = std::min(width, 64u);
+        const u32 step_chunk = width;
         for (u32 first = prefix; first < total;) {
             u32 end = std::min(first + step_chunk, total);
             u32 count = end - first;
@@ -1809,8 +1834,8 @@ struct VkEngine::Impl : Compute {
                 }
                 for (u32 e = 0; e < 256; ++e)
                     if (!buckets[e].empty()) unique_keys.push_back(l * 256 + e);
-                auto plan = tier_planner.resolve(unique_keys);
-                bool has_copy = execute_tier_plan(plan);
+                tier_planner.resolve_into(unique_keys, tier_plan);
+                bool has_copy = execute_tier_plan(tier_plan, /*is_decode=*/false);
                 // Populate indirect dispatch commands, job headers, and route list in group_at.
                 const u32 jobs = u32(unique_keys.size());
                 const u32 fills = group_at + 9;
@@ -1829,7 +1854,7 @@ struct VkEngine::Impl : Compute {
                 for (u32 j = 0; j < jobs; ++j) {
                     u32 eid = unique_keys[j] % 256;
                     u32 h = headers + 3 * j;
-                    put(h + 0, tier_slot_address(plan.l1_slots[j]));
+                    put(h + 0, tier_slot_address(tier_plan.l1_slots[j]));
                     put(h + 1, list + list_cur);
                     put(h + 2, u32(buckets[eid].size()));
                     for (u32 route_idx : buckets[eid]) put(list + list_cur++, route_idx);
@@ -1889,7 +1914,7 @@ struct VkEngine::Impl : Compute {
         };
         // Keep selection and expanded-KV dispatches proportional to the prompt.
         prompt_depth = (total + 7) & ~7u;
-        const u32 step_chunk = std::min(width, 64u);
+        const u32 step_chunk = width;
         for (u32 first = prefix; first < total;) {
             u32 end = std::min(first + step_chunk, total);
             if (plan.size() < 2) queue_read(plan.size(), first, end);

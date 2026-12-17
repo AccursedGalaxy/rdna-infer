@@ -1133,6 +1133,54 @@ void test_tiered_cache() {
     auto pf2 = p.admit_prefetch(0);
     CHECK(pf2.tier == ExclusiveTierPlanner::Tier::None);
     verify_exclusive();
+
+    // ZeroD2HTierPlanner: L1 is a clean drop-on-evict cache (zero GPU D2H), L2-GTT + L2-RAM are mutually exclusive.
+    ZeroD2HTierPlanner zp;
+    zp.init(2, 8, 8, 8);
+    ZeroD2HTierPlanner::TransferPlan zplan;
+    auto verify_zero_d2h = [&] {
+        std::vector<uint8_t> seen_l1(zp.total_keys, 0), seen_l2(zp.total_keys, 0);
+        for (uint32_t s = 0; s < zp.l1.cap; ++s) {
+            uint32_t k = zp.l1.key[s];
+            if (k != SlotLRU::NIL) {
+                CHECK(zp.l1_slot[k] == s);
+                CHECK(++seen_l1[k] == 1);
+            }
+        }
+        for (uint32_t s = 0; s < zp.l2_gtt.cap; ++s) {
+            uint32_t k = zp.l2_gtt.key[s];
+            if (k != SlotLRU::NIL) {
+                CHECK(zp.l2_loc[k].tier == ZeroD2HTierPlanner::Tier::L2Gtt && zp.l2_loc[k].slot == s);
+                CHECK(++seen_l2[k] == 1);
+            }
+        }
+        for (uint32_t s = 0; s < zp.l2_ram.cap; ++s) {
+            uint32_t k = zp.l2_ram.key[s];
+            if (k != SlotLRU::NIL) {
+                CHECK(zp.l2_loc[k].tier == ZeroD2HTierPlanner::Tier::L2Ram && zp.l2_loc[k].slot == s);
+                CHECK(++seen_l2[k] == 1);
+            }
+        }
+        for (uint32_t k = 0; k < zp.total_keys; ++k) {
+            if (seen_l1[k] == 0) CHECK(zp.l1_slot[k] == SlotLRU::NIL);
+            if (seen_l2[k] == 0) CHECK(zp.l2_loc[k].tier == ZeroD2HTierPlanner::Tier::None);
+        }
+    };
+    zp.resolve_into({0, 1, 2, 3, 4, 5, 6, 7}, zplan);
+    CHECK(zplan.l3_misses == 8 && zplan.h2d.size() == 8 && zplan.gtt_to_ram.empty());
+    verify_zero_d2h();
+    // Repeat => 8 L1 hits, 0 transfers.
+    zp.resolve_into({0, 1, 2, 3, 4, 5, 6, 7}, zplan);
+    CHECK(zplan.l1_hits == 8 && zplan.h2d.empty());
+    verify_zero_d2h();
+    // Evict L1 with 8..15 => 0..7 dropped from L1 cleanly (ZERO GPU D2H).
+    zp.resolve_into({8, 9, 10, 11, 12, 13, 14, 15}, zplan);
+    CHECK(zplan.l3_misses == 8 && zplan.h2d.size() == 8);
+    verify_zero_d2h();
+    // Re-access 8..11 (L1 hits -> promote to SLRU protected) + 12..15 (L1 hits).
+    zp.resolve_into({8, 9, 10, 11, 12, 13, 14, 15}, zplan);
+    CHECK(zplan.l1_hits == 8 && zplan.h2d.empty());
+    verify_zero_d2h();
 }
 
 void test_route_prefetch() {
