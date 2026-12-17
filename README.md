@@ -137,6 +137,23 @@ Measured with `build/rdna-infer` (`temp=1.0`, `--chunk 512`, `ctx=262144`, `vram
 
 Server startup took 5.8-6.0 s, decode ran at 92-103 tok/s up to 104K context with >= 2,623 MiB free VRAM, and zero repetition loops occurred across 127 total turns (fixing the earlier `temp=0.6` thinking-close loops). `low` effort ran 1.4-1.9x faster than `high` on standard coding tasks; use `--effort high` for hard algorithmic tasks.
 
+### Uncapped OpenCode comparison vs `llama.cpp`
+
+Single-run head-to-head on the same repository bug-fix task (fix streaming completion validation in `scripts/phase5.py`, add mocked HTTP regression tests in `tests/test_phase5.py`, and run `unittest`). Both engines ran uncapped (no CPU quota, no Vulkan validation layer) on the same RX 6800 XT with OpenCode 2.5.1, `Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `Q8_0` lookup, 262,144 context, 65,536 max output, and `low` reasoning effort.
+
+| Metric | `rdna-infer` (`--chunk 512`) | `llama.cpp` (Vulkan, `-b 1024 -t 2`) |
+| --- | ---: | ---: |
+| Grader result | Pass (14/14 public, 2/2 hidden) | Pass (14/14 public, 2/2 hidden) |
+| Cold server startup | 6.41 s | 7.02 s |
+| End-to-end wall time | 112.48 s | 157.52 s |
+| Generated tokens / turns | 9,310 tok (11 turns) | 4,629 tok (10 turns) |
+| 10.7K file-read prefill (Turn 1 TTFT) | 8.26 s (1,326 tok/s) | 10.70 s (999 tok/s) |
+| Decode speed (12K-23K ctx) | 101.7-103.6 tok/s | 33.3-33.9 tok/s |
+| Peak GPU junction / CPU `Tctl` | 81 C / 54.2 C | 84 C / 69.6 C |
+| Minimum free VRAM | 2,690 MiB | 2,186 MiB |
+
+Both engines solved the bug and wrote regression tests that fail on the unpatched code. Unlike the 3-process medians in the Phase 3 table above, this is a single agent run on one task; `llama.cpp` used its tuned `-ncmoe 12 -t 2` 262K preset (offloading 12 MoE layers to CPU).
+
 The Phase 3 probe benchmarks still use `vk_slice`.
 
 ```sh
