@@ -48,6 +48,25 @@ ivec4 unpack16(uint q, uint group, out uint level, out uint negative) {
     uint g = group/2, side = group%2;
     uint codes, signs = 0;
     negative = 0;
+    if (op == 14) { // Q6_K
+        uint side = group >> 3u;
+        uint sub = group & 7u;
+        uint qg = sub >> 1u;
+        uint hq = sub & 1u;
+        level = read8(q + 192u + group);
+        uint ql_off = q + 64u * side + 32u * (qg & 1u) + 16u * hq;
+        uint qh_off = q + 128u + 32u * side + 16u * hq;
+        uint ql_sh = 4u * (qg >> 1u);
+        uint qh_sh = 2u * qg;
+        ivec4 result;
+        for (uint j = 0; j < 4; ++j) {
+            uint lo = (read32(ql_off + 4u * j) >> ql_sh) & 0x0f0f0f0fu;
+            uint hi = ((read32(qh_off + 4u * j) >> qh_sh) & 0x03030303u) << 4u;
+            uint qs = lo | hi;
+            result[j] = int(((qs | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+        return result;
+    }
     if (op == 23) { // IQ4_XS
         uint lo = (read8(q + 4 + (g >> 1)) >> (4 * (g & 1))) & 15u;
         uint hi = (read16(q + 2) >> (2 * g)) & 3u;
@@ -287,6 +306,7 @@ void prompt_expert(uint base, uint blocks, uint row, uint list, uint count) {
 #endif
 
 float block_scale(uint q) {
+    if (op == 14) return scale16(q + 208u);
     if (op!=29) return scale16(q);
     uint bits = 0;
     for (uint j=0; j<4; ++j) bits |= (read8(q+49+2*j)>>4) << (4*j);
@@ -407,7 +427,10 @@ void run_row(uint base, uint blocks, uint lane) {
             if (op==29) adjust[t].x = fma(scale*a,float(bias[t]),adjust[t].x);
         }
 #else
-        int mult = op == 23 ? (int(level) - 32) : op == 12 ? int(level) : int(2*level+1);
+        int mult = op == 14 ? bitfieldExtract(int(level), 0, 8)
+                 : op == 23 ? (int(level) - 32)
+                 : op == 12 ? int(level)
+                            : int(2*level+1);
         for (uint t=0; t<batch; ++t) if (used(t)) {
             uint x = sources[t]+65*b;
             ivec4 part, bias;
@@ -439,7 +462,7 @@ void run_row(uint base, uint blocks, uint lane) {
         if (op == 29) result += 0.125*fold(adjust[t]);
         else if (op == 12) result += fold(adjust[t]);
         else if (op == 18) result *= 0.25;
-        else if (op != 21 && op != 23) result *= 0.125;
+        else if (op != 14 && op != 21 && op != 23) result *= 0.125;
         if (lane%16 == 0) v[outputs[t]] = result;
 #endif
     }

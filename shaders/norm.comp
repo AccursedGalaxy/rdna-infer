@@ -74,6 +74,7 @@ void main() {
         if (op == 1) a *= uintBitsToFloat(0x3db504f3u);
         else a *= uintBitsToFloat(w[p.y/4 + row*p.c + j]);
         if (op == 2) a *= sigmoid(v[p.z+row*width+j]);
+        else if (op == 7) a *= silu(v[p.z+row*width+j]);
         v[p.dst+row*width+j] = a;
     }
 }

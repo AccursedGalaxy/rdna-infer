@@ -3,6 +3,7 @@
 #include "diff.hpp"
 #include <charconv>
 #include <fcntl.h>
+#include <optional>
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -80,29 +81,34 @@ struct PromptSlab {
 };
 
 struct PromptInputs {
-    PromptSlab lookup, embedding;
+    std::optional<PromptSlab> lookup;
+    PromptSlab embedding;
     std::array<std::vector<uint8_t>,2> staging;
-    PromptInputs(const fs::path& root, u32 chunk)
-        : lookup(root/"lookup.slab"), embedding(root/"embedding.slab") {
-        for (auto& buffer : staging) buffer.resize(chunk*(2176+4096));
+    PromptInputs(const fs::path& root, u32 chunk, bool has_lookup = true)
+        : embedding(root/"embedding.slab") {
+        if (has_lookup) lookup.emplace(root/"lookup.slab");
+        for (auto& buffer : staging) buffer.resize(chunk*(4096 + (has_lookup ? 2176 : 0)));
     }
 
     void gather(const Lookup& heads, const std::vector<u32>& ids, u32 first, u32 end, u32 slot) {
         std::vector<PromptSlab::Request> rows, tokens;
-        rows.reserve(16*(end-first));
+        const u32 lookup_bytes = lookup ? (end-first)*2176 : 0;
+        if (lookup) rows.reserve(16*(end-first));
         tokens.reserve(end-first);
         for (u32 i=first; i<end; ++i) {
-            heads.rows(ids,i,[&](u32 h, uint64_t row) {
-                rows.push_back({row,(i-first)*2176+h*136});
-            });
-            tokens.push_back({ids[i],(end-first)*2176+(i-first)*4096});
+            if (lookup) {
+                heads.rows(ids,i,[&](u32 h, uint64_t row) {
+                    rows.push_back({row,(i-first)*2176+h*136});
+                });
+            }
+            tokens.push_back({ids[i],lookup_bytes+(i-first)*4096});
         }
         // Queue both files before touching a potentially cold mapped page.
         embedding.prefetch<4096>(tokens);
-        lookup.prefetch<136>(rows);
+        if (lookup) lookup->prefetch<136>(rows);
         auto* out = staging[slot].data();
         embedding.scatter<4096>(out,tokens);
-        lookup.scatter<136>(out,rows);
+        if (lookup) lookup->scatter<136>(out,rows);
     }
 };
 

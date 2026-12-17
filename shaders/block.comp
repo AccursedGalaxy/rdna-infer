@@ -57,8 +57,9 @@ void main() {
     uint off = tokenIndex*tokenStride;
     p.dst += off;
     p.x += op==6 ? tokenIndex*2176 : op==18 ? tokenIndex*4096 : off;
-    if (op==1 || op==7 || op==8 || op==9 || op==10 || op==12 || op==16) p.y += off;
+    if (op==1 || op==7 || op==8 || op==9 || op==10 || op==12 || op==16 || op==20) p.y += off;
     if (op==9 || op==12) p.z += off;
+    if (op==4 && mode==1) p.a += off;
     if (op==12) {
         p.a += off; p.b += off; p.c += off; p.d += off;
         p.e += off; p.f += off; p.g += off;
@@ -102,8 +103,8 @@ void main() {
     } else if (op == 4) {
         if (i < 32) outval = sigmoid(v[p.x+i]);
         else {
-            float a = v[p.x+i] + weight(p.y,i-32);
-            outval = softplus(a) * weight(p.z,i-32);
+            float a = (mode == 1 ? v[p.a + (i - 32)] : v[p.x + i]) + weight(p.y, i - 32);
+            outval = softplus(a) * weight(p.z, i - 32);
         }
     } else if (op == 5) { // eight columns per wave, 16 rows per lane
         uint col = 8*row + lane/8;
@@ -225,13 +226,21 @@ void main() {
             v[p.b+i] = result;
         }
 #endif
-        for (uint j=0; j<4; ++j) {
-            uint at = 2048*j+i;
-            float value = fma(result,2.0*sigmoid(v[p.e+j]),v[p.d+at]);
-            v[p.c+at] = value;
+        if (mode == 2) {
+            float value = result + v[p.d+i];
+            v[p.c+i] = value;
 #ifdef PREFILL
             if (isnan(value) || isinf(value)) atomicAdd(counters[p.h],1);
 #endif
+        } else {
+            for (uint j=0; j<4; ++j) {
+                uint at = 2048*j+i;
+                float value = fma(result,2.0*sigmoid(v[p.e+j]),v[p.d+at]);
+                v[p.c+at] = value;
+#ifdef PREFILL
+                if (isnan(value) || isinf(value)) atomicAdd(counters[p.h],1);
+#endif
+            }
         }
         return;
     } else if (op == 17) {
@@ -255,6 +264,8 @@ void main() {
             v[p.dst+3*row+2] = uintBitsToFloat(invalid);
         }
         return;
+    } else if (op == 20) {
+        outval = v[p.x + i] + v[p.y + i];
     } else if (op == 16) {
         precise float sum = 0;
         for (uint j=i; j<8192; j+=2048)

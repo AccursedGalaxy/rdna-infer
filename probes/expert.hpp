@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 using u32 = uint32_t;
@@ -19,10 +20,7 @@ constexpr u32 slot_size = 330 * 4096;
 using Output = std::array<float, output_size>;
 
 inline void require(bool ok, const char* message) {
-    if (!ok) {
-        std::fprintf(stderr, "%s\n", message);
-        std::exit(1);
-    }
+    if (!ok) throw std::runtime_error(message);
 }
 
 inline void read_file(const std::filesystem::path& path, void* dst, size_t size) {

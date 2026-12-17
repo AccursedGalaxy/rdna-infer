@@ -39,6 +39,7 @@ float scale16(uint offset) {
 }
 
 float block_scale(uint q) {
+    if (op == 14u) return scale16(q + 208u);
     if (op != 29u) return scale16(q);
     uint bits = 0u;
     [[unroll]] for (uint j = 0u; j < 4u; ++j)
@@ -65,6 +66,25 @@ ivec4 unpack16_folded(uint q, uint group, out uint level, out uint mn) {
     uint g = group >> 1, side = group & 1u;
     uint codes, signs = 0u, negative = 0u;
     mn = 0u;
+    if (op == 14u) {
+        uint side = group >> 3u;
+        uint sub = group & 7u;
+        uint qg = sub >> 1u;
+        uint hq = sub & 1u;
+        level = read8(q + 192u + group);
+        uint ql_off = q + 64u * side + 32u * (qg & 1u) + 16u * hq;
+        uint qh_off = q + 128u + 32u * side + 16u * hq;
+        uint ql_sh = 4u * (qg >> 1u);
+        uint qh_sh = 2u * qg;
+        ivec4 result;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint lo = (read32(ql_off + 4u * j) >> ql_sh) & 0x0f0f0f0fu;
+            uint hi = ((read32(qh_off + 4u * j) >> qh_sh) & 0x03030303u) << 4u;
+            uint qs = lo | hi;
+            result[j] = int(((qs | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+        return result;
+    }
     if (op == 23u) {
         uint lo = (read8(q + 4u + (g >> 1u)) >> (4u * (g & 1u))) & 15u;
         uint hi = (read16(q + 2u) >> (2u * g)) & 3u;
@@ -144,7 +164,7 @@ ivec4 unpack16_folded(uint q, uint group, out uint level, out uint mn) {
 }
 
 float fmt_scale() {
-    if (op == 21u || op == 23u || op == 12u) return 1.0;
+    if (op == 14u || op == 21u || op == 23u || op == 12u) return 1.0;
     if (op == 18u) return 0.25;
     return 0.125;
 }
@@ -238,8 +258,14 @@ void main() {
                     uint level0, level1, mn0, mn1;
                     ivec4 q_own0 = unpack16_folded(qb0, g_own, level0, mn0);
                     ivec4 q_own1 = unpack16_folded(qb1, g_own, level1, mn1);
-                    float sc_own0 = d0 * (op == 23u ? float(int(level0) - 32) : op == 12u ? float(level0) : float(2u * level0 + 1u));
-                    float sc_own1 = d1 * (op == 23u ? float(int(level1) - 32) : op == 12u ? float(level1) : float(2u * level1 + 1u));
+                    float sc_own0 = d0 * (op == 14u ? float(bitfieldExtract(int(level0), 0, 8))
+                                        : op == 23u ? float(int(level0) - 32)
+                                        : op == 12u ? float(level0)
+                                                    : float(2u * level0 + 1u));
+                    float sc_own1 = d1 * (op == 14u ? float(bitfieldExtract(int(level1), 0, 8))
+                                        : op == 23u ? float(int(level1) - 32)
+                                        : op == 12u ? float(level1)
+                                                    : float(2u * level1 + 1u));
                     float mb_own0 = op == 12u ? -dm0 * float(mn0) : 0.0;
                     float mb_own1 = op == 12u ? -dm1 * float(mn1) : 0.0;
 

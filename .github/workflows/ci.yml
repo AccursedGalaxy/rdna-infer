@@ -1,0 +1,29 @@
+name: CPU CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan headers and shader tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libvulkan-dev glslc spirv-tools python3
+
+      - name: Configure and build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target rdna-infer test_phase4_cpu -j 2
+
+      - name: Run C++ CPU tests
+        run: ./build/test_phase4_cpu
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -p "test_*.py"

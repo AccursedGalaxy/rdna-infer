@@ -1009,6 +1009,28 @@ void test_server_limits(const Tokenizer &t) {
         CHECK(msg.at("content").get<std::string>().empty());
         CHECK(msg.at("reasoning_content").get<std::string>().size() >= 60);
     }
+    // Verify non-loopback requires api_key and bearer auth enforces token.
+    {
+        ServerConfig bad_cfg;
+        bad_cfg.host = "0.0.0.0";
+        bad_cfg.port = 0;
+        bool threw = false;
+        try {
+            PrefixCache c(0);
+            Server s(e, t, c, bad_cfg);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        ServerConfig auth_cfg;
+        auth_cfg.port = 0;
+        auth_cfg.api_key = "secret-token";
+        Loopback service(e, t, auth_cfg);
+        CHECK(!service.http("GET /health HTTP/1.1\r\n\r\n", 401).empty());
+        CHECK(!service.http("GET /health HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n", 401).empty());
+        CHECK(!service.http("GET /health HTTP/1.1\r\nAuthorization: Bearer secret-token\r\n\r\n", 200).empty());
+    }
 }
 
 void test_reference(const fs::path &directory, const fs::path &prompt) {

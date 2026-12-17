@@ -76,6 +76,10 @@ Options parse(int argc, char **argv) {
                 o.server.host = next();
             else if (arg == "--port")
                 o.server.port = number<uint16_t>(next());
+            else if (arg == "--api-key")
+                o.server.api_key = next();
+            else if (arg == "--cors-origin")
+                o.server.cors_origin = next();
             else if (arg == "--prefix-cache-mb")
                 o.prefix_cache_mb = number<uint32_t>(next());
             else if (arg == "--temp")
@@ -335,7 +339,9 @@ void generate(Engine &engine, const Options &o) {
             std::vector<ChatMessage> messages;
             if (ids.empty() && !o.system.empty()) messages.push_back({"system", o.system});
             messages.push_back({"user", *prompt});
-            auto turn = tokenize_chat(tokenizer, messages, {}, o.chat);
+            auto chat = o.chat;
+            if (!m.chat_format.empty()) chat.format = m.chat_format;
+            auto turn = tokenize_chat(tokenizer, messages, {}, chat);
             if (ids.empty())
                 ids = std::move(turn);
             else {
@@ -381,9 +387,10 @@ int main(int argc, char **argv) {
                          "  [--min-p F] [--repeat-penalty F] [--seed N] [--ctx N] [--chunk N]\n"
                          "  [--vram-reserve-mb N] [--reasoning-effort off|low|high|xhigh]\n"
                          "  [--no-think] [--raw] [--stats] [--validate] [--stable-prefill|--legacy-prefill]\n"
-                         "       rdna-infer serve <model-dir> [--host HOST] [--port PORT] [--ctx N] [--chunk N]\n"
-                         "  [--vram-reserve-mb N] [--prefix-cache-mb N] [--reasoning-effort off|low|high|xhigh]\n"
-                         "  [--no-think] [--validate] [--stable-prefill|--legacy-prefill]\n"
+                         "       rdna-infer serve <model-dir> [--host HOST] [--port PORT] [--api-key KEY]\n"
+                         "  [--cors-origin ORIGIN] [--ctx N] [--chunk N] [--vram-reserve-mb N]\n"
+                         "  [--prefix-cache-mb N] [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+                         "  [--validate] [--stable-prefill|--legacy-prefill]\n"
                          "  Stable prefill defaults to chunk 512. Legacy prefill uses chunk 256 for replay.\n";
             return argc > 1 && std::string_view(argv[argc - 1]) == "--help" ? 0 : 2;
         }

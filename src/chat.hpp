@@ -27,6 +27,7 @@ struct ChatRequest {
     std::optional<std::string> reasoning_effort{};
     bool preserve_thinking = true;
     std::optional<bool> enable_thinking{};
+    std::string format = "qwen4";
     std::string effort() const;
 };
 

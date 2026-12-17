@@ -35,11 +35,29 @@ struct BadRequest {
 
 constexpr size_t max_body = 16 << 20;
 constexpr size_t max_headers = 64 << 10;
-constexpr std::string_view cors =
-    "Access-Control-Allow-Origin: *\r\n"
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-    "Access-Control-Allow-Headers: Authorization, Content-Type, Accept, *\r\n"
-    "Connection: close\r\n";
+
+bool is_loopback(std::string_view host) {
+    return host == "127.0.0.1" || host == "localhost" || host == "::1";
+}
+
+bool constant_time_equal(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+std::string cors_headers(std::string_view origin) {
+    std::string out;
+    if (!origin.empty()) {
+        out += "Access-Control-Allow-Origin: ";
+        out += origin;
+        out += "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+               "Access-Control-Allow-Headers: Authorization, Content-Type, Accept\r\n";
+    }
+    out += "Connection: close\r\n";
+    return out;
+}
 
 std::string lower(std::string text) {
     for (auto &c : text)
@@ -57,12 +75,13 @@ size_t body_size(std::string_view text, int base) {
 }
 
 struct Request {
-    std::string method, path, body;
+    std::string method, path, body, authorization;
 };
 
 class Connection {
     int fd_;
     const std::atomic<bool> &stopping_;
+    std::string headers_;
     char buffer_[16384];
     std::string_view input_;
 
@@ -117,7 +136,8 @@ class Connection {
 
 public:
     bool streaming = false;
-    Connection(int fd, const std::atomic<bool> &stopping) : fd_(fd), stopping_(stopping) {}
+    Connection(int fd, const std::atomic<bool> &stopping, std::string headers)
+        : fd_(fd), stopping_(stopping), headers_(std::move(headers)) {}
 
     void check() const {
         pollfd p{fd_, POLLRDHUP, 0};
@@ -166,6 +186,8 @@ public:
             } else if (name == "transfer-encoding") {
                 if (length || chunked || lower(value) != "chunked") throw BadRequest{"Invalid transfer encoding"};
                 chunked = true;
+            } else if (name == "authorization") {
+                req.authorization = value;
             } else if (name == "expect") {
                 if (lower(value) != "100-continue") throw BadRequest{"Invalid expectation", "417 Expectation Failed"};
                 expect = true;
@@ -192,14 +214,14 @@ public:
 
     void reply(const char *status, const Value &value) const {
         auto body = value.dump();
-        send_all(std::string("HTTP/1.1 ") + status + "\r\n" + std::string(cors) +
+        send_all(std::string("HTTP/1.1 ") + status + "\r\n" + headers_ +
                  "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
                  "\r\n\r\n" + body);
     }
 
     void begin_stream() {
         streaming = true;
-        send_all("HTTP/1.1 200 OK\r\n" + std::string(cors) +
+        send_all("HTTP/1.1 200 OK\r\n" + headers_ +
                  "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n");
     }
 
@@ -293,11 +315,12 @@ struct Completion {
 };
 
 Completion parse_completion(std::string_view body, const ServerConfig &config, const Tokenizer &tokenizer,
-                            uint32_t context) {
+                            uint32_t context, std::string_view chat_format) {
     try {
         auto v = json::parse(body);
         Completion r;
         r.chat = thinking(v, config, r.alias);
+        if (!chat_format.empty()) r.chat.format = std::string(chat_format);
         if (auto p = field(v, "stream")) r.stream = p->get<bool>();
         if (auto opts = field(v, "stream_options")) {
             if (!opts->is<Object>()) throw BadRequest{"Invalid stream_options"};
@@ -541,6 +564,9 @@ void error_response(const Connection &conn, const char *status, const std::strin
 Server::Server(Engine &engine, const Tokenizer &tokenizer, PrefixCache &cache, ServerConfig config)
     : engine_(engine), tokenizer_(tokenizer), cache_(cache), config_(std::move(config)) {
     ChatRequest{config_.default_reasoning_effort}.effort();
+    if (!is_loopback(config_.host) && config_.api_key.empty())
+        throw std::invalid_argument("Non-loopback --host requires --api-key");
+    if (config_.cors_origin.empty() && is_loopback(config_.host)) config_.cors_origin = "*";
     addrinfo hints{}, *list = nullptr;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -609,12 +635,18 @@ void Server::run() {
 }
 
 void Server::handle(int fd) {
-    Connection conn(fd, stopping_);
+    auto hdrs = cors_headers(config_.cors_origin);
+    Connection conn(fd, stopping_, hdrs);
     try {
         auto req = conn.read();
         if (req.method == "OPTIONS") {
-            conn.send_all("HTTP/1.1 204 No Content\r\n" + std::string(cors) + "\r\n");
+            conn.send_all("HTTP/1.1 204 No Content\r\n" + hdrs + "\r\n");
             return;
+        }
+        if (!config_.api_key.empty()) {
+            const std::string expected = "Bearer " + config_.api_key;
+            if (!constant_time_equal(req.authorization, expected))
+                throw BadRequest{"Unauthorized", "401 Unauthorized"};
         }
         const auto &m = engine_.manifest();
         auto context = engine_.max_context();
@@ -639,7 +671,7 @@ void Server::handle(int fd) {
         if (req.method != "POST" || req.path != "/v1/chat/completions")
             throw BadRequest{"Unknown endpoint", "404 Not Found"};
 
-        auto r = parse_completion(req.body, config_, tokenizer_, context);
+        auto r = parse_completion(req.body, config_, tokenizer_, context, m.chat_format);
         std::lock_guard lock(owner_);
         if (stopping_) return;
         // The template normalizes whitespace and rewrites JSON tool calls as XML.

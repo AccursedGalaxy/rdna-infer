@@ -17,9 +17,24 @@
 namespace rdna {
 namespace {
 
-constexpr u32 vocab = 248320, layers = 40, cpu_layers = 12, max_expert_stride = 512 * 4096;
+constexpr u32 cpu_layers = 12, max_expert_stride = 512 * 4096;
 constexpr u32 gather_stride = 2 * (8 * 12 + 128), prefill_stride = 256u << 10;
-constexpr u32 output_bytes = 417177600;
+
+u32 param_u32(const json::Value &params, std::string_view key, u32 fallback) {
+    if (auto *v = params.find(key)) {
+        auto n = v->get<int64_t>();
+        if (n < 0 || !std::in_range<u32>(n)) throw std::invalid_argument("Invalid arch parameter");
+        return u32(n);
+    }
+    return fallback;
+}
+
+u32 decode_layer_count(const ModelManifest &m) {
+    const u32 blocks = param_u32(m.arch_params, "block_count", 40);
+    const u32 nextn = param_u32(m.arch_params, "nextn_predict_layers", 0);
+    if (blocks <= nextn || blocks - nextn > 42) throw std::invalid_argument("Unsupported layer count");
+    return blocks - nextn;
+}
 using expert_cache::link_stride;
 constexpr auto coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 constexpr auto host = coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -63,7 +78,9 @@ void load_slab(const fs::path &path, void *dst, size_t bytes, u32 rate) {
 
 struct VkEngine::Impl : Compute {
     ModelManifest model;
-    const u32 limit, depth, width, dense_size;
+    const u32 vocab, layers, full_attn_interval, attn_layers;
+    const bool is_qwen35, has_ple, has_hc, has_sparse_attn;
+    const u32 limit, depth, width, dense_size, output_bytes;
     const uint64_t reserve;
     const bool stable_prefill;
     EngineStats counters;
@@ -77,7 +94,7 @@ struct VkEngine::Impl : Compute {
     std::map<std::tuple<std::string, u32, u32, u32, u32>, VkPipeline> kernels;
     std::vector<Buffer> banks;
     Buffer dummy_bank{};
-    bool layer_pinned[layers]{};
+    std::vector<bool> layer_pinned;
     ExpertPool cache{};
     Buffer history{}, readback{};
     float *data{}, *logits{};
@@ -91,9 +108,10 @@ struct VkEngine::Impl : Compute {
     u32 layer = 0, cursor = 0, batch = 1, winner = 0;
     bool prompt = false, sparse = false, decoding = false, have_logits = false;
     u32 iq4_pairs, table, links, counts, position, group_at;
-    u32 ple_history, gather_at, tiles_at, initial, scratch, logits_at, winner_at, decode_winner, prompt_depth;
-    u32 strides[layers]{}, layer_slots[layers]{}, layer_page[layers]{};
-    u32 recurrent[layers]{}, history_at[layers]{}, pools[layers]{}, raw_keys[layers]{};
+    u32 ple_history, state_end, gather_at, tiles_at, initial, scratch, logits_at, winner_at, decode_winner,
+        prompt_depth;
+    std::vector<u32> strides, layer_slots, layer_page;
+    std::vector<u32> recurrent, history_at, pools, raw_keys;
     u32 kv_mirror = 0, mirror_depth = 0;
     u32 packed_input = 0, packed_width = 0, packed_at = 0;
     bool mirror_valid = false;
@@ -102,7 +120,8 @@ struct VkEngine::Impl : Compute {
     fs::path drm;
 
     u32 ring_size() const { return (width + 6) & ~3u; }
-    u32 output_offset() const { return dense_size + width * (4096 + 2176); }
+    u32 output_offset() const { return dense_size + width * (4096 + (has_ple ? 2176 : 0)); }
+    bool is_full_attn(u32 l) const { return (l + 1) % full_attn_interval == 0; }
 
     void *map(Buffer buf) {
         void *p;
@@ -117,11 +136,10 @@ struct VkEngine::Impl : Compute {
         return at;
     }
 
-    std::string name(const std::string &key) const {
-        return layer == layers ? key : "blk." + std::to_string(layer) + "." + key;
-    }
+    std::string blk(const std::string &key) const { return "blk." + std::to_string(layer) + "." + key; }
 
-    u32 weight(const std::string &key) const { return index.at(name(key)).offset; }
+    u32 weight(const std::string &key) const { return index.at(blk(key)).offset; }
+    u32 global_weight(const std::string &key) const { return index.at(key).offset; }
 
     void find_heap() {
         VkPhysicalDeviceMemoryProperties mem{};
@@ -178,7 +196,7 @@ struct VkEngine::Impl : Compute {
     void init_cache(uint64_t max_range, const fs::path &root, u32 rate) {
         // Leave another 192 MiB for pipelines and changes in desktop use.
         const uint64_t budget = std::min(max_range, remaining(free_vram(), reserve + (192ull << 20)) / 8);
-        const u32 max_stride = std::max(slot_size, *std::max_element(strides, strides + layers));
+        const u32 max_stride = std::max(slot_size, *std::max_element(strides.begin(), strides.end()));
         uint64_t pinned_bytes = 0, unpinned_row = 0;
         u32 unpinned_count = 0;
         for (u32 l = 0; l < layers; ++l) {
@@ -254,10 +272,10 @@ struct VkEngine::Impl : Compute {
     // page offsets in the same eight buffers across both directions.
     void switch_cache(bool decode) {
         if (decoding == decode) return;
-        std::array<u32, layers * 256> tags;
-        std::array<u32, layers * link_stride> nodes{};
-        std::memcpy(tags.data(), data + table, sizeof tags);
-        if (!decode) std::memcpy(nodes.data(), data + links, sizeof nodes);
+        std::vector<u32> tags(layers * 256);
+        std::vector<u32> nodes(layers * link_stride, 0);
+        std::memcpy(tags.data(), data + table, tags.size() * sizeof(u32));
+        if (!decode) std::memcpy(nodes.data(), data + links, nodes.size() * sizeof(u32));
         for (u32 l = 0; l < layers; ++l) {
             auto *t = tags.data() + 256 * l;
             auto *list = nodes.data() + link_stride * l;
@@ -267,16 +285,22 @@ struct VkEngine::Impl : Compute {
             else
                 expert_cache::to_tags(t, list, n);
         }
-        std::memcpy(data + table, tags.data(), sizeof tags);
-        if (decode) std::memcpy(data + links, nodes.data(), sizeof nodes);
+        std::memcpy(data + table, tags.data(), tags.size() * sizeof(u32));
+        if (decode) std::memcpy(data + links, nodes.data(), nodes.size() * sizeof(u32));
         decoding = decode;
     }
 
     Impl(const ModelManifest &m, const EngineConfig &cfg)
-        : Compute(!cfg.validation, true, true), model(m), limit(cfg.max_context), depth((limit + 7) & ~7u),
+        : Compute(!cfg.validation, true, true), model(m), vocab(m.vocab_size), layers(decode_layer_count(m)),
+          full_attn_interval(param_u32(m.arch_params, "full_attention_interval", 4)),
+          attn_layers(layers / full_attn_interval), is_qwen35(m.arch == "qwen35moe"), has_ple(!is_qwen35),
+          has_hc(!is_qwen35), has_sparse_attn(!is_qwen35), limit(cfg.max_context), depth((limit + 7) & ~7u),
           width(cfg.prefill_chunk), dense_size(fs::file_size(cfg.model_dir / "dense.slab")),
+          output_bytes(fs::file_size(cfg.model_dir / "output.slab")),
           reserve(uint64_t(cfg.vram_reserve_mb) << 20), stable_prefill(cfg.stable_prefill),
-          inputs(cfg.model_dir, width) {}
+          inputs(cfg.model_dir, width, has_ple), layer_pinned(layers, false), strides(layers, 0),
+          layer_slots(layers, 0), layer_page(layers, 0), recurrent(layers, 0), history_at(layers, 0),
+          pools(layers, 0), raw_keys(layers, 0) {}
 
     void init(const fs::path &root) {
         find_heap();
@@ -287,12 +311,13 @@ struct VkEngine::Impl : Compute {
         const auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | coherent;
         const auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         const uint64_t weight_bytes = uint64_t(output_offset()) + output_bytes;
-        const uint64_t kv_bytes = (uint64_t(depth) * 1088 * 10 + 4095) & ~4095ull;
-        const uint64_t vector_bytes = (72ull << 20) + (depth / 4) * 10 * 128 * 4 + depth * gather_stride * 4 +
+        const uint64_t kv_bytes = (uint64_t(depth) * 1088 * attn_layers + 4095) & ~4095ull;
+        const uint64_t vector_bytes = (72ull << 20) + (has_sparse_attn ? (depth / 4) * attn_layers * 128 * 4 : 0) +
+                                      depth * gather_stride * 4 +
                                       std::max(64u << 20, ((width + 3) & ~3u) * prefill_stride * 4);
         require(weight_bytes <= max_range && kv_bytes <= max_range && vector_bytes <= max_range,
                 "Context or model exceeds storage buffer range");
-        require(inputs.embedding.bytes == 4096ull * vocab, "Invalid embedding size");
+        require(inputs.embedding.bytes >= 4096ull * vocab, "Invalid embedding size");
         if (dense_size != fs::file_size(root / "dense.slab") || output_offset() < dense_size)
             throw std::invalid_argument("Dense slab exceeds 32-bit weight addressing");
         if (free_vram() < reserve + weight_bytes + vector_bytes)
@@ -327,15 +352,17 @@ struct VkEngine::Impl : Compute {
                     "Duplicate tensor");
         }
         require(manifest.eof() && !index.empty(), "Missing slab index");
-        auto params = [&](const char *key, auto &values) {
-            auto t = index.at(key);
-            require(t.size >= sizeof values && t.offset + sizeof values <= dense_size,
-                    "Missing lookup parameter");
-            std::memcpy(values.data(), dense + t.offset, sizeof values);
-        };
-        params("layer_multipliers", heads.multipliers);
-        params("head_vocab_sizes", heads.head_sizes);
-        params("head_offsets", heads.head_offsets);
+        if (has_ple) {
+            auto params = [&](const char *key, auto &values) {
+                auto t = index.at(key);
+                require(t.size >= sizeof values && t.offset + sizeof values <= dense_size,
+                        "Missing lookup parameter");
+                std::memcpy(values.data(), dense + t.offset, sizeof values);
+            };
+            params("layer_multipliers", heads.multipliers);
+            params("head_vocab_sizes", heads.head_sizes);
+            params("head_offsets", heads.head_offsets);
+        }
         uint64_t gtt_budget = UINT64_MAX;
         if (!drm.empty()) {
             uint64_t gtt_total = 0, gtt_used = 0;
@@ -347,7 +374,7 @@ struct VkEngine::Impl : Compute {
         for (layer = 0; layer < layers; ++layer) {
             auto path = root / ("bank" + std::to_string(layer) + ".slab");
             size_t length = fs::file_size(path);
-            require(length == index.at(name("ffn_gate_exps.weight")).stride * 256 && length &&
+            require(length == index.at(blk("ffn_gate_exps.weight")).stride * 256 && length &&
                         length % (256 * 4096) == 0 && length <= max_range,
                     "Invalid expert bank");
             strides[layer] = length / 256;
@@ -368,25 +395,29 @@ struct VkEngine::Impl : Compute {
         group_at = alloc(9 + 512 + 3 * 256 + 8 * width);
         // Keep the large checkpoint upload page-aligned across prompt widths.
         alloc((-cursor) & 1023u);
-        ple_history = alloc(9 * 8192);
+        ple_history = has_ple ? alloc(9 * 8192) : cursor;
         for (u32 l = 0; l < layers; ++l)
-            if (l % 4 != 3) {
+            if (!is_full_attn(l)) {
                 history_at[l] = alloc(3 * 8192);
                 recurrent[l] = alloc(32 * 128 * 128);
             }
-        for (u32 l = 3; l < layers; l += 4) {
-            pools[l] = alloc(depth / 4 * 128);
-            raw_keys[l] = alloc((ring_size() + 3) * 128);
+        state_end = cursor;
+        if (has_sparse_attn) {
+            for (u32 l = 0; l < layers; ++l)
+                if (is_full_attn(l)) {
+                    pools[l] = alloc(depth / 4 * 128);
+                    raw_keys[l] = alloc((ring_size() + 3) * 128);
+                }
         }
         gather_at = alloc(depth * gather_stride);
         tiles_at = alloc(65 * 4128);
-        initial = alloc(8192);
+        initial = alloc(has_hc ? 8192 : 2048);
         scratch = cursor;
         require(initial + ((width + 3) & ~3u) * prefill_stride <= vectors.size / 4,
                 "Prefill scratch exceeds buffer");
         // One tile for layer scratch, one for the full-vocabulary head.
         kv_mirror = initial + 2 * prefill_stride;
-        mirror_depth = std::min<uint64_t>(depth, (vectors.size / 4 - kv_mirror) / (40 * 68)) & ~7u;
+        mirror_depth = std::min<uint64_t>(depth, (vectors.size / 4 - kv_mirror) / (4 * attn_layers * 68)) & ~7u;
         VkFenceCreateInfo fi{};
         fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VK_CHECK(vkCreateFence(device, &fi, nullptr, &completed));
@@ -554,8 +585,8 @@ struct VkEngine::Impl : Compute {
     // A one-token suffix must use the same input quantization as a full tile.
     bool use_mmq() const { return prompt && (batch > 1 || (stable_prefill && layer < layers)); }
 
-    u32 matrix(const std::string &key, u32 x, u32 width, u32 rows, bool sync = true) {
-        const auto &t = index.at(name(key + ".weight"));
+    u32 matrix(const std::string &key, u32 x, u32 width, u32 rows, bool sync = true, bool global = false) {
+        const auto &t = index.at(global ? key + ".weight" : blk(key + ".weight"));
         u32 type = t.type;
         u32 block = type == 0    ? 1024
                     : type == 30 ? 512
@@ -674,8 +705,8 @@ struct VkEngine::Impl : Compute {
         u32 gate = matrix(prefix + "up", activated, 256, 8192);
         u32 pack = ffn && !prompt && layer >= cpu_layers ? 1 : 0;
         if (!ffn && !use_mmq()) {
-            auto key = layer % 4 == 3 ? "attn_q.weight" : "attn_qkv_gate.weight";
-            if (index.at(name(key)).type == 13) pack = 2;
+            auto key = is_full_attn(layer) ? "attn_q.weight" : "attn_qkv_gate.weight";
+            if (index.at(blk(key)).type == 13) pack = 2;
         }
         if (pack) alloc((-cursor) & 31u);
         u32 mixed = alloc(pack ? 4096 : 2048);
@@ -684,10 +715,20 @@ struct VkEngine::Impl : Compute {
     }
 
     u32 gdn(u32 x) {
-        u32 ba = matrix("ssm_beta_alpha", x, 2048, 64, false);
-        u32 qkv = matrix("attn_qkv_gate", x, 2048, 12288);
+        u32 qkv, z_gate;
         u32 decay = alloc(64);
-        dispatch("block", 4, {decay, ba, weight("ssm_dt.bias"), weight("ssm_a")}, 1, 0, false);
+        if (is_qwen35) {
+            u32 beta = matrix("ssm_beta", x, 2048, 32, false);
+            u32 alpha = matrix("ssm_alpha", x, 2048, 32, false);
+            qkv = matrix("attn_qkv", x, 2048, 8192, false);
+            z_gate = matrix("attn_gate", x, 2048, 4096);
+            dispatch("block", 4, {decay, beta, weight("ssm_dt.bias"), weight("ssm_a"), alpha}, 1, 1, false);
+        } else {
+            u32 ba = matrix("ssm_beta_alpha", x, 2048, 64, false);
+            qkv = matrix("attn_qkv_gate", x, 2048, 12288);
+            z_gate = qkv + 8192;
+            dispatch("block", 4, {decay, ba, weight("ssm_dt.bias"), weight("ssm_a")}, 1, 0, false);
+        }
         u32 conv, qk;
         u32 coeff = weight("ssm_conv1d.weight");
         const bool wy_transform = prompt && batch > 1 && !stable_prefill;
@@ -714,7 +755,7 @@ struct VkEngine::Impl : Compute {
         } else {
             dispatch("block", 5, {attn, qk, conv + 4096, recurrent[layer], decay}, 512);
         }
-        u32 gated = norm(attn, weight("ssm_norm.weight"), 128, 32, 128, 0, 2, qkv + 8192);
+        u32 gated = norm(attn, weight("ssm_norm.weight"), 128, 32, 128, 0, is_qwen35 ? 7 : 2, z_gate);
         u32 result = matrix("ssm_out", gated, 4096, 2048);
         return result;
     }
@@ -738,8 +779,9 @@ struct VkEngine::Impl : Compute {
     }
 
     u32 qsa(u32 x, bool kv_only = false) {
-        const u32 base = layer / 4 * depth * 1088;
-        auto launch = [&](u32 op, Args args, u32 groups, u32 back = 0, bool sync = true) {
+        const u32 attn_idx = layer / full_attn_interval;
+        const u32 base = attn_idx * depth * 1088;
+        auto launch = [&](u32 op, Args args, u32 groups, u32 back = 0, bool sync = true, u32 extra_mode = 0) {
             args[9] = position;
             args[10] = back;
             args[7] = base;
@@ -748,10 +790,10 @@ struct VkEngine::Impl : Compute {
             bool do_sync = sync && (prompt || op != 3);
             bool mirror = !prompt && mirror_depth && (op == 4 || op == 5);
             if (mirror) {
-                args[3] = kv_mirror + (layer / 4) * 4 * mirror_depth * 68;
+                args[3] = kv_mirror + attn_idx * 4 * mirror_depth * 68;
                 args[4] = mirror_depth;
             }
-            dispatch("qsa", op, args, groups, mirror, do_sync);
+            dispatch("qsa", op, args, groups, u32(mirror) | extra_mode, do_sync);
         };
         auto apply = [&](u32 op, u32 n, u32 src, u32 width, u32 other = 0, bool sync = true) {
             u32 out = alloc(n);
@@ -759,26 +801,29 @@ struct VkEngine::Impl : Compute {
             launch(op, {out, src, other, 0, width, theta}, op == 1 ? n : n / 64, 0, sync);
             return out;
         };
-        u32 iq = kv_only ? 0 : matrix("indexer.q_proj", x, 2048, 512, false);
+        u32 iq = (kv_only || !has_sparse_attn) ? 0 : matrix("indexer.q_proj", x, 2048, 512, false);
         u32 full = kv_only ? 0 : matrix("attn_q", x, 2048, 8192, false);
         u32 k = matrix("attn_k", x, 2048, 512, false);
-        u32 val = matrix("attn_v", x, 2048, 512, false);
-        u32 raw = matrix("indexer.k_proj", x, 2048, 128);
+        u32 val = matrix("attn_v", x, 2048, 512, !has_sparse_attn);
+        u32 raw = has_sparse_attn ? matrix("indexer.k_proj", x, 2048, 128) : 0;
         // The raw-key update also synchronizes the independent head norms.
         u32 q = 0;
         if (!kv_only) {
             q = norm(full, weight("attn_q_norm.weight"), 256, 16, 512, 0, 0, 0, false);
-            iq = norm(iq, weight("indexer.q_norm.weight"), 128, 4, 128, 0, 0, 0, false);
+            if (has_sparse_attn) iq = norm(iq, weight("indexer.q_norm.weight"), 128, 4, 128, 0, 0, 0, false);
         }
-        k = norm(k, weight("attn_k_norm.weight"), 256, 2, 256, 0, 0, 0, false);
-        u32 tail = raw_keys[layer];
-        launch(9, {tail, raw, 2, ring_size(), tail + ring_size() * 128, position + batch - 1}, 2);
+        k = norm(k, weight("attn_k_norm.weight"), 256, 2, 256, 0, 0, 0, !has_sparse_attn);
+        if (has_sparse_attn) {
+            u32 tail = raw_keys[layer];
+            launch(9, {tail, raw, 2, ring_size(), tail + ring_size() * 128, position + batch - 1}, 2);
+        }
         if (!kv_only) {
             q = apply(0, 4096, q, 256, 0, false);
-            iq = apply(0, 512, iq, 128, 0, false);
+            if (has_sparse_attn) iq = apply(0, 512, iq, 128, 0, false);
         }
-        k = apply(0, 512, k, 256, 0, false);
-        {
+        k = apply(0, 512, k, 256, 0, !has_sparse_attn);
+        if (has_sparse_attn) {
+            u32 tail = raw_keys[layer];
             u32 mean = alloc(128);
             launch(8, {mean, tail, 0, ring_size()}, 2);
             u32 normalized = norm(mean, weight("indexer.k_norm.weight"), 128, 1, 128, 0);
@@ -793,39 +838,51 @@ struct VkEngine::Impl : Compute {
             return 0;
         }
         const u32 rows = prompt ? prompt_depth : depth;
-        u32 scores = alloc(rows / 4);
+        u32 selected = 0;
         u32 cells = std::min(depth, 2051u);
-        u32 selected = alloc(cells);
-        if (prompt ? sparse : depth > 2048) {
-            // Only the multi-dispatch radix path can overlap its initialization with scoring.
-            launch(2, {scores, iq, pools[layer], 0x3db504f3u}, (rows / 4 + 15) / 16, 0,
-                   prompt || rows / 4 <= 2048);
-            select_rows(scores, rows / 4, selected);
-        } else
-            launch(3, {selected, scores}, 1, 0, prompt);
+        if (has_sparse_attn) {
+            u32 scores = alloc(rows / 4);
+            selected = alloc(cells);
+            if (prompt ? sparse : depth > 2048) {
+                // Only the multi-dispatch radix path can overlap its initialization with scoring.
+                launch(2, {scores, iq, pools[layer], 0x3db504f3u}, (rows / 4 + 15) / 16, 0,
+                       prompt || rows / 4 <= 2048);
+                select_rows(scores, rows / 4, selected);
+            } else
+                launch(3, {selected, scores}, 1, 0, prompt);
+        }
         q = apply(1, 4096, q, 256, 0, false);
         k = apply(1, 512, k, 256, 0, false);
         val = apply(1, 512, val, 64);
         launch(4, {0, k, val}, 1);
         u32 gathered = gather_at;
+        const u32 dense_flag = has_sparse_attn ? 0u : 16u;
         if (prompt) {
-            // Rebuild this layer's live prefix before consuming the shared expansion.
-            // A singleton only consumes the selected rows, at their original indices.
-            dispatch("qsa", 5, {gathered, selected, 0, 0, 0, 0, 0, base, depth, position + batch - 1},
-                     (batch == 1 ? cells : rows) * 4, batch == 1);
-        } else
+            if (!has_sparse_attn) {
+                dispatch("qsa", 5, {gathered, 0, 0, 0, 0, 0, 0, base, depth, position + batch - 1}, rows * 4,
+                         dense_flag);
+            } else {
+                // Rebuild this layer's live prefix before consuming the shared expansion.
+                // A singleton only consumes the selected rows, at their original indices.
+                dispatch("qsa", 5, {gathered, selected, 0, 0, 0, 0, 0, base, depth, position + batch - 1},
+                         (batch == 1 ? cells : rows) * 4, batch == 1);
+            }
+        } else if (!has_sparse_attn) {
+            launch(5, {gathered, 0}, 2048, 0, true, dense_flag);
+        } else {
             launch(5, {gathered, selected}, cells * 4);
+        }
         u32 out = alloc(4096);
         if (prompt && batch == 1) {
-            launch(10, {tiles_at, q, gathered, 0, 0, 0, selected},
-                   8 * ((std::min(rows, 2048u) + 31) / 32 + 1));
-            launch(11, {out, tiles_at}, 64);
+            u32 tiles = has_sparse_attn ? (std::min(rows, 2048u) + 31) / 32 + 1 : 64u;
+            launch(10, {tiles_at, q, gathered, 0, 0, 0, selected}, 8 * tiles, 0, true, dense_flag);
+            launch(11, {out, tiles_at}, 64, 0, true, dense_flag);
         } else if (prompt) {
-            launch(6, {out, q, gathered, 0, 0, 0, selected}, 8);
+            launch(6, {out, q, gathered, 0, 0, 0, selected}, 8, 0, true, dense_flag);
         } else {
-            launch(10, {tiles_at, q, gathered, 0, 0, 0, selected},
-                   16 * ((std::min(depth, 2048u) + 31) / 32 + 1));
-            launch(11, {out, tiles_at}, 512);
+            u32 tiles = has_sparse_attn ? (std::min(depth, 2048u) + 31) / 32 + 1 : 64u;
+            launch(10, {tiles_at, q, gathered, 0, 0, 0, selected}, 16 * tiles, 0, true, dense_flag);
+            launch(11, {out, tiles_at}, 512, 0, true, dense_flag);
         }
         u32 pre = apply(1, 4096, out, 64);
         u32 gated = apply(7, 4096, pre, 0, full);
@@ -838,8 +895,8 @@ struct VkEngine::Impl : Compute {
             return a.type == type && b.type == type && a.size == size && b.size == next_size &&
                    a.offset + size == b.offset;
         };
-        const auto &router = index.at(name("ffn_gate_inp.weight"));
-        const auto &scalar = index.at(name("ffn_gate_inp_shexp.weight"));
+        const auto &router = index.at(blk("ffn_gate_inp.weight"));
+        const auto &scalar = index.at(blk("ffn_gate_inp_shexp.weight"));
         u32 logits, scale = 0;
         if (!prompt && adjacent(router, scalar, 0, 256 * 8192, 8192)) {
             // The final row is the shared expert's scalar gate.
@@ -866,8 +923,8 @@ struct VkEngine::Impl : Compute {
         args[7] = prompt ? group_at + 9 + 512 : ids + 16;
         args[8] = unit;
         if (!scale) scale = matrix("ffn_gate_inp_shexp", x, 2048, 1, false);
-        const auto &gate = index.at(name("ffn_gate_shexp.weight"));
-        const auto &up = index.at(name("ffn_up_shexp.weight"));
+        const auto &gate = index.at(blk("ffn_gate_shexp.weight"));
+        const auto &up = index.at(blk("ffn_up_shexp.weight"));
         constexpr u32 q8_bytes = 512 * (2048 / 32) * 34;
         u32 hidden;
         if (!prompt && adjacent(gate, up, 8, q8_bytes, q8_bytes)) {
@@ -893,6 +950,7 @@ struct VkEngine::Impl : Compute {
         auto grid = [&](u32 type) {
             switch (type) {
             case 12:
+            case 14:
             case 23:
                 return 0u;
             case 16:
@@ -911,13 +969,13 @@ struct VkEngine::Impl : Compute {
                 throw std::invalid_argument("Unsupported expert type");
             }
         };
-        const auto &tg_check = index.at(name("ffn_gate_exps.weight"));
-        const auto &td_check = index.at(name("ffn_down_exps.weight"));
-        const bool q8_experts = (tg_check.type == 12 || tg_check.type == 23 ||
-                                 td_check.type == 12 || td_check.type == 23);
+        const auto &tg_check = index.at(blk("ffn_gate_exps.weight"));
+        const auto &td_check = index.at(blk("ffn_down_exps.weight"));
+        const bool q8_experts = (tg_check.type == 12 || tg_check.type == 14 || tg_check.type == 23 ||
+                                 td_check.type == 12 || td_check.type == 14 || td_check.type == 23);
         const bool use_fp32_resident = resident && !q8_experts;
         auto expert = [&](std::string plane, u32 src, bool down) {
-            const auto &t = index.at(name("ffn_" + plane + "_exps.weight"));
+            const auto &t = index.at(blk("ffn_" + plane + "_exps.weight"));
             u32 rows = down ? 2048 : 512;
             args[0] = alloc(rows * 8);
             args[1] = src;
@@ -942,8 +1000,8 @@ struct VkEngine::Impl : Compute {
         u32 packed = prepare(x, 2048);
         u32 g, u;
         if (prompt) {
-            const auto &tg = index.at(name("ffn_gate_exps.weight"));
-            const auto &tu = index.at(name("ffn_up_exps.weight"));
+            const auto &tg = index.at(blk("ffn_gate_exps.weight"));
+            const auto &tu = index.at(blk("ffn_up_exps.weight"));
             require(tg.type == tu.type && tg.size == tu.size && tu.offset == tg.offset + tg.size,
                     "Non-contiguous gate/up");
             g = alloc(512 * 8);
@@ -963,16 +1021,21 @@ struct VkEngine::Impl : Compute {
         dispatch("routed", 1, {h, g, u}, 128, (use_fp32_resident && prompt) ? 2 : use_fp32_resident);
         u32 down = expert("down", prepare(h, 4096), true);
         // Each lane replaces its own residual. Intermediate terms are probe-only.
-        dispatch("block", 12, {0, down, ids + 8, 0, shared, 0, initial, residual, scatter, scale, 0, counts + 40},
-                 32, 1);
+        dispatch("block", 12, {0, down, ids + 8, 0, shared, 0, initial, residual, scatter, scale, 0, counts + layers},
+                 32, has_hc ? 1 : 2);
     }
 
     std::pair<u32, u32> head(u32 residual) {
-        std::string prefix = "output_hc_";
-        auto normalized = norm(residual, weight(prefix + "norm.weight"), 2048, 4, 2048, 2048);
-        auto low = matrix(prefix + "down", normalized, 8192, 256);
-        auto gate = matrix(prefix + "up", low, 256, 8192);
-        auto mixed = element(16, 2048, normalized, gate);
+        u32 mixed;
+        if (has_hc) {
+            std::string prefix = "output_hc_";
+            auto normalized = norm(residual, global_weight(prefix + "norm.weight"), 2048, 4, 2048, 2048);
+            auto low = matrix(prefix + "down", normalized, 8192, 256, true, true);
+            auto gate = matrix(prefix + "up", low, 256, 8192, true, true);
+            mixed = element(16, 2048, normalized, gate);
+        } else {
+            mixed = norm(residual, global_weight("output_norm.weight"), 2048, 1, 2048, 0);
+        }
         u32 logits = alloc(vocab);
         dispatch("projection", 0, {logits, mixed, output_offset(), 0, 2048}, vocab, 64);
         auto partial = alloc(3 * 256);
@@ -985,11 +1048,19 @@ struct VkEngine::Impl : Compute {
     void record_decode() {
         for (layer = 0; layer < layers; ++layer) {
             cursor = scratch;
-            u32 residual = layer == 1 ? ple(initial) : initial;
-            auto [x, inject] = mixer(residual);
-            u32 attn = layer % 4 == 3 ? qsa(x) : gdn(x);
-            auto [y, scatter] = mixer(residual, attn, inject);
-            ffn(y, residual, scatter);
+            if (has_hc) {
+                u32 residual = (has_ple && layer == 1) ? ple(initial) : initial;
+                auto [x, inject] = mixer(residual);
+                u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
+                auto [y, scatter] = mixer(residual, attn, inject);
+                ffn(y, residual, scatter);
+            } else {
+                u32 x = norm(initial, weight("attn_norm.weight"), 2048, 1, 2048, 0);
+                u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
+                u32 residual = element(20, 2048, initial, attn);
+                u32 y = norm(residual, weight("post_attention_norm.weight"), 2048, 1, 2048, 0);
+                ffn(y, residual, 0);
+            }
             require(cursor <= kv_mirror, "Decode scratch overlaps KV mirror");
         }
         cursor = scratch;
@@ -1002,34 +1073,54 @@ struct VkEngine::Impl : Compute {
         Pass pass;
         prompt = true;
         // Keep each submission well under GPU TDR while minimizing vkQueueSubmit overhead.
-        const u32 layers_per_submit = count <= 256 ? 40 : count <= 512 ? 20 : 8;
+        const u32 layers_per_submit = count <= 256 ? layers : count <= 512 ? 20 : 8;
         batch = count;
         sparse = select;
-        dispatch("block", 18, {initial, dense_size + width * 2176}, 128);
-        for (layer = 0; layer < 40; ++layer) {
+        dispatch("block", 18, {initial, dense_size + (has_ple ? width * 2176 : 0)}, has_hc ? 128 : 32);
+        for (layer = 0; layer < layers; ++layer) {
             // The final residual write replaces this layer's input in each token slice.
             cursor = scratch;
             packed_input = 0;
-            u32 residual = layer == 1 ? ple(initial) : initial;
-            auto [x, inject] = mixer(residual);
-            // Layer 39 has no recurrent successor. Only the output row needs its FFN.
-            if (layer == 39 && !last) {
-                qsa(x, true);
-                require(cursor - initial <= prefill_stride, "KV exceeds prefill stride");
-                continue;
+            if (has_hc) {
+                u32 residual = (has_ple && layer == 1) ? ple(initial) : initial;
+                auto [x, inject] = mixer(residual);
+                // Final layer has no recurrent successor. Only the output row needs its FFN.
+                if (layer == layers - 1 && !last) {
+                    qsa(x, true);
+                    require(cursor - initial <= prefill_stride, "KV exceeds prefill stride");
+                    continue;
+                }
+                u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
+                if (layer == layers - 1) {
+                    u32 offset = (count - 1) * prefill_stride;
+                    residual += offset;
+                    attn += offset;
+                    inject += offset;
+                    batch = 1;
+                }
+                auto [y, scatter] = mixer(residual, attn, inject);
+                ffn(y, residual, scatter);
+            } else {
+                u32 x = norm(initial, weight("attn_norm.weight"), 2048, 1, 2048, 0);
+                if (layer == layers - 1 && !last) {
+                    qsa(x, true);
+                    require(cursor - initial <= prefill_stride, "KV exceeds prefill stride");
+                    continue;
+                }
+                u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
+                u32 res_in = initial;
+                if (layer == layers - 1) {
+                    u32 offset = (count - 1) * prefill_stride;
+                    res_in += offset;
+                    attn += offset;
+                    batch = 1;
+                }
+                u32 residual = element(20, 2048, res_in, attn);
+                u32 y = norm(residual, weight("post_attention_norm.weight"), 2048, 1, 2048, 0);
+                ffn(y, residual, 0);
             }
-            u32 attn = layer % 4 == 3 ? qsa(x) : gdn(x);
-            if (layer == 39) {
-                u32 offset = (count - 1) * prefill_stride;
-                residual += offset;
-                attn += offset;
-                inject += offset;
-                batch = 1;
-            }
-            auto [y, scatter] = mixer(residual, attn, inject);
-            ffn(y, residual, scatter);
             require(cursor - initial <= prefill_stride, "Layer exceeds prefill stride");
-            if ((layer + 1) % layers_per_submit == 0 && layer != 39) pass.push_back(finish(false));
+            if ((layer + 1) % layers_per_submit == 0 && layer != layers - 1) pass.push_back(finish(false));
         }
         if (last) {
             cursor = scratch;
@@ -1041,8 +1132,8 @@ struct VkEngine::Impl : Compute {
     }
 
     void account(bool prefill, bool output) {
-        u32 stats[layers + 1];
-        std::memcpy(stats, data + counts, sizeof stats);
+        std::vector<u32> stats(layers + 1);
+        std::memcpy(stats.data(), data + counts, stats.size() * sizeof(u32));
         if (prefill && stats[layers]) throw std::runtime_error("Non-finite activation");
         for (u32 l = 0; l < layers; ++l) {
             u32 active = prefill ? stats[l] >> 16 : 8;
@@ -1063,20 +1154,21 @@ struct VkEngine::Impl : Compute {
     void validate(std::span<const u32> ids, u32 start) const {
         if (ids.empty() || ids.size() > limit || start != tokens.size() || start > ids.size() ||
             !std::equal(tokens.begin(), tokens.end(), ids.begin()) ||
-            std::any_of(ids.begin() + start, ids.end(), [](u32 id) { return id >= vocab; }))
+            std::any_of(ids.begin() + start, ids.end(), [&](u32 id) { return id >= vocab; }))
             throw std::invalid_argument("Invalid token prefix, position or context length");
     }
 
     void mirror_history() {
         u32 rows = std::min<u32>(tokens.size(), mirror_depth);
         if (!rows) return;
-        VkBufferCopy planes[40];
-        for (u32 i = 0; i < 40; ++i)
+        const u32 num_planes = 4 * attn_layers;
+        std::vector<VkBufferCopy> planes(num_planes);
+        for (u32 i = 0; i < num_planes; ++i)
             planes[i] = {i * depth * 272ull, 4ull * kv_mirror + i * mirror_depth * 272ull, rows * 272ull};
         auto copy = begin();
         barrier(copy, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-        vkCmdCopyBuffer(copy, history.handle, vectors.handle, 40, planes);
+        vkCmdCopyBuffer(copy, history.handle, vectors.handle, num_planes, planes.data());
         barrier(copy, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         VK_CHECK(vkEndCommandBuffer(copy));
@@ -1096,18 +1188,23 @@ struct VkEngine::Impl : Compute {
         }
         tokens.push_back(ids.back());
         put(position, tokens.size());
-        // Queue the independent n-gram reads before faulting in any one row.
-        uint64_t offsets[16];
-        heads.rows(tokens, tokens.size() - 1, [&](u32 h, uint64_t r) {
-            require(r < inputs.lookup.bytes / 136, "Missing lookup row");
-            offsets[h] = 136 * r;
-            posix_fadvise(inputs.lookup.fd, offsets[h], 136, POSIX_FADV_WILLNEED);
-        });
+        uint64_t offsets[16]{};
+        if (has_ple) {
+            // Queue the independent n-gram reads before faulting in any one row.
+            heads.rows(tokens, tokens.size() - 1, [&](u32 h, uint64_t r) {
+                require(r < inputs.lookup->bytes / 136, "Missing lookup row");
+                offsets[h] = 136 * r;
+                posix_fadvise(inputs.lookup->fd, offsets[h], 136, POSIX_FADV_WILLNEED);
+            });
+        }
         uint16_t row[2048];
         std::memcpy(row, inputs.embedding.data + ids.back() * 4096ull, sizeof row);
-        for (u32 i = 0; i < 8192; ++i) put(initial + i, u32(row[i % 2048]) << 16);
-        for (u32 h = 0; h < 16; ++h)
-            std::memcpy(dense + dense_size + 136 * h, inputs.lookup.data + offsets[h], 136);
+        const u32 init_words = has_hc ? 8192 : 2048;
+        for (u32 i = 0; i < init_words; ++i) put(initial + i, u32(row[i % 2048]) << 16);
+        if (has_ple) {
+            for (u32 h = 0; h < 16; ++h)
+                std::memcpy(dense + dense_size + 136 * h, inputs.lookup->data + offsets[h], 136);
+        }
         submit(decode_cmd);
         account(false, true);
         ++counters.decode_tokens;
@@ -1146,9 +1243,9 @@ struct VkEngine::Impl : Compute {
                 plan.emplace_back(end, &suffix);
                 break;
             }
-            Shape key{end - first, end > 2048, end == total};
+            Shape key{end - first, has_sparse_attn && end > 2048, end == total};
             auto [it, inserted] = passes.try_emplace(key);
-            if (inserted) it->second = record_prefill(end - first, end > 2048, end == total);
+            if (inserted) it->second = record_prefill(end - first, has_sparse_attn && end > 2048, end == total);
             plan.emplace_back(end, &it->second);
             first = end;
         }
@@ -1158,12 +1255,16 @@ struct VkEngine::Impl : Compute {
             u32 first = step ? plan[step - 1].first : prefix;
             u32 slot = step % 2;
             pending[slot].get();
-            put(counts + 39, 0);
-            put(counts + 40, 0);
+            put(counts + layers - 1, 0);
+            put(counts + layers, 0);
             for (u32 i = first; i < end; ++i) put(position + i - first, i + 1);
             auto *src = inputs.staging[slot].data();
-            std::memcpy(dense + dense_size, src, (end - first) * 2176);
-            std::memcpy(dense + dense_size + width * 2176, src + (end - first) * 2176, (end - first) * 4096);
+            if (has_ple) {
+                std::memcpy(dense + dense_size, src, (end - first) * 2176);
+                std::memcpy(dense + dense_size + width * 2176, src + (end - first) * 2176, (end - first) * 4096);
+            } else {
+                std::memcpy(dense + dense_size, src, (end - first) * 4096);
+            }
             if (step + 2 < plan.size()) queue_read(slot, plan[step + 1].first, plan[step + 2].first);
             for (auto buffer : *pass) submit(buffer);
             account(true, end == total);
@@ -1190,10 +1291,13 @@ struct VkEngine::Impl : Compute {
             if (words) ranges.push_back({at * 4ull, offset, words * 4ull});
             offset += words * 4ull;
         };
-        add(ple_history, pools[3] - ple_history);
-        for (u32 l = 3; l < layers; l += 4) {
-            add(pools[l], pos / 4 * 128);
-            add(raw_keys[l] + ((pos & ~3u) % ring_size()) * 128, pos % 4 * 128);
+        add(ple_history, state_end - ple_history);
+        if (has_sparse_attn) {
+            for (u32 l = 0; l < layers; ++l)
+                if (is_full_attn(l)) {
+                    add(pools[l], pos / 4 * 128);
+                    add(raw_keys[l] + ((pos & ~3u) % ring_size()) * 128, pos % 4 * 128);
+                }
         }
         return ranges;
     }
@@ -1201,38 +1305,42 @@ struct VkEngine::Impl : Compute {
     StateSnapshot snapshot() {
         StateSnapshot snap{u32(tokens.size()), tokens, {}};
         auto ranges = state_ranges(snap.pos);
-        const size_t bytes = ranges.back().dstOffset + ranges.back().size;
+        const size_t bytes = ranges.empty() ? 0 : ranges.back().dstOffset + ranges.back().size;
         const size_t plane = size_t(snap.pos) * 272;
-        snap.state.resize(bytes + 40 * plane);
-        auto staging = allocate(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
-        auto copy = begin();
-        barrier(copy, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        vkCmdCopyBuffer(copy, vectors.handle, staging.handle, ranges.size(), ranges.data());
-        barrier(copy, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-        VK_CHECK(vkEndCommandBuffer(copy));
-        submit(copy);
-        vkFreeCommandBuffers(device, pool, 1, &copy);
-        std::memcpy(snap.state.data(), map(staging), bytes);
-        vkUnmapMemory(device, staging.memory);
-        release(staging);
-        for (u32 i = 0; i < 40; ++i)
+        const u32 num_planes = 4 * attn_layers;
+        snap.state.resize(bytes + num_planes * plane);
+        if (bytes) {
+            auto staging = allocate(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
+            auto copy = begin();
+            barrier(copy, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            vkCmdCopyBuffer(copy, vectors.handle, staging.handle, ranges.size(), ranges.data());
+            barrier(copy, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+            VK_CHECK(vkEndCommandBuffer(copy));
+            submit(copy);
+            vkFreeCommandBuffers(device, pool, 1, &copy);
+            std::memcpy(snap.state.data(), map(staging), bytes);
+            vkUnmapMemory(device, staging.memory);
+            release(staging);
+        }
+        for (u32 i = 0; i < num_planes; ++i)
             std::memcpy(snap.state.data() + bytes + i * plane, kv + i * depth * 272, plane);
         return snap;
     }
 
     void restore(const StateSnapshot &snap) {
         if (snap.pos > limit || snap.token_history.size() != snap.pos ||
-            std::ranges::any_of(snap.token_history, [](u32 id) { return id >= vocab; }))
+            std::ranges::any_of(snap.token_history, [&](u32 id) { return id >= vocab; }))
             throw std::invalid_argument("Invalid checkpoint history");
         auto ranges = state_ranges(snap.pos);
-        const size_t bytes = ranges.back().dstOffset + ranges.back().size;
+        const size_t bytes = ranges.empty() ? 0 : ranges.back().dstOffset + ranges.back().size;
         const size_t plane = size_t(snap.pos) * 272;
-        if (snap.state.size() != bytes + 40 * plane) throw std::invalid_argument("Invalid checkpoint size");
+        const u32 num_planes = 4 * attn_layers;
+        if (snap.state.size() != bytes + num_planes * plane) throw std::invalid_argument("Invalid checkpoint size");
         // The mapped host KV planes and device state have disjoint destinations.
         auto copy_history = [&] {
-            for (u32 i = 0; i < 40; ++i)
+            for (u32 i = 0; i < num_planes; ++i)
                 std::memcpy(kv + i * depth * 272, snap.state.data() + bytes + i * plane, plane);
         };
         auto policy = plane >= 256u * 1024 ? std::launch::async : std::launch::deferred;
@@ -1247,8 +1355,12 @@ struct VkEngine::Impl : Compute {
 };
 
 VkEngine::VkEngine(const ModelManifest &m, const EngineConfig &cfg) {
-    if (m.arch != "qwen4exp" || m.vocab_size != vocab)
-        throw std::invalid_argument("Unsupported qwen4exp model");
+    if (m.arch != "qwen4exp" && m.arch != "qwen35moe")
+        throw std::invalid_argument("Unsupported architecture: " + m.arch);
+    if (param_u32(m.arch_params, "embedding_length", 2048) != 2048 ||
+        param_u32(m.arch_params, "expert_count", 256) != 256 ||
+        param_u32(m.arch_params, "expert_used_count", 8) != 8)
+        throw std::invalid_argument("Unsupported model dimensions");
     if (!cfg.max_context || cfg.max_context > std::min(m.context_length, 262144u) || !cfg.prefill_chunk ||
         cfg.prefill_chunk > 1024)
         throw std::invalid_argument("Invalid context length or prefill chunk");
@@ -1279,7 +1391,7 @@ EngineStats VkEngine::stats() const {
 u32 VkEngine::validation_errors() const { return impl_->errors.load(); }
 
 std::unique_ptr<Engine> create_engine(const ModelManifest &m, const EngineConfig &cfg) {
-    if (m.arch == "qwen4exp") return std::make_unique<VkEngine>(m, cfg);
+    if (m.arch == "qwen4exp" || m.arch == "qwen35moe") return std::make_unique<VkEngine>(m, cfg);
     throw std::invalid_argument("Unsupported architecture: " + m.arch);
 }
 

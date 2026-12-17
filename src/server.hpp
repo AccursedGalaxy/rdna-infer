@@ -11,6 +11,8 @@ namespace rdna {
 struct ServerConfig {
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
+    std::string api_key;
+    std::string cors_origin;
     std::string default_reasoning_effort = "high";
     std::optional<bool> default_enable_thinking;
     uint32_t prefix_checkpoint_stride = 4096;

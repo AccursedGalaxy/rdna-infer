@@ -45,7 +45,7 @@ void store_pair(uint base, uint src, uint lane) {
     }
     for (uint j = 0; j < 17; ++j) kv[base/4+j] = packed[j];
 #ifdef PERSISTENT
-    if (mode == 1 && positions <= p.a) {
+    if ((mode & 1u) != 0u && positions <= p.a) {
         uint at = mirror_row(lane/8,(lane/4)%2,positions-1) + 17*(lane%4);
         for (uint j = 0; j < 17; ++j) localKV[at+j] = packed[j];
     }
@@ -89,11 +89,12 @@ f16vec4 load_value(uint base, uint cell) {
 // Adjacent query heads share one KV head and the same selection. Each
 // half-wave retains the FP32 output for just one of the two queries.
 void attention(uint pair, uint lane) {
-    uint completed = picked;
-    bool tail = positions%4!=0;
+    const bool dense_gqa = (mode & 16u) != 0u;
+    uint completed = dense_gqa ? positions : picked;
+    bool tail = !dense_gqa && positions%4!=0;
     uint parts = (completed+31)/32 + uint(tail);
     uint tile = op==10 ? pair/8 : 0;
-    if (tile>=parts) return;
+    if (tile >= (dense_gqa ? min(parts, 64u) : parts)) return;
     pair %= 8;
     uint block = lane%8, stripe = lane/8;
     uint base = p.y + (pair/4)*headStride;
@@ -117,14 +118,18 @@ void attention(uint pair, uint lane) {
     float denom = 0;
     vec4 result[8];
     for (uint j=0; j<8; ++j) result[j] = vec4(0);
-    for (uint part=tile; part<(op==10 ? tile+1 : parts); ++part) {
-        uint first = tail && part==1 ? completed : 32*(part-uint(tail && part>1));
-        uint end = first<completed ? min(first+32,completed) : live;
+    uint p_start = tile;
+    uint p_end = op==10 ? (dense_gqa ? parts : tile+1) : parts;
+    uint p_step = (op==10 && dense_gqa) ? 64u : 1u;
+    for (uint part=p_start; part<p_end; part+=p_step) {
+        uint first = dense_gqa ? 32*part : (tail && part==1 ? completed : 32*(part-uint(tail && part>1)));
+        uint end = dense_gqa ? min(first+32,completed) : (first<completed ? min(first+32,completed) : live);
         uint rows[4];
         vec4 logits[2];
         [[unroll]] for (uint c=0; c<4; ++c) {
             uint r = first + stripe + 8*c;
-            rows[c] = base + cell_index(min(r,end-1))*cellStride;
+            uint idx = min(r, end-1);
+            rows[c] = base + (dense_gqa ? idx : cell_index(idx))*cellStride;
             uint at = rows[c]/4+block;
             ivec4 lo = keys4[at], hi = keys4[at+8];
             float kscale = v[rows[c]+64+block];
@@ -196,9 +201,10 @@ void attention(uint pair, uint lane) {
 // Each stripe owns four columns of a 32-column tile.
 // The partially filled pool starts after the padded selection.
 void attention(uint head, uint lane) {
+    const bool dense_gqa = (mode & 16u) != 0u;
     uint tile = head/16;
     if (op==10) head %= 16;
-    uint slices = mode==0 ? 1 : mode;
+    uint slices = (mode & 15u) == 0u ? 1u : (mode & 15u);
     uint start = (head%slices)*(8/slices);
     head /= slices;
     uint block = lane%8, stripe = lane/8;
@@ -218,16 +224,20 @@ void attention(uint head, uint lane) {
     float high = -1e30, denom = 0;
     vec4 result[8];
     for (uint j=0; j<8/slices; ++j) result[j] = vec4(0);
-    uint completed = picked;
+    uint completed = dense_gqa ? positions : picked;
     // For short prompts the tail reduces with tile zero before the other tiles.
     uint tiles = (completed+31)/32;
-    bool tail = positions%4!=0;
+    bool tail = !dense_gqa && positions%4!=0;
     uint parts = tiles+uint(tail);
-    if (op==10 && tile>=parts) return;
-    for (uint part=op==10 ? tile : 0; part<(op==10 ? tile+1 : parts); ++part) {
-        uint first = op==10 ? min(32*part,completed) :
-                     tail && part==1 ? completed : 32*(part-uint(tail && part>1));
-        uint end = first<completed ? min(first+32,completed) : live;
+    if (op==10 && tile >= (dense_gqa ? min(parts, 64u) : parts)) return;
+    uint p_start = op==10 ? tile : 0;
+    uint p_end = op==10 ? (dense_gqa ? parts : tile+1) : parts;
+    uint p_step = (op==10 && dense_gqa) ? 64u : 1u;
+    for (uint part=p_start; part<p_end; part+=p_step) {
+        uint first = dense_gqa ? 32*part :
+                     (op==10 ? min(32*part,completed) :
+                      tail && part==1 ? completed : 32*(part-uint(tail && part>1)));
+        uint end = dense_gqa ? min(first+32,completed) : (first<completed ? min(first+32,completed) : live);
         float logits[4];
         for (uint c=0; c<4; ++c) {
             uint r = first + stripe + 8*c;
@@ -291,10 +301,11 @@ void merge(inout vec3 acc, vec3 next) {
 }
 
 void reduce_tiles(uint row, uint lane) {
+    const bool dense_gqa = (mode & 16u) != 0u;
 #ifdef PREFILL
     // Replay the prompt's online softmax in tile order, including the tail.
     uint col = row*64+lane;
-    uint parts = (picked+31)/32+uint(positions%4!=0);
+    uint parts = dense_gqa ? min((positions+31)/32, 64u) : (picked+31)/32+uint(positions%4!=0);
     vec3 acc = vec3(-1e30,0,0);
     for (uint t=0; t<parts; ++t) {
         uint base = p.x+t*4128;
@@ -305,10 +316,11 @@ void reduce_tiles(uint row, uint lane) {
 #else
     // Decode merges eight reduction parts with the tail in part zero.
     uint part = lane/8, col = 8*row+lane%8;
-    uint tiles = (picked+31)/32;
+    uint tiles = dense_gqa ? min((positions+31)/32, 64u) : (picked+31)/32;
     vec3 acc = vec3(-1e30,0,0);
-    for (uint t=part; t<tiles+uint(part==0 && positions%4!=0)*8; t+=8) {
-        uint base = p.x+min(t,tiles)*4128;
+    uint limit = dense_gqa ? tiles : tiles+uint(part==0 && positions%4!=0)*8;
+    for (uint t=part; t<limit; t+=8) {
+        uint base = p.x+(dense_gqa ? t : min(t,tiles))*4128;
         uint at = base+4096+2*(col/256);
         merge(acc,vec3(v[at],v[at+1],v[base+col]));
     }
@@ -396,60 +408,77 @@ void main() {
             store_pair(addr+68*(lane%4),(lane < 8 ? p.x : p.y)+64*(lane%8),lane);
         }
     } else if (op == 5) {
+        const bool dense_gqa = (mode & 16u) != 0u;
 #ifdef PREFILL
         // All queries share the expanded rows. A zero count rebuilds the prefix.
         i += gl_WorkGroupID.y*gl_NumWorkGroups.x*64;
-        uint cell = (p.c==0 ? 0 : positions-p.c)+i/256;
-        if (mode==1) {
-            if (cell>=live) return;
-            cell = floatBitsToUint(v[p.x+cell]);
-        }
-        if (cell>=positions) return;
-        uint pos = cell;
+        uint cell0 = (p.c==0 ? 0 : positions-p.c)+i/256;
+        uint cell_step = 1u;
+        uint cell_end = cell0 + 1u;
 #else
-        uint cell = i/256;
-        if (p.f!=0 && cell>=live) return;
-        uint pos = floatBitsToUint(v[p.x+cell]);
-        if (pos>=positions) return;
+        uint cell0 = i/256;
+        uint cell_step = dense_gqa ? (gl_NumWorkGroups.x * gl_NumWorkGroups.y) / 4u : 1u;
+        uint cell_end = dense_gqa ? positions : cell0 + 1u;
 #endif
         uint head = (i/64)%2, kind = (i/128)%2;
         uint block = (i/8)%8, lane8 = i%8;
-        uint addr = address(kind,head,pos)+34*block;
-        uint scale, packed;
-#ifdef PERSISTENT
-        if (mode == 1 && pos < p.a) {
-            uint base = mirror_row(kind,head,pos);
-            scale = localKV[base+34*block/4];
-            uint word = base+(34*block+2)/4+lane8;
-            packed = localKV[word];
-            if ((addr&2)==0) packed = (packed>>16) | (localKV[word+1]<<16);
-        } else
-#endif
-        {
-            scale = kv[addr/4];
-            uint word = (addr+2)/4+lane8;
-            packed = kv[word];
-            if ((addr&2)==0) packed = (packed>>16) | (kv[word+1]<<16);
-        }
-        float d = unpackHalf2x16(scale)[(addr/2)%2];
-        uint dst = p.dst+cell*cellStride+head*headStride;
-        if (kind==0) {
+        for (uint cell = cell0; cell < cell_end; cell += cell_step) {
 #ifdef PREFILL
-            v[dst+32*(lane8/4)+4*block+lane8%4] = uintBitsToFloat(packed);
-            if (lane8==0) v[dst+64+block] = d;
+            uint c_idx = cell;
+            if ((mode & 1u) != 0u) {
+                if (c_idx>=live) break;
+                c_idx = floatBitsToUint(v[p.x+c_idx]);
+            }
+            if (c_idx>=positions) break;
+            uint pos = c_idx;
 #else
-            dst += block*12;
-            v[dst+lane8] = uintBitsToFloat(packed);
-            if (lane8==0) v[dst+8] = d;
+            uint c_idx = cell;
+            uint pos;
+            if (dense_gqa) {
+                pos = cell;
+            } else {
+                if (p.f!=0 && cell>=live) break;
+                pos = floatBitsToUint(v[p.x+cell]);
+                if (pos>=positions) break;
+            }
 #endif
-        } else {
-            vec4 value;
-            for (int k=0; k<4; ++k)
-                value[k] = float(bitfieldExtract(int(packed),8*k,8))*d;
-            uvec2 pair = pack4(f16vec4(value));
-            dst += 96+block*16+2*lane8;
-            v[dst] = uintBitsToFloat(pair.x);
-            v[dst+1] = uintBitsToFloat(pair.y);
+            uint addr = address(kind,head,pos)+34*block;
+            uint scale, packed;
+#ifdef PERSISTENT
+            if ((mode & 1u) != 0u && pos < p.a) {
+                uint base = mirror_row(kind,head,pos);
+                scale = localKV[base+34*block/4];
+                uint word = base+(34*block+2)/4+lane8;
+                packed = localKV[word];
+                if ((addr&2)==0) packed = (packed>>16) | (localKV[word+1]<<16);
+            } else
+#endif
+            {
+                scale = kv[addr/4];
+                uint word = (addr+2)/4+lane8;
+                packed = kv[word];
+                if ((addr&2)==0) packed = (packed>>16) | (kv[word+1]<<16);
+            }
+            float d = unpackHalf2x16(scale)[(addr/2)%2];
+            uint dst = p.dst+c_idx*cellStride+head*headStride;
+            if (kind==0) {
+#ifdef PREFILL
+                v[dst+32*(lane8/4)+4*block+lane8%4] = uintBitsToFloat(packed);
+                if (lane8==0) v[dst+64+block] = d;
+#else
+                dst += block*12;
+                v[dst+lane8] = uintBitsToFloat(packed);
+                if (lane8==0) v[dst+8] = d;
+#endif
+            } else {
+                vec4 value;
+                for (int k=0; k<4; ++k)
+                    value[k] = float(bitfieldExtract(int(packed),8*k,8))*d;
+                uvec2 pair = pack4(f16vec4(value));
+                dst += 96+block*16+2*lane8;
+                v[dst] = uintBitsToFloat(pair.x);
+                v[dst+1] = uintBitsToFloat(pair.y);
+            }
         }
     } else if (op == 6 || op == 10) {
         attention(row,lane);

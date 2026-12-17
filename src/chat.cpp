@@ -230,12 +230,19 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
                                     std::span<const ToolSpec> tools, const ChatRequest &options, size_t *system_tokens) {
     Prompt p(tokenizer);
     auto effort = options.effort();
-    p.start("system");
-    p.text("Reasoning effort is set to ");
-    p.text(effort);
-    p.text(".");
-    if (!tools.empty()) p.tools(tools);
-    p.end();
+    const bool qwen35 = options.format == "qwen35";
+    if (!qwen35) {
+        p.start("system");
+        p.text("Reasoning effort is set to ");
+        p.text(effort);
+        p.text(".");
+        if (!tools.empty()) p.tools(tools);
+        p.end();
+    } else if (!tools.empty()) {
+        p.start("system");
+        p.tools(tools);
+        p.end();
+    }
 
     size_t last_user = 0;
     if (!options.preserve_thinking)
@@ -261,11 +268,21 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
                 std::stable_sort(run.begin(), run.end(), [&](auto a, auto b) {
                     return positions.at(a->tool_call_id) < positions.at(b->tool_call_id);
                 });
-            for (auto *result : run) {
-                p.start("tool");
-                p.text(result->content);
-                p.text("\n");
+            if (qwen35) {
+                p.start("user");
+                for (auto *result : run) {
+                    p.text("<tool_response>\n");
+                    p.text(result->content);
+                    p.text("\n</tool_response>\n");
+                }
                 p.end();
+            } else {
+                for (auto *result : run) {
+                    p.start("tool");
+                    p.text(result->content);
+                    p.text("\n");
+                    p.end();
+                }
             }
             continue;
         }
@@ -288,7 +305,17 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
     }
     p.start("assistant");
     p.control(think_open);
-    if (effort == "off") p.control(think_close);
+    if (qwen35) {
+        if (effort == "off") {
+            p.text("\n\n");
+            p.control(think_close);
+            p.text("\n\n");
+        } else {
+            p.text("\n");
+        }
+    } else if (effort == "off") {
+        p.control(think_close);
+    }
     return p.finish();
 }
 
