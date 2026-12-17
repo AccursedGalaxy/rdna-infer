@@ -29,11 +29,12 @@ Every kernel and run passed:
 
 ## Architecture
 
-- Offline weight packing (`tools/pack_slab.py`): converts GGUF tensors into aligned dense, output, embedding, lookup, and per-layer expert slabs (`bank0.slab`..`bank39.slab`) so runtime loading does no dequantization or metadata parsing.
-- Host-cached GTT expert streaming: keeps all 40 expert banks (`11.28 GiB`) in `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` GTT memory so `vkQueueSubmit` has ~33 us submit overhead with no userptr page-fault stalls.
-- Per-layer VRAM LRU cache: stripes resident expert slots across 8 storage buffers (`9,208` slots on a 16 GB card while keeping >2.2 GiB free) with hit protection and transient fallback slots for bursty layers.
-- Host-resident sparse KV: keeps the 10-layer QSA KV history in host RAM and gathers only selected rows per step, avoiding gigabytes of static KV VRAM allocation at 128K+.
-- Hand-tuned Wave32 SPIR-V kernels (`shaders/`): `v_dot4_i32_i8` tiled dense GEMMs (`mmq64`, `mmq`), 2-row-per-thread grouped MoE tiles (`moe_gu`, `moe`), folded WY-GDN recurrence (`gdn_prepare`, `gdn_apply`), and 2-head GQA KV-sharing sparse attention (`qsa`).
+- Offline weight packing (`tools/pack_slab.py`): converts GGUF tensors into aligned dense, output, embedding, lookup, and per-layer expert slabs (`bank0.slab`..`bank47.slab`) so runtime loading does no dequantization or metadata parsing. Supports `qwen4exp` (`Swift`) and `qwen35moe` (`Ornith-35B`, `Qwen3.5-122B`) across `IQ2_XXS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`, and `Q6_K` routed experts.
+- Host-cached GTT streaming and 3-tier Zero-D2H SLRU cache (`src/tiered_cache.hpp`, `src/io_uring_reader.hpp`): models that fit in GTT stream directly from `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory (~33 us submit overhead). Models whose expert banks exceed RAM/GTT (such as `Qwen3.5-122B` at 30.09 GiB of experts) automatically switch to an exclusive 3-tier cache (`VRAM L1 -> GTT/RAM L2 -> NVMe L3` via `io_uring` with a persistent 4-thread `pread` fallback and 4-thread AVX2 `CopyPool`), with zero device-to-host evictions (`d2h=0`).
+- Dual-horizon residual-guided prefetch: uses the current layer's residual with side-effect-free `router` op 2 (`78-82%` top-8 recall at `L+1`, `70-74%` at `L+2`) to drive async `transfer`-queue `L2 -> L1` PCIe uploads and ping-pong `L3-NVMe -> L2-RAM` reads two layers ahead of demand.
+- Adaptive-K exact n-gram self-speculative decoding (`src/ngram_draft.hpp`, `src/spec_decode.hpp`): enabled by default (`--spec-max-k 8`, disable with `--no-spec`). Matches prompt and history suffixes with zero extra weights, verifies batches in a single dense/output pass with unique-expert grouped MoE, and rolls back GDN recurrent state without extra forward passes (`0.45-0.7 ms/step`). Greedy output is byte-identical to `--no-spec`.
+- Host-resident KV history: keeps QSA/GQA KV history in host RAM (gathering selected rows for sparse `qwen4exp` and scanning host KV for dense `qwen35moe`), avoiding multi-gigabyte static KV VRAM allocations.
+- Hand-tuned Wave32/Wave64 SPIR-V kernels (`shaders/`): `v_dot4_i32_i8` tiled dense GEMMs (`mmq64`, `mmq`), 2-row-per-thread grouped MoE tiles (`moe_gu`, `moe`), folded WY-GDN recurrence (`gdn_prepare`, `gdn_apply`), and GQA attention (`qsa`).
 
 ## Build
 
@@ -187,6 +188,34 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
   ./build/vk_slice bench runs/phase1b runs/phase2-deep-context/c16 runs/phase2-deep-context/c16 79
 ```
 
+## Multi-model, 122B frontier MoE, and self-speculation (RX 6800 XT)
+
+All runs below used the same single AMD Radeon RX 6800 XT (16,368 MiB VRAM) + Ryzen 7 5800X + 32 GiB DDR4 + NVMe host with stock Linux GTT (no kernel boot tweaks), `uring=1`, `val_errors=0` under `VK_LAYER_KHRONOS_validation`, and 0 ACO SGPR/VGPR spills or scratch bytes.
+
+### `Qwen3.5-122B-A10B-UD-IQ2_XXS` (35 GiB GGUF / 30.09 GiB experts) vs `llama.cpp`
+
+| Metric | `llama.cpp` (Vulkan, `-c 4096 -ncmoe 37 -t 8`) | `rdna-infer` (`uring=1`, 3-tier + self-spec) | Speedup |
+| --- | ---: | ---: | ---: |
+| Cold startup | 16.52 s | ~2.5 s | ~6.6x |
+| Decode (cold Turn 1) | 4.64 tok/s | 23.3-23.9 tok/s | 5.0-5.2x |
+| Decode (warm code edits) | 4.64 tok/s | 28.0-30.3 tok/s | 6.0-6.5x |
+| Prefill (4K-16K) | 2.60 tok/s (33 tok) | 136.8-163.0 tok/s | 50x+ |
+| Peak CPU `Tctl` | 75.9 C | 48.1 C | 27.8 C cooler |
+| Peak GPU junction | 75 C | 66-76 C | - |
+| Min free VRAM | 3,616 MiB (`-c 4096`) | 2,184-2,250 MiB | >= 2,048 MiB target |
+
+At 16K context (`16,434` prompt tokens), `Qwen3.5-122B` retrieved the planted needle verbatim (`136.8 tok/s` cold prefill, `24.19 tok/s` warm 16K decode, `2,122 MiB` min free VRAM, `84 C` peak junction). Cold 128K prefill on `Qwen3.5-122B` is currently bottlenecked by repeated PCIe reads of the full dense-GQA host KV cache per chunk (slowing to ~30 tok/s past 80K); tiling host-KV reads in VRAM is tracked as a follow-up.
+
+### Adaptive-K n-gram self-speculation across models (3-turn coding refactor, `temp=0`)
+
+| Model | Turn 1 (cold) | Turn 2 (edit) | Turn 3 (edit) | Peak verify (`rows=9`) | Free VRAM | Peak junction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3.5-122B` (`IQ2_XXS`) | 23.6 tok/s | 30.3 tok/s | 28.8-30.4 tok/s | 255 ms (83 ms GPU) | 2,184-2,250 MiB | 66-76 C |
+| `Swift-IQ4_XS` (35B) | 89.8 tok/s | 125.6 tok/s | 170.5 tok/s | 39.2 ms (229.6 tok/s) | 2,354 MiB | 83 C |
+| `Ornith-1.5-35B` (`Q4_K_M`, `--validate` ON) | 97.6 tok/s | 114.6 tok/s | 130.4 tok/s | 38.9 ms | 2,349 MiB | 75 C |
+
+On `Qwen3.5-122B`, all 10 `test_prefill --verify` cases (`rows=2..9`, `accepted=0`, partial, and full `accepted=8`) passed byte-for-byte (`exact=1`), and the 3-turn 1,533-token greedy benchmark matched `--no-spec` byte-for-byte (`cmp`).
+
 ## Status
 
-Phases 0 through 4 (kill-switches, 4-layer slice, 40-layer engine, deep-context 128K decode, fast prefill, and the native C++20 CLI + OpenAI-compatible server with tool calling and prefix caching) are implemented. Single-token decode stays the default because Phase 1d measured MTP-4 slower than single-token decode (69.8 vs 86-101 tok/s). See `STATUS.md` for the detailed milestone log.
+`rdna-infer` supports `qwen4exp` (`Swift` 35B `IQ3_XXS`/`IQ4_XS`) and `qwen35moe` (`Ornith` 35B `Q4_K_M`, `Qwen3.5-122B-A10B` `IQ2_XXS`) with native C++20 CLI + OpenAI-compatible serving, prefix caching, 3-tier Zero-D2H streaming (`VRAM -> RAM/GTT -> NVMe io_uring`), dual-horizon residual prefetch, and adaptive-K exact n-gram self-speculative decoding enabled by default (`--no-spec` to disable). See `STATUS.md` for the detailed milestone log and backlog.
