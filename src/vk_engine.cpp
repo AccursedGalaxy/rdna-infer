@@ -149,21 +149,6 @@ struct CopyPool {
     }
 };
 
-u32 param_u32(const json::Value &params, std::string_view key, u32 fallback) {
-    if (auto *v = params.find(key)) {
-        auto n = v->get<int64_t>();
-        if (n < 0 || !std::in_range<u32>(n)) throw std::invalid_argument("Invalid arch parameter");
-        return u32(n);
-    }
-    return fallback;
-}
-
-u32 decode_layer_count(const ModelManifest &m) {
-    const u32 blocks = param_u32(m.arch_params, "block_count", 40);
-    const u32 nextn = param_u32(m.arch_params, "nextn_predict_layers", 0);
-    if (blocks <= nextn || blocks - nextn > 64) throw std::invalid_argument("Unsupported layer count");
-    return blocks - nextn;
-}
 using expert_cache::link_stride;
 constexpr auto coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 constexpr auto host = coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -708,15 +693,15 @@ struct VkEngine::Impl : Compute {
     }
 
     Impl(const ModelManifest &m, const EngineConfig &cfg)
-        : Compute(!cfg.validation, true, true), model(m), vocab(m.vocab_size), layers(decode_layer_count(m)),
-          full_attn_interval(param_u32(m.arch_params, "full_attention_interval", 4)),
+        : Compute(!cfg.validation, true, true), model(m), vocab(m.vocab_size), layers(m.decode_layers()),
+          full_attn_interval(m.dimension("full_attention_interval")),
           attn_layers(layers / full_attn_interval),
-          embd(param_u32(m.arch_params, "embedding_length", 2048)),
-          ffn_exp(param_u32(m.arch_params, "expert_feed_forward_length", 512)),
-          ffn_shexp(param_u32(m.arch_params, "expert_shared_feed_forward_length", ffn_exp)),
-          n_head(param_u32(m.arch_params, "attention.head_count", 16)),
-          ssm_dt_rank(param_u32(m.arch_params, "ssm.time_step_rank", 32)),
-          ssm_inner(param_u32(m.arch_params, "ssm.inner_size", ssm_dt_rank * 128)),
+          embd(m.dimension("embedding_length")),
+          ffn_exp(m.dimension("expert_feed_forward_length")),
+          ffn_shexp(m.dimension("expert_shared_feed_forward_length")),
+          n_head(m.dimension("attention.head_count")),
+          ssm_dt_rank(m.dimension("ssm.time_step_rank")),
+          ssm_inner(m.dimension("ssm.inner_size")),
           conv_dim(4096 + ssm_inner), q_dim(n_head * 256), tile_stride(q_dim + 2 * n_head),
           is_qwen35(m.arch == "qwen35moe"), has_ple(!is_qwen35),
           has_hc(!is_qwen35), has_sparse_attn(!is_qwen35), limit(cfg.max_context), depth((limit + 7) & ~7u),
@@ -2018,8 +2003,31 @@ struct VkEngine::Impl : Compute {
         for (u32 i = 0; i < ids.size(); ++i) put(next[ids[i]]++, i);
     }
 
-    // Decode is the single-row case. Predictions live in scratch reused by the next pre pass.
+    void drain_transfers() {
+        VK_CHECK(vkDeviceWaitIdle(device));
+        VK_CHECK(vkResetFences(device, 1, &completed));
+        VK_CHECK(vkResetFences(device, 1, &tier_pf_fence));
+        // A failed layer may leave the previous binary semaphore signaled.
+        VkSemaphoreCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        for (auto &sem : tier_pf_sem) {
+            vkDestroySemaphore(device, sem, nullptr);
+            VK_CHECK(vkCreateSemaphore(device, &info, nullptr, &sem));
+        }
+        uring_reader.discard_batch();
+        for (u32 s = 0; s < 2; ++s) {
+            uring_pf[s].discard_batch();
+            pending[s].clear();
+        }
+        uploads.clear();
+    }
+
     void verify_tiered(const DecodePass &pass, u32 rows) {
+        tier_planner.run_batch([&] { execute_verify(pass, rows); }, [&] { drain_transfers(); });
+    }
+
+    // Decode is the single-row case. Predictions live in scratch reused by the next pre pass.
+    void execute_verify(const DecodePass &pass, u32 rows) {
         const bool scalar = rows == 1;
         TierStats &stats = scalar ? dec : ver;
         pred1.clear();
@@ -2342,7 +2350,8 @@ struct VkEngine::Impl : Compute {
         return tp;
     }
 
-    std::span<const float> prefill_tiered(std::span<const u32> ids, u32 prefix, Clock::time_point start) {
+    std::span<const float> prefill_tiered(std::span<const u32> ids, u32 prefix, Clock::time_point start,
+                                          const CheckCancel &check) {
         mirror_valid = false;
         const u32 total = ids.size();
         tokens.assign(ids.begin(), ids.end());
@@ -2351,24 +2360,7 @@ struct VkEngine::Impl : Compute {
         ExpertRoutes routes;
         std::vector<uint8_t> route_ids;
 
-        const u32 step_chunk = chunk;
-        for (u32 first = prefix; first < total;) {
-            u32 end = std::min(first + step_chunk, total);
-            u32 count = end - first;
-            bool is_last = (end == total);
-            check_reserve();
-            inputs.gather(heads, tokens, first, end, 0);
-            put(counts + layers - 1, 0);
-            put(counts + layers, 0);
-            for (u32 i = first; i < end; ++i) put(position + i - first, i + 1);
-            auto *src = inputs.staging[0].data();
-            if (has_ple) {
-                std::memcpy(dense + dense_size, src, count * 2176);
-                std::memcpy(dense + dense_size + width * 2176, src + count * 2176, count * embd_bytes);
-            } else {
-                std::memcpy(dense + dense_size, src, count * embd_bytes);
-            }
-            auto tp = record_tiered_prefill(count, has_sparse_attn && end > 2048, is_last);
+        auto execute = [&](const DecodePass &tp, u32 count, bool is_last) {
             submit(tp.pre[0]);
             for (u32 l = 0; l < layers; ++l) {
                 if (!tp.pre[l]) break;
@@ -2417,11 +2409,39 @@ struct VkEngine::Impl : Compute {
                     throw std::runtime_error("Non-finite logits");
                 have_logits = true;
             }
+        };
+        auto release_pass = [&](const DecodePass &tp) {
             for (auto c : tp.pre)
                 if (c) vkFreeCommandBuffers(device, pool, 1, &c);
             for (auto c : tp.post)
                 if (c) vkFreeCommandBuffers(device, pool, 1, &c);
             if (tp.tail) vkFreeCommandBuffers(device, pool, 1, &tp.tail);
+        };
+        for (u32 first = prefix; first < total;) {
+            if (check) check();
+            u32 end = std::min(first + chunk, total);
+            u32 count = end - first;
+            bool is_last = (end == total);
+            check_reserve();
+            inputs.gather(heads, tokens, first, end, 0);
+            put(counts + layers - 1, 0);
+            put(counts + layers, 0);
+            for (u32 i = first; i < end; ++i) put(position + i - first, i + 1);
+            auto *src = inputs.staging[0].data();
+            if (has_ple) {
+                std::memcpy(dense + dense_size, src, count * 2176);
+                std::memcpy(dense + dense_size + width * 2176, src + count * 2176, count * embd_bytes);
+            } else {
+                std::memcpy(dense + dense_size, src, count * embd_bytes);
+            }
+            auto tp = record_tiered_prefill(count, has_sparse_attn && end > 2048, is_last);
+            try {
+                tier_planner.run_batch([&] { execute(tp, count, is_last); }, [&] { drain_transfers(); });
+            } catch (...) {
+                release_pass(tp);
+                throw;
+            }
+            release_pass(tp);
             first = end;
         }
         counters.prefill_tokens += total - prefix;
@@ -2429,7 +2449,7 @@ struct VkEngine::Impl : Compute {
         return {logits, vocab};
     }
 
-    std::span<const float> prefill(std::span<const u32> ids, u32 prefix) {
+    std::span<const float> prefill(std::span<const u32> ids, u32 prefix, const CheckCancel &check) {
         auto start = Clock::now();
         validate(ids, prefix);
         counters.cached_prefix_tokens = prefix;
@@ -2438,13 +2458,21 @@ struct VkEngine::Impl : Compute {
             return {logits + size_t(logits_row) * vocab, vocab};
         }
         logits_row = 0;
-        if (tiered_mode) return prefill_tiered(ids, prefix, start);
+        if (tiered_mode) return prefill_tiered(ids, prefix, start, check);
         switch_cache(false);
         mirror_valid = false;
         const u32 total = ids.size();
         tokens.assign(ids.begin(), ids.end());
         using Shape = std::tuple<u32, bool, bool>;
         std::map<Shape, Pass> passes;
+        struct ReleasePasses {
+            Impl &engine;
+            std::map<Shape, Pass> &buffers;
+            ~ReleasePasses() {
+                for (auto &[key, pass] : buffers)
+                    if (!pass.empty()) vkFreeCommandBuffers(engine.device, engine.pool, pass.size(), pass.data());
+            }
+        } release_passes{*this, passes};
         std::vector<std::pair<u32, Pass *>> plan;
         std::array<std::future<void>, 2> pending;
         auto queue_read = [&](u32 slot, u32 first, u32 end) {
@@ -2470,6 +2498,7 @@ struct VkEngine::Impl : Compute {
             first = end;
         }
         for (size_t step = 0; step < plan.size(); ++step) {
+            if (check) check();
             auto [end, pass] = plan[step];
             check_reserve();
             u32 first = step ? plan[step - 1].first : prefix;
@@ -2490,13 +2519,13 @@ struct VkEngine::Impl : Compute {
             for (auto buffer : *pass) submit(buffer);
             account(true, end == total);
         }
-        for (auto &[key, pass] : passes) vkFreeCommandBuffers(device, pool, pass.size(), pass.data());
         counters.prefill_tokens += total - prefix;
         counters.prefill_ms += elapsed(start);
         return {logits, vocab};
     }
 
     void reset() {
+        route_prefetcher.reset();
         pending_rows = 0;
         tokens.clear();
         mirror_valid = false;
@@ -2570,6 +2599,7 @@ struct VkEngine::Impl : Compute {
         auto history_copy = std::async(policy, copy_history);
         for (auto r : ranges) std::memcpy(data + r.srcOffset / 4, snap.state.data() + r.dstOffset, r.size);
         history_copy.get();
+        route_prefetcher.reset();
         tokens = snap.token_history;
         pending_rows = 0;
         mirror_valid = false;
@@ -2581,11 +2611,7 @@ struct VkEngine::Impl : Compute {
 VkEngine::VkEngine(const ModelManifest &m, const EngineConfig &cfg) {
     if (m.arch != "qwen4exp" && m.arch != "qwen35moe")
         throw std::invalid_argument("Unsupported architecture: " + m.arch);
-    const u32 embd = param_u32(m.arch_params, "embedding_length", 2048);
-    if (embd < 512 || embd > 8192 || embd % 512 != 0 ||
-        param_u32(m.arch_params, "expert_count", 256) != 256 ||
-        param_u32(m.arch_params, "expert_used_count", 8) != 8)
-        throw std::invalid_argument("Unsupported model dimensions");
+    m.validate_dimensions();
     if (!cfg.max_context || cfg.max_context > std::min(m.context_length, 262144u) || !cfg.prefill_chunk ||
         cfg.prefill_chunk > 1024 || cfg.spec_max_k >= 1024)
         throw std::invalid_argument("Invalid context length, prefill chunk or draft size");
@@ -2602,13 +2628,20 @@ std::span<const float> VkEngine::verify_draft(std::span<const u32> ids, u32 coun
     return impl_->verify_draft(ids, count);
 }
 void VkEngine::commit_verified(u32 accepted) { impl_->commit_verified(accepted); }
-std::span<const float> VkEngine::prefill(std::span<const u32> ids, u32 start) {
-    return impl_->prefill(ids, start);
+std::span<const float> VkEngine::prefill(std::span<const u32> ids, u32 start, const CheckCancel &check) {
+    return impl_->prefill(ids, start, check);
 }
 std::span<const float> VkEngine::decode(std::span<const u32> ids) { return impl_->decode(ids); }
 u32 VkEngine::greedy_token() const {
     if (!impl_->have_logits) throw std::logic_error("No current logits");
     return impl_->winner;
+}
+size_t VkEngine::snapshot_bytes(u32 pos) const {
+    if (pos > impl_->limit) throw std::invalid_argument("Checkpoint exceeds context");
+    const size_t words = impl_->state_end - impl_->ple_history;
+    const size_t sparse = impl_->has_sparse_attn ? 128ull * (pos / 4 + pos % 4) * sizeof(float) : 0;
+    return sizeof(StateSnapshot) + sizeof(u32) * pos + sizeof(float) * words +
+           impl_->attn_layers * (1088ull * pos + sparse);
 }
 StateSnapshot VkEngine::snapshot() const { return impl_->snapshot(); }
 void VkEngine::restore(const StateSnapshot &snap) { impl_->restore(snap); }

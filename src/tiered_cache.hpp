@@ -497,6 +497,21 @@ struct ZeroD2HTierPlanner {
     SegmentedSlotLRU l1;
     SlotLRU l2_gtt, l2_ram;
     std::vector<uint8_t> ram_busy;
+    bool failed = false;
+
+    // Plans reserve destinations eagerly. A failed batch invalidates both tiers.
+    template <class Work, class Drain> void run_batch(Work work, Drain drain) {
+        if (failed) throw std::runtime_error("Expert transfer recovery failed, restart required");
+        try {
+            work();
+        } catch (...) {
+            failed = true;
+            drain();
+            reset();
+            failed = false;
+            throw;
+        }
+    }
 
     void init(uint32_t layers, uint32_t l1_cap, uint32_t l2_gtt_cap, uint32_t l2_ram_cap,
               bool direct_ram = false) {

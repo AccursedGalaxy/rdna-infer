@@ -18,6 +18,49 @@ struct ModelManifest {
     std::vector<uint32_t> stop_token_ids;
     json::Value arch_params;
 
+    uint32_t dimension(std::string_view key) const {
+        auto value = arch_params.find(key);
+        if (!value || !value->is<int64_t>() || !std::in_range<uint32_t>(value->get<int64_t>()))
+            throw std::invalid_argument("Missing or invalid model dimension: " + std::string(key));
+        return uint32_t(value->get<int64_t>());
+    }
+
+    uint32_t decode_layers() const {
+        const auto blocks = dimension("block_count");
+        const auto next = arch_params.find("nextn_predict_layers") ? dimension("nextn_predict_layers") : 0;
+        if (blocks <= next || blocks - next > 64) throw std::invalid_argument("Invalid decode layer count");
+        return blocks - next;
+    }
+
+    void validate_dimensions() const {
+        const auto interval = dimension("full_attention_interval");
+        if (!interval || decode_layers() % interval)
+            throw std::invalid_argument("full_attention_interval must divide the decode layer count");
+        auto bounded = [&](std::string_view key, uint32_t multiple, uint32_t max) {
+            auto n = dimension(key);
+            if (!n || n > max || n % multiple)
+                throw std::invalid_argument("Unsupported model dimension: " + std::string(key));
+            return n;
+        };
+        if (!vocab_size || vocab_size > (256u << 10)) throw std::invalid_argument("Invalid vocabulary size");
+        auto width = bounded("embedding_length", 512, 8192);
+        if (arch == "qwen4exp" && width != 2048) throw std::invalid_argument("Invalid Qwen4 embedding length");
+        bounded("expert_count", 256, 256);
+        bounded("expert_used_count", 8, 8);
+        bounded("expert_feed_forward_length", 256, 8192);
+        bounded("expert_shared_feed_forward_length", 256, 8192);
+        bounded("attention.head_count", 4, 32);
+        bounded("attention.head_count_kv", 2, 2);
+        bounded("attention.key_length", 256, 256);
+        bounded("attention.value_length", 256, 256);
+        bounded("ssm.conv_kernel", 4, 4);
+        bounded("ssm.state_size", 128, 128);
+        bounded("ssm.group_count", 16, 16);
+        const auto rank = bounded("ssm.time_step_rank", 16, 64);
+        if (dimension("ssm.inner_size") != rank * 128)
+            throw std::invalid_argument("ssm.inner_size must equal 128 times ssm.time_step_rank");
+    }
+
     static ModelManifest load(const std::filesystem::path &directory) {
         std::ifstream in(directory / "manifest.json", std::ios::binary);
         if (!in) throw std::runtime_error("Cannot open manifest.json");
@@ -54,6 +97,7 @@ struct ModelManifest {
         for (auto &v : root.at("stop_token_ids").get<json::Value::Array>())
             m.stop_token_ids.push_back(id(v, 0));
         m.arch_params = root.at("arch_params").get<json::Value::Object>();
+        m.validate_dimensions();
         return m;
     }
 };

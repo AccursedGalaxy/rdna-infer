@@ -119,7 +119,9 @@ Tokenizer::Tokenizer(const std::filesystem::path &file) {
             if (bytes.size() == 1) bytes_[uint8_t(bytes[0])] = i;
         } else {
             pieces_.emplace_back(text);
-            if (type == 3) special_[uint8_t(text.front())].push_back(i);
+            // Qwen3.5 marks thinking and tool delimiters as user-defined tokens.
+            if (type == 3 || (pre_ == "qwen35" && type == 4))
+                special_[uint8_t(text.front())].push_back(i);
         }
     }
     if (std::find(bytes_.begin(), bytes_.end(), UINT32_MAX) != bytes_.end())

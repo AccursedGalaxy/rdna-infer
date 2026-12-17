@@ -80,7 +80,7 @@ public:
         if (!ring_ready_) {
             {
                 std::lock_guard<std::mutex> lk(pool_mu_);
-                for (const auto &r : reqs) pool_queue_.push_back(r);
+                pool_queue_.insert(pool_queue_.end(), reqs.begin(), reqs.end());
                 pool_inflight_ += uint32_t(reqs.size());
                 pool_failed_ = false;
             }
@@ -90,8 +90,7 @@ public:
         for (size_t i = 0; i < reqs.size(); ++i) {
             io_uring_sqe *sqe = io_uring_get_sqe(&ring_);
             if (!sqe) {
-                int s = io_uring_submit(&ring_);
-                if (s < 0) throw std::runtime_error("io_uring_submit failed");
+                submit_pending();
                 sqe = io_uring_get_sqe(&ring_);
                 if (!sqe) throw std::runtime_error("io_uring SQ full");
             }
@@ -99,8 +98,7 @@ public:
             io_uring_prep_read(sqe, fds_.at(r.layer), r.dst, r.bytes, r.offset);
             io_uring_sqe_set_data64(sqe, uint64_t(r.bytes));
         }
-        int s = io_uring_submit(&ring_);
-        if (s < 0) throw std::runtime_error("io_uring_submit failed: " + std::string(std::strerror(-s)));
+        submit_pending();
         return uint32_t(reqs.size());
     }
 
@@ -115,19 +113,34 @@ public:
             if (err) throw std::runtime_error("pread bank read failed");
             return;
         }
+        int error = 0;
         for (uint32_t i = 0; i < count; ++i) {
             io_uring_cqe *cqe = nullptr;
-            int ret = io_uring_wait_cqe(&ring_, &cqe);
+            int ret;
+            do { ret = io_uring_wait_cqe(&ring_, &cqe); } while (ret == -EINTR);
             if (ret < 0) throw std::runtime_error("io_uring_wait_cqe failed");
             int res = cqe->res;
             uint64_t expected = io_uring_cqe_get_data64(cqe);
             io_uring_cqe_seen(&ring_, cqe);
-            if (res < 0) {
-                throw std::runtime_error("io_uring read error: " + std::string(std::strerror(-res)));
+            --inflight_;
+            if (!error && uint64_t(res) != expected) error = res < 0 ? -res : EIO;
+        }
+        if (error) throw std::runtime_error("Incomplete bank read: " + std::string(std::strerror(error)));
+    }
+
+    // On failure retire every writer before reassigning any destination.
+    void discard_batch() {
+        if (ring_ready_) {
+            try {
+                wait_batch(inflight_);
+            } catch (const std::runtime_error &) {
+                if (inflight_) throw;
             }
-            if (uint64_t(res) != expected) {
-                throw std::runtime_error("Short io_uring bank read");
-            }
+            if (io_uring_sq_ready(&ring_)) throw std::runtime_error("Unsubmitted bank reads");
+        } else {
+            std::unique_lock lk(pool_mu_);
+            pool_done_cv_.wait(lk, [&] { return pool_inflight_ == 0; });
+            pool_failed_ = false;
         }
     }
 
@@ -140,6 +153,7 @@ public:
         stop_pool();
         if (ring_ready_) {
             io_uring_queue_exit(&ring_);
+            inflight_ = 0;
             ring_ready_ = false;
         }
         for (int fd : fds_) {
@@ -149,6 +163,16 @@ public:
     }
 
 private:
+    uint32_t inflight_ = 0;
+    void submit_pending() {
+        while (io_uring_sq_ready(&ring_)) {
+            int n = io_uring_submit(&ring_);
+            if (n == -EINTR) continue;
+            if (n <= 0) throw std::runtime_error("io_uring_submit failed");
+            inflight_ += uint32_t(n);
+        }
+    }
+
     void start_pool(size_t n_threads) {
         stop_pool();
         pool_stop_ = false;

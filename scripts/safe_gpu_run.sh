@@ -15,9 +15,20 @@ margin=${SAFE_GPU_RUN_MARGIN_C-0}
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --timeout)      TIMEOUT="$2"; shift 2 ;;
+    --timeout|--max-junction|--cooldown)
+      [[ $# -ge 2 && $2 != --* && -n $2 ]] || { echo "Missing argument for $1" >&2; exit 2; } ;;
+  esac
+  case "$1" in
+    --timeout)
+      # Bound the conversion to signed 64-bit microseconds. Parse decimal even with leading zeros.
+      [[ $2 =~ ^0*([1-9][0-9]{0,11})$ ]] || { echo "Invalid --timeout" >&2; exit 2; }
+      TIMEOUT=${BASH_REMATCH[1]}
+      shift 2 ;;
     --max-junction) MAX_RUN_C="$2"; shift 2 ;;
-    --cooldown)     COOLDOWN="$2"; shift 2 ;;
+    --cooldown)
+      [[ $2 =~ ^0*([0-9]{1,12})$ ]] || { echo "Invalid --cooldown" >&2; exit 2; }
+      COOLDOWN=$((10#${BASH_REMATCH[1]}))
+      shift 2 ;;
     --)             shift; break ;;
     *)              break ;;
   esac
@@ -223,11 +234,6 @@ if [ "$start_c" -ge "$MAX_START_C" ]; then
   exit 1
 fi
 
-# Start a separate process group so a stop also reaches the workload's helpers.
-set +m
-SAFE_GPU_RUN_ACTIVE=1 setsid -- "$@" &
-CHILD_PID=$!
-
 signal_job() {
   # The first sample can fail before setsid has run.
   kill "-$1" -- "-$CHILD_PID" 2>/dev/null || kill "-$1" "$CHILD_PID" 2>/dev/null || true
@@ -238,7 +244,28 @@ cleanup() {
   sleep 1
   signal_job KILL
 }
-trap cleanup INT TERM
+
+guard_exit() {
+  trap '' HUP INT TERM QUIT PIPE
+  # A signal may arrive after launch but before the PID assignment.
+  CHILD_PID=${CHILD_PID:-${!:-}}
+  if [[ -n $CHILD_PID ]]; then
+    signal_job KILL
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+}
+
+# Keep the exit handler armed until both the leader and its helpers are gone.
+set +m
+CHILD_PID=
+trap guard_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+SAFE_GPU_RUN_ACTIVE=1 setsid -- "$@" &
+CHILD_PID=$!
 
 start_us=${EPOCHREALTIME/./}
 next_log_us=0
@@ -267,17 +294,14 @@ while kill -0 "$CHILD_PID" 2>/dev/null; do
   fi
   sleep 0.02
 done
-trap - INT TERM
+rc=0
+wait "$CHILD_PID" || rc=$?
 
-set +e
-wait "$CHILD_PID"
-rc=$?
-set -e
-
-if [[ -z "$aborted" ]] && kill -0 -- "-$CHILD_PID" 2>/dev/null; then
-  aborted="workload exited with helpers still running"
+if kill -0 -- "-$CHILD_PID" 2>/dev/null; then
+  aborted=${aborted:-"workload exited with helpers still running"}
   signal_job KILL
 fi
+trap - EXIT HUP INT TERM QUIT PIPE
 if [[ -z "$aborted" ]] && ! sample; then
   aborted=$reason
 fi

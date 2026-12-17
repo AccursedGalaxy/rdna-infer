@@ -36,7 +36,7 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
                                     size_t *system_tokens = nullptr);
 
 // Assistant history after the generation prompt, including the turn terminator.
-std::vector<uint32_t> tokenize_reply(const Tokenizer &, const ChatMessage &, bool thinking);
+std::vector<uint32_t> tokenize_reply(const Tokenizer &, const ChatMessage &, const ChatRequest &);
 
 struct StreamDelta {
     std::string reasoning_delta, content_delta;

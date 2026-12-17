@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -142,6 +143,48 @@ class Guard(unittest.TestCase):
         self.assertIn("REFUSED: VRAM reserve", self.invoke().stderr)
         self.cpu.unlink()
         self.assertIn("REFUSED: sensor read failure", self.invoke().stderr)
+
+    def test_invalid_duration_before_launch(self):
+        marker = self.guard.parent / "started"
+        for flag, values in (("--timeout", ["0", "-1", "abc", "1.5", "1" * 24]),
+                             ("--cooldown", ["-1", "abc", "0.5", "1" * 24]),
+                             ("--max-junction", ["abc"])):
+            for args in ([flag], [flag, "--"], *([flag, v, "--"] for v in values)):
+                with self.subTest(args=args):
+                    cmd = [self.guard, *args]
+                    if len(args) > 1:
+                        cmd.extend(["touch", marker])
+                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(flag, result.stderr)
+        time.sleep(.1)
+        self.assertFalse(marker.exists())
+
+    def test_unexpected_exit_kills_group(self):
+        # Fail the supervisor's polling command after setsid and helper startup.
+        ready = self.guard.parent / "ready"
+        marker = self.guard.parent / "survived"
+        poll = self.guard.parent / "sleep"
+        poll.write_text('#!/bin/sh\nif test -f ready; then exit 37; fi\nexec /bin/sleep "$@"\n')
+        poll.chmod(0o700)
+        child = ("import pathlib, subprocess, time; "
+                 "subprocess.Popen(['/bin/sh', '-c', '/bin/sleep .4; touch survived']); "
+                 "pathlib.Path('ready').touch(); time.sleep(.4); pathlib.Path('survived').touch()")
+        result = subprocess.run([self.guard, "--", sys.executable, "-c", child], cwd=self.guard.parent,
+                                env=dict(os.environ, PATH=f"{self.guard.parent}:{os.environ['PATH']}"),
+                                capture_output=True, text=True, timeout=4)
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertTrue(ready.exists())
+        time.sleep(.5)
+        self.assertFalse(marker.exists())
+
+    def test_signal_kills_group(self):
+        child = ("import os, signal, subprocess, time; "
+                 "subprocess.Popen(['sleep', '7']); "
+                 "os.kill(os.getppid(), signal.SIGHUP); time.sleep(7)")
+        # Either survivor would hold the output pipe beyond invoke's timeout.
+        result = self.invoke(sys.executable, "-c", child)
+        self.assertEqual(result.returncode, 129, result.stderr)
 
     def test_abort(self):
         for path, limit, reason in [(self.cpu, 90000, "CPU Tctl"), (self.gpu, 95000, "GPU junction")]:

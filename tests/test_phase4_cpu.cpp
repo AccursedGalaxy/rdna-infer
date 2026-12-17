@@ -118,6 +118,9 @@ struct MockEngine final : Engine {
         std::binary_semaphore started{0}, resume{0};
     };
     DecodePause *pause_decode = nullptr;
+    DecodePause *pause_prefill = nullptr;
+    size_t chunk = UINT32_MAX;
+    mutable size_t snapshots = 0;
     float result = 0;
 
     const ModelManifest &manifest() const override { return model; }
@@ -143,10 +146,21 @@ struct MockEngine final : Engine {
         result = float(live.back());
         return {&result, 1};
     }
-    std::span<const float> prefill(std::span<const uint32_t> ids, uint32_t start) override {
+    std::span<const float> prefill(std::span<const uint32_t> ids, uint32_t start,
+                                   const CheckCancel &check = {}) override {
         step = 0;
-        auto out = advance(ids, start);
-        totals.prefill_tokens += ids.size() - start;
+        std::span<const float> out;
+        do {
+            if (check) check();
+            auto end = std::min(ids.size(), start + chunk);
+            out = advance(ids.first(end), start);
+            totals.prefill_tokens += end - start;
+            start = end;
+            if (auto pause = std::exchange(pause_prefill, nullptr)) {
+                pause->started.release();
+                if (!pause->resume.try_acquire_for(std::chrono::seconds(3))) throw std::runtime_error("Prefill timeout");
+            }
+        } while (start < ids.size());
         return out;
     }
     std::span<const float> decode(std::span<const uint32_t> ids) override {
@@ -160,7 +174,11 @@ struct MockEngine final : Engine {
         }
         return out;
     }
-    StateSnapshot snapshot() const override { return {current_pos(), live, kv}; }
+    size_t snapshot_bytes(uint32_t pos) const override { return sizeof(StateSnapshot) + 5ull * pos; }
+    StateSnapshot snapshot() const override {
+        ++snapshots;
+        return {current_pos(), live, kv};
+    }
     bool supports_spec_verify() const override { return speculative; }
     std::span<const float> verify_draft(std::span<const uint32_t> ids, uint32_t n) override {
         if (!pending.empty() || !n || ids.size() != live.size() + n + 1 || ids.size() >= context ||
@@ -365,6 +383,29 @@ void test_spec_decode() {
     for (size_t i = 0; i < spec.size(); ++i) CHECK(std::abs(spec[i] - normal[i]) < 400);
 }
 
+void test_checkpoint_budget() {
+    MockEngine e;
+    PrefixCache cache(e.snapshot_bytes(8));
+    cache.prefill(e, Ids(9, 1));
+    CHECK(!e.snapshots && !cache.size());
+    cache.prefill(e, Ids(8, 2));
+    CHECK(e.snapshots == 1 && cache.size() == 1);
+    cache.save_checkpoint(e, e.live, true);
+    cache.save_checkpoint(e, e.live);
+    CHECK(e.snapshots == 2 && cache.system_count() == 1);
+}
+
+void test_cancel_checkpoint_segments() {
+    MockEngine e;
+    PrefixCache cache;
+    rejects([&] {
+        cache.prefill(e, Ids(60, 1), 10, 0, [&] {
+            if (e.current_pos() == 10) throw std::runtime_error("Cancelled");
+        });
+    });
+    CHECK(e.totals.prefill_tokens == 10 && !e.snapshots);
+}
+
 void test_prefix_cache() {
     MockEngine e;
     PrefixCache cache;
@@ -509,13 +550,34 @@ void test_manifest(const fs::path &dir) {
         "vocab_size":300,"bos_token_id":-1,"eos_token_id":257,"pad_token_id":257,
         "add_bos_token":false,"add_eos_token":true,"stop_token_ids":[257],
         "tokenizer_file":"tokenizer.bin","slabs_index":"full.tsv","chat_format":"qwen4",
-        "tool_format":"qwen4_xml","arch_params":{"block_count":41}})";
+        "tool_format":"qwen4_xml","arch_params":{"block_count":41,"nextn_predict_layers":1,
+        "full_attention_interval":4,"embedding_length":2048,"expert_count":256,"expert_used_count":8,
+        "expert_feed_forward_length":512,"expert_shared_feed_forward_length":512,
+        "attention.head_count":16,"attention.head_count_kv":2,"attention.key_length":256,
+        "attention.value_length":256,"ssm.conv_kernel":4,"ssm.state_size":128,"ssm.group_count":16,
+        "ssm.time_step_rank":32,"ssm.inner_size":4096}})";
     std::ofstream(path) << text;
     auto m = ModelManifest::load(dir);
     CHECK(!m.mtp_index && m.slabs_index == "full.tsv" && m.vocab_size == 300);
     CHECK(m.bos_token_id == -1 && m.add_eos_token && !m.add_bos_token);
     CHECK(m.stop_token_ids == Ids{257} && m.arch_params.at("block_count") == 41);
     auto root = json::parse(text);
+    auto malformed = root;
+    auto &fields = malformed.get<Value::Object>();
+    auto &dims = std::ranges::find(fields, "arch_params", &Value::Object::value_type::first)->second.get<Value::Object>();
+    for (auto [key, bad] : std::initializer_list<std::pair<std::string_view, int64_t>>{
+             {"full_attention_interval", 0}, {"full_attention_interval", 48}, {"full_attention_interval", 3},
+             {"block_count", 1}, {"attention.head_count_kv", 1}, {"attention.head_count", UINT32_MAX},
+             {"ssm.time_step_rank", UINT32_MAX}, {"ssm.inner_size", 1}, {"expert_feed_forward_length", 0}}) {
+        auto &value = std::ranges::find(dims, key, &Value::Object::value_type::first)->second;
+        value = bad;
+        std::ofstream(path) << malformed.dump();
+        rejects([&] { ModelManifest::load(dir); });
+        value = m.arch_params.at(key);
+    }
+    std::erase_if(dims, [](const auto &field) { return field.first == "embedding_length"; });
+    std::ofstream(path) << malformed.dump();
+    rejects([&] { ModelManifest::load(dir); });
     root.get<Value::Object>().emplace_back("mtp_index", "mtp.tsv");
     std::ofstream(path) << root.dump();
     CHECK(ModelManifest::load(dir).mtp_index == "mtp.tsv");
@@ -581,7 +643,7 @@ void fixture(const fs::path &path, std::string_view pre = "qwen4") {
     for (auto tag : {"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
                      "<a>", "<a>b"}) {
         str(tag);
-        f.put(3);
+        f.put(pre == "qwen35" && !std::string_view(tag).starts_with("<|") ? 4 : 3);
     }
     for (auto s :
          {"ba", "ab", "hi", "hix", "Ġhi", "ĠĠ", "ĊĊ", "!Ċ", "12", ".a", "'S", "eÌģ", "word", "Ã©x"}) {
@@ -699,6 +761,45 @@ void test_sampler() {
 
 const std::array<ToolSpec, 1> tools = {{{json::parse(
     R"({"name":"run","parameters":{"properties":{"n":{"type":"integer"},"speed":{"type":"number"},"yes":{"type":"boolean"},"tags":{"type":"array"},"obj":{"type":"object"},"s":{"type":"string"}}}})")}}};
+
+void test_qwen35_chat(const Tokenizer &t) {
+    CHECK(t.encode("<think></think><tool_call></tool_call>", true) == Ids{think, end_think, tool, end_tool});
+    CHECK(t.encode("<think>") != Ids{think});
+    std::vector<ChatMessage> msgs{{"system", " rules "}, {"user", " ask "}};
+    const std::array<ToolSpec, 1> tools{{{json::parse(R"({"type":"function","function":{"name":"run"}})")}}};
+    for (bool thinking : {true, false}) {
+        ChatRequest opts{thinking ? "high" : "off", true, {}, "qwen35"};
+        auto prompt = tokenize_chat(t, msgs, tools, opts);
+        auto text = t.decode(prompt);
+        CHECK(text.starts_with("<|im_start|>system\n# Tools\n\nYou have access"));
+        CHECK(text.find("</IMPORTANT>\n\nrules<|im_end|>\n<|im_start|>user\nask<|im_end|>\n") != text.npos);
+        CHECK(text.ends_with(thinking ? "<think>\n" : "<think>\n\n</think>\n\n"));
+        ChatMessage answer{"assistant", " result ", thinking ? " why " : "",
+                           {{"a", "run", json::parse(R"({"n":2})")}, {"b", "next"}}};
+        auto suffix = tokenize_reply(t, answer, opts);
+        prompt.insert(prompt.end(), suffix.begin(), suffix.end());
+        auto history = msgs;
+        history.push_back(answer);
+        history.push_back({"tool", " first ", "", {}, "a"});
+        history.push_back({"tool", "second", "", {}, "b"});
+        auto next = tokenize_chat(t, history, tools, opts);
+        CHECK(std::ranges::mismatch(prompt, next).in1 == prompt.end());
+        if (thinking) {
+            history[2].content = "<think>\nwhy\n</think>\n\nresult";
+            history[2].reasoning_content.clear();
+            CHECK(tokenize_chat(t, history, tools, opts) == next);
+        }
+        text = t.decode(next);
+        CHECK(text.find(thinking ? "<think>\nwhy\n</think>\n\nresult" : "<think>\n\n</think>\n\nresult") != text.npos);
+        CHECK(text.find("result\n\n<tool_call>\n<function=run>\n<parameter=n>\n2\n</parameter>\n"
+                        "</function>\n</tool_call>\n<tool_call>\n<function=next>\n</function>\n</tool_call>"
+                        "<|im_end|>\n<|im_start|>user\n<tool_response>\nfirst\n</tool_response>\n"
+                        "<tool_response>\nsecond\n</tool_response><|im_end|>\n") != text.npos);
+        history.push_back({"user", "more"});
+        opts.preserve_thinking = false;
+        CHECK(t.decode(tokenize_chat(t, history, tools, opts)).find("assistant\nresult\n\n<tool_call>") != text.npos);
+    }
+}
 
 void test_chat(const Tokenizer &t) {
     std::vector<ChatMessage> msgs = {{"developer", "rules"},
@@ -902,6 +1003,32 @@ void script(MockEngine &e, const Tokenizer &t, const std::string &text) {
     e.totals.cache_slots = 47;
     e.script = t.encode(text, true);
     e.script.push_back(stop);
+}
+
+void test_qwen35_reuse(const Tokenizer &t) {
+    for (auto [thinking, call] : {std::pair{true, false}, {false, false}, {true, true}, {false, true}}) {
+        MockEngine e;
+        std::string reply = thinking ? " why\n</think>\n\n ready" : " ready";
+        if (call) reply += "<tool_call>\n<function=run>\n</function>\n</tool_call>";
+        script(e, t, reply);
+        e.model.arch = "qwen35moe";
+        e.model.chat_format = "qwen35";
+        ServerConfig config;
+        config.port = 0;
+        config.default_reasoning_effort = thinking ? "high" : "off";
+        Loopback service(e, t, config);
+        std::string first = R"({"temperature":0,)";
+        if (call) first += R"("tools":[{"type":"function","function":{"name":"run"}}],)";
+        first += R"("messages":[{"role":"user","content":"ask"})";
+        auto result = service.chat(first + "]}");
+        auto &usage = result.at("usage");
+        if (call) CHECK(choice(result).at("finish_reason") == "tool_calls");
+        auto followup = call ? R"(,{"role":"tool","tool_call_id":"call_1","content":"done"}]})"
+                             : R"(,{"role":"user","content":"more"}]})";
+        auto next = service.chat(first + "," + choice(result).at("message").dump() + followup);
+        CHECK(count(next.at("usage").at("prompt_tokens_details"), "cached_tokens") ==
+              count(usage, "prompt_tokens") + count(usage, "completion_tokens"));
+    }
 }
 
 void test_spec_stream(const Tokenizer &t) {
@@ -1109,6 +1236,32 @@ void test_projects(const Tokenizer &t) {
     }
     CHECK(t.decode(e.live).find("effort is set to low.") != std::string::npos);
     CHECK(e.restores == 2);
+}
+
+void test_prefill_disconnect(const Tokenizer &t) {
+    ServerConfig config;
+    config.port = 0;
+    MockEngine e;
+    script(e, t, "ok");
+    MockEngine::DecodePause pause;
+    e.chunk = 8;
+    e.pause_prefill = &pause;
+    {
+        Loopback service(e, t, config);
+        {
+            Client client;
+            client.request(service.server.bound_port(), Loopback::post(
+                R"({"messages":[{"role":"user","content":"long question"}]})"));
+            CHECK(pause.started.try_acquire_for(std::chrono::seconds(2)));
+            linger reset{1, 0};
+            CHECK(!setsockopt(client.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset));
+        }
+        pause.resume.release();
+        auto next = service.chat(R"({"messages":[{"role":"user","content":"retry"}],"max_tokens":1})");
+        CHECK(count(next.at("usage").at("prompt_tokens_details"), "cached_tokens") == 0);
+    }
+    CHECK(e.resets == 1 && e.totals.decode_tokens == 1);
+    CHECK(e.totals.prefill_tokens == e.chunk + e.live.size() - 1);
 }
 
 void test_disconnect(const Tokenizer &t) {
@@ -1525,6 +1678,52 @@ void test_verify_prefetch() {
     CHECK(plan.l1_hits == 22 && plan.l2_ram_hits == 1 && plan.l3_misses == 9);
 }
 
+void test_failed_expert_transfer() {
+    TempDir tmp;
+    auto path = tmp.path / "bank0.slab";
+    std::ofstream(path, std::ios::binary) << std::string(4096, 'a');
+    IoUringBankReader reader, prefetch;
+    reader.open_banks(tmp.path, 1);
+    prefetch.open_banks(tmp.path, 1);
+    alignas(4096) std::array<char, 3 * 4096> buf{};
+    ZeroD2HTierPlanner planner;
+    planner.init(1, 8, 8, 8);
+    ZeroD2HTierPlanner::TransferPlan plan;
+    bool busy = false;
+    auto run = [&] {
+        planner.run_batch([&] {
+            planner.resolve_into({0, 1}, plan);
+            auto loc = planner.admit_prefetch(2);
+            busy = planner.ram_busy.at(loc.slot);
+            prefetch.submit_batch({{0, 4096, 4096, buf.data() + 8192}});
+            reader.read_batch_sync({{0, 4096, 4096, buf.data()}, {0, 0, 4096, buf.data() + 4096}});
+        }, [&] {
+            reader.discard_batch();
+            prefetch.discard_batch();
+        });
+    };
+    rejects(run);
+    CHECK(busy && plan.l3_misses == 2 && !planner.failed);
+    CHECK(std::ranges::count(planner.ram_busy, 1) == 0);
+    std::ofstream(path, std::ios::app | std::ios::binary) << std::string(4096, 'b');
+    planner.run_batch([&] {
+        planner.resolve_into({0, 1, 2}, plan);
+        reader.read_batch_sync({{0, 4096, 4096, buf.data()}});
+        prefetch.read_batch_sync({{0, 0, 4096, buf.data() + 8192}});
+    }, [] {});
+    CHECK(!plan.l1_hits && plan.nvme_reads.size() == 3 && plan.h2d.size() == 3);
+    CHECK(buf.front() == 'b' && buf.back() == 'a');
+    planner.resolve_into({1}, plan);
+    CHECK(plan.l1_hits == 1 && plan.h2d.empty());
+    // A failed drain must prevent the next batch from using pending destinations.
+    rejects([&] {
+        planner.run_batch([] { throw std::runtime_error("read failed"); },
+                          [] { throw std::runtime_error("drain failed"); });
+    });
+    CHECK(planner.failed);
+    rejects([&] { planner.run_batch([] {}, [] {}); });
+}
+
 void test_prefetch_reader() {
     TempDir tmp;
     alignas(4096) std::array<char, 16 * 4096> bytes{};
@@ -1572,6 +1771,24 @@ void test_route_prefetch() {
     CHECK(hints.size() == 4 && hints[0] == 1 * 256u + 20u && hints[1] == 1 * 256u + 21u);
 }
 
+void test_sparse_route_history() {
+    RoutePrefetcher rp;
+    rp.init(48);
+    rp.record_token_layer(1, 4096, 47, {11});
+    rp.record_token_layer(2, 128, 0, {22});
+    rp.record_token_layer(3, 128, 48, {33});
+    CHECK(rp.cur_turn.at(4096).by_layer.at(47)[0] == 11);
+    CHECK(rp.cur_turn.at(128).by_layer.at(0)[0] == 22);
+    rp.record_token_layer(4, 128, 1, {44});
+    CHECK(rp.cur_turn.at(128).by_layer.at(0)[0] == 0);
+    rp.begin_turn();
+    CHECK(rp.bigram_idx.empty());
+    rp.reset();
+    CHECK(rp.prev_turn.empty() && rp.cur_turn.empty() && rp.trans.at(0).total == 0);
+    rp.record_token_layer(5, 128, 47, {55});
+    CHECK(rp.cur_turn.at(128).by_layer.at(47)[0] == 55);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1582,8 +1799,12 @@ int main(int argc, char **argv) {
         test_tiered_cache();
         test_verify_prefetch();
         test_prefetch_reader();
+        test_failed_expert_transfer();
         test_route_prefetch();
+        test_sparse_route_history();
         test_prefix_cache();
+        test_checkpoint_budget();
+        test_cancel_checkpoint_segments();
         test_manifest(dir.path);
         auto path = dir.path / "tokenizer.bin";
         fixture(path);
@@ -1601,6 +1822,12 @@ int main(int argc, char **argv) {
         test_projects(t);
         test_server_limits(t);
         test_disconnect(t);
+        test_prefill_disconnect(t);
+        auto qwen_path = dir.path / "qwen35.bin";
+        fixture(qwen_path, "qwen35");
+        Tokenizer qwen(qwen_path);
+        test_qwen35_chat(qwen);
+        test_qwen35_reuse(qwen);
         if (argc > 1) test_reference(argv[1], argc > 2 ? argv[2] : "");
         if (argc > 3) test_capture(argv[3]);
         std::cout << "Phase 4 CPU passed (" << checks << " checks)\n";

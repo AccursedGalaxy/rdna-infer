@@ -15,7 +15,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ libvulkan-dev glslc spirv-tools python3
+            cmake ninja-build g++ libvulkan-dev liburing-dev glslc spirv-tools python3
 
       - name: Configure and build
         run: |

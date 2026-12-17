@@ -705,8 +705,11 @@ void Server::handle(int fd) {
         size_t cached = 0;
         const char *reason = "stop";
         bool loop_broken = false;
+        bool prefilled = false;
         try {
-            auto logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride, r.system_tokens);
+            auto logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride, r.system_tokens,
+                                         [&] { conn.check(); });
+            prefilled = true;
             auto count = engine_.stats().prefill_tokens - before.prefill_tokens;
             cached = prompt - count;
             bool matched = false;
@@ -747,7 +750,7 @@ void Server::handle(int fd) {
                 reason = "length";
 
             if (!matched && ids.size() - prompt < limit && r.chat.preserve_thinking) {
-                auto reply = tokenize_reply(tokenizer_, response.assistant, r.chat.effort() != "off");
+                auto reply = tokenize_reply(tokenizer_, response.assistant, r.chat);
                 auto end = tokenizer_.encode("<|im_end|>\n", true);
                 r.prompt.insert(r.prompt.end(), reply.begin(), reply.end());
                 Tokens history = ids;
@@ -759,6 +762,11 @@ void Server::handle(int fd) {
             }
             response.finish(reason, prompt, cached, ids.size() - prompt, r.include_usage);
         } catch (const Disconnected &) {
+            if (!prefilled) {
+                cache_.record_live({});
+                engine_.reset();
+                return;
+            }
             cache_.record_live(std::span(ids).first(engine_.current_pos()));
             ids.resize(engine_.current_pos());
             reason = "disconnected";

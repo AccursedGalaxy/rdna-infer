@@ -60,12 +60,14 @@ public:
     void save_checkpoint(const Engine &engine, Tokens tokens, bool system = false) {
         if (tokens.size() != engine.current_pos()) throw std::invalid_argument("Wrong checkpoint position");
         if (!limit_ || tokens.empty()) return;
+        const auto available = system ? limit_ : limit_ - system_bytes_;
+        if (engine.snapshot_bytes(engine.current_pos()) > available) return;
         auto snap = engine.snapshot();
         if (snap.pos != tokens.size() || !std::ranges::equal(snap.token_history, tokens))
             throw std::invalid_argument("Checkpoint tokens differ from live state");
         const auto bytes = snap.byte_size();
         // Turn and stride checkpoints can only use the remaining host memory.
-        if (bytes > limit_ || (!system && bytes > limit_ - system_bytes_)) return;
+        if (bytes > available) return;
         auto &list = system ? systems_ : saved_;
         for (auto it = list.begin(); it != list.end(); ++it) {
             if (it->token_history == snap.token_history) {
@@ -91,8 +93,10 @@ public:
         used_ += bytes;
     }
 
-    std::span<const float> prefill(Engine &engine, Tokens prompt, uint32_t interval = 0, size_t system = 0) {
+    std::span<const float> prefill(Engine &engine, Tokens prompt, uint32_t interval = 0, size_t system = 0,
+                                   const Engine::CheckCancel &check = {}) {
         if (prompt.empty()) throw std::invalid_argument("Empty prompt");
+        if (check) check();
         if (!limit_ || system >= prompt.size()) system = 0;
         // A live or longer turn hit also counts as use of the project's system prompt.
         for (auto it = systems_.begin(); it != systems_.end(); ++it) {
@@ -106,13 +110,15 @@ public:
             size_t end = interval ? size_t(start) + interval : system;
             if (start < system) end = std::min(end, system);
             auto part = prompt.first(end);
-            engine.prefill(part, start);
+            engine.prefill(part, start, check);
             record_live(part);
+            if (check) check();
             save_checkpoint(engine, part, end == system);
             start = end;
         }
-        auto logits = engine.prefill(prompt, start);
+        auto logits = engine.prefill(prompt, start, check);
         record_live(prompt);
+        if (check) check();
         // A short question already has a system snapshot and the reply gets its own checkpoint.
         if (!system || start != system || prompt.size() - start > EngineConfig{}.prefill_chunk)
             save_checkpoint(engine, prompt);

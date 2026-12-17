@@ -2,6 +2,7 @@
 
 #include "manifest.hpp"
 
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -38,13 +39,15 @@ struct StateSnapshot {
 
 class Engine {
 public:
+    using CheckCancel = std::function<void()>;
     virtual ~Engine() = default;
     virtual const ModelManifest &manifest() const = 0;
     virtual uint32_t max_context() const = 0;
     virtual uint32_t current_pos() const = 0;
 
     // Logits remain valid until the next state-changing operation.
-    virtual std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos) = 0;
+    virtual std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos,
+                                           const CheckCancel &check = {}) = 0;
     virtual std::span<const float> decode(std::span<const uint32_t> full_tokens) = 0;
     virtual bool supports_spec_verify() const { return false; }
     // Verify one pending token and its draft. Commit the pending token plus the accepted prefix.
@@ -52,6 +55,7 @@ public:
     virtual void commit_verified(uint32_t) {}
     // Lowest vocabulary ID at the maximum of the current logits.
     virtual uint32_t greedy_token() const = 0;
+    virtual size_t snapshot_bytes(uint32_t pos) const = 0;
     virtual StateSnapshot snapshot() const = 0;
     virtual void restore(const StateSnapshot &snap) = 0;
     virtual void reset() = 0;

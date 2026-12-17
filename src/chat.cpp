@@ -81,7 +81,28 @@ public:
              "{parameter-value}\n</parameter>\n</function>\n");
         control(tool_close);
     }
-    void call(const ToolCall &call) {
+    void qwen35_tools(std::span<const ToolSpec> specs) {
+        text("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+        for (const auto &spec : specs) {
+            text(signature(spec));
+            text("\n");
+        }
+        text("</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n");
+        control(tool_open);
+        text("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+             "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\n"
+             "multiple lines\n</parameter>\n</function>\n");
+        control(tool_close);
+        text("\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner "
+             "<function=...></function> block must be nested within ");
+        control(tool_open);
+        control(tool_close);
+        text(" XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your "
+             "function call in natural language BEFORE the function call, but NOT after\n- If there is no function "
+             "call available, answer the question like normal with your current knowledge and do not tell the user "
+             "about function calls\n</IMPORTANT>");
+    }
+    void call(const ToolCall &call, bool qwen35) {
         control(tool_open);
         text("\n<function=");
         text(call.name);
@@ -92,6 +113,10 @@ public:
             text(">\n");
             if (value.is<std::string>())
                 text(value.get<std::string>());
+            else if (qwen35 && value.is<bool>())
+                text(value.get<bool>() ? "True" : "False");
+            else if (qwen35 && value.is<std::nullptr_t>())
+                text("None");
             else
                 text(value.dump(true));
             text("\n</parameter>\n");
@@ -99,13 +124,41 @@ public:
         text("</function>\n");
         control(tool_close);
     }
-    void reply(const ChatMessage &msg, bool thinking, bool preserve) {
-        if (thinking) {
-            if (preserve) text(trim(msg.reasoning_content));
+    void generation(bool thinking, bool qwen35) {
+        control(think_open);
+        if (qwen35) text(thinking ? "\n" : "\n\n");
+        if (!thinking) {
             control(think_close);
+            if (qwen35) text("\n\n");
         }
-        text(trim(msg.content));
-        for (const auto &item : msg.tool_calls) call(item);
+        // Keep the generation boundary even when the reply starts with a newline.
+        flush();
+    }
+    void reply(const ChatMessage &msg, bool thinking, bool preserve, bool qwen35) {
+        auto content = trim(msg.content);
+        auto reasoning = trim(msg.reasoning_content);
+        if (qwen35 && msg.reasoning_content.empty()) {
+            // Some clients replay the original inline reasoning instead of a separate field.
+            if (auto end = content.find(think_close); end != content.npos) {
+                reasoning = content.substr(0, end);
+                if (auto start = reasoning.rfind(think_open); start != reasoning.npos)
+                    reasoning.remove_prefix(start + think_open.size());
+                reasoning = trim(reasoning);
+                content.remove_prefix(content.rfind(think_close) + think_close.size());
+                while (content.starts_with('\n')) content.remove_prefix(1);
+            }
+        }
+        if (thinking) {
+            if (preserve) text(reasoning);
+            if (qwen35) text("\n");
+            control(think_close);
+            if (qwen35) text("\n\n");
+        }
+        text(content);
+        for (size_t i = 0; i < msg.tool_calls.size(); ++i) {
+            if (qwen35) text(i ? "\n" : content.empty() ? "" : "\n\n");
+            call(msg.tool_calls[i], qwen35);
+        }
     }
     void start(std::string_view role) {
         control("<|im_start|>");
@@ -219,9 +272,9 @@ std::string ChatRequest::effort() const {
     return result;
 }
 
-std::vector<uint32_t> tokenize_reply(const Tokenizer &tokenizer, const ChatMessage &message, bool thinking) {
+std::vector<uint32_t> tokenize_reply(const Tokenizer &tokenizer, const ChatMessage &message, const ChatRequest &options) {
     Prompt p(tokenizer);
-    p.reply(message, thinking, true);
+    p.reply(message, options.effort() != "off", true, options.format == "qwen35");
     p.end();
     return p.finish();
 }
@@ -231,6 +284,7 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
     Prompt p(tokenizer);
     auto effort = options.effort();
     const bool qwen35 = options.format == "qwen35";
+    size_t first = 0;
     if (!qwen35) {
         p.start("system");
         p.text("Reasoning effort is set to ");
@@ -240,18 +294,30 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
         p.end();
     } else if (!tools.empty()) {
         p.start("system");
-        p.tools(tools);
+        p.qwen35_tools(tools);
+        if (!messages.empty() && (messages.front().role == "system" || messages.front().role == "developer")) {
+            auto content = trim(messages.front().content);
+            if (!content.empty()) {
+                p.text("\n\n");
+                p.text(content);
+            }
+            ++first;
+        }
         p.end();
     }
 
     size_t last_user = 0;
     if (!options.preserve_thinking)
         for (size_t i = 0; i < messages.size(); ++i)
-            if (messages[i].role == "user") last_user = i;
+            if (messages[i].role == "user") {
+                auto content = trim(messages[i].content);
+                if (!qwen35 || !content.starts_with("<tool_response>") || !content.ends_with("</tool_response>"))
+                    last_user = i;
+            }
 
     std::unordered_map<std::string, size_t> positions;
     if (system_tokens) *system_tokens = 0;
-    for (size_t i = 0; i < messages.size();) {
+    for (size_t i = first; i < messages.size();) {
         auto &msg = messages[i];
         if (system_tokens && msg.role != "system" && msg.role != "developer") {
             if (i || !tools.empty()) *system_tokens = p.flush();
@@ -264,16 +330,19 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
                 if (!positions.contains(messages[i].tool_call_id)) resolved = false;
                 run.push_back(&messages[i++]);
             }
-            if (resolved)
+            if (resolved && !qwen35)
                 std::stable_sort(run.begin(), run.end(), [&](auto a, auto b) {
                     return positions.at(a->tool_call_id) < positions.at(b->tool_call_id);
                 });
             if (qwen35) {
                 p.start("user");
                 for (auto *result : run) {
-                    p.text("<tool_response>\n");
-                    p.text(result->content);
-                    p.text("\n</tool_response>\n");
+                    if (result != run.front()) p.text("\n");
+                    p.control("<tool_response>");
+                    p.text("\n");
+                    p.text(trim(result->content));
+                    p.text("\n");
+                    p.control("</tool_response>");
                 }
                 p.end();
             } else {
@@ -288,11 +357,14 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
         }
         if (msg.role == "system" || msg.role == "developer" || msg.role == "user") {
             p.start(msg.role == "developer" ? "system" : msg.role);
-            p.text(msg.content);
+            p.text(qwen35 ? trim(msg.content) : std::string_view(msg.content));
         } else if (msg.role == "assistant") {
             p.start("assistant");
-            p.control(think_open);
-            p.reply(msg, true, i >= last_user);
+            const bool include = !qwen35 || options.preserve_thinking || i > last_user;
+            const bool thinking = !qwen35 || effort != "off" || !msg.reasoning_content.empty() ||
+                                  msg.content.find(think_close) != std::string::npos;
+            if (include) p.generation(thinking, qwen35);
+            p.reply(msg, include && thinking, i >= last_user, qwen35);
             positions.clear();
             for (size_t j = 0; j < msg.tool_calls.size(); ++j) {
                 const auto &call = msg.tool_calls[j];
@@ -304,18 +376,7 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
         ++i;
     }
     p.start("assistant");
-    p.control(think_open);
-    if (qwen35) {
-        if (effort == "off") {
-            p.text("\n\n");
-            p.control(think_close);
-            p.text("\n\n");
-        } else {
-            p.text("\n");
-        }
-    } else if (effort == "off") {
-        p.control(think_close);
-    }
+    p.generation(effort != "off", qwen35);
     return p.finish();
 }
 
