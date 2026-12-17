@@ -453,11 +453,14 @@ struct ZeroD2HTierPlanner {
     using Tier = ExclusiveTierPlanner::Tier;
     using Loc = ExclusiveTierPlanner::Loc;
 
+    enum class H2DSrc : uint8_t { Stage = 0, L2Gtt = 1, L2Ram = 2 };
+
     struct NvmeToGtt {
         uint32_t key;
-        uint32_t gtt_slot; // NIL => use stage_idx
+        uint32_t gtt_slot; // NIL => not targeting L2-GTT
         uint32_t l1_slot;
-        uint32_t stage_idx;
+        uint32_t stage_idx; // NIL => not targeting stage
+        uint32_t ram_slot = SlotLRU::NIL; // != NIL => direct O_DIRECT NVMe -> L2-RAM
     };
     struct RamCopy {
         uint32_t gtt_slot;
@@ -469,7 +472,7 @@ struct ZeroD2HTierPlanner {
         uint32_t l1_slot;
     };
     struct GpuH2D {
-        bool from_stage;
+        H2DSrc src;
         uint32_t src_slot;
         uint32_t l1_slot;
     };
@@ -488,14 +491,17 @@ struct ZeroD2HTierPlanner {
 
     uint32_t total_keys = 0;
     uint32_t epoch = 1;
+    bool direct_ram_dma = false;
     std::vector<uint32_t> l1_slot;
     std::vector<Loc> l2_loc;
     SegmentedSlotLRU l1;
     SlotLRU l2_gtt, l2_ram;
 
-    void init(uint32_t layers, uint32_t l1_cap, uint32_t l2_gtt_cap, uint32_t l2_ram_cap) {
+    void init(uint32_t layers, uint32_t l1_cap, uint32_t l2_gtt_cap, uint32_t l2_ram_cap,
+              bool direct_ram = false) {
         total_keys = layers * 256;
         epoch = 1;
+        direct_ram_dma = direct_ram;
         l1_slot.assign(total_keys, SlotLRU::NIL);
         l2_loc.assign(total_keys, Loc{});
         l1.init(l1_cap, 70);
@@ -538,6 +544,19 @@ struct ZeroD2HTierPlanner {
         l2_gtt.move_to_mru(gtt_slot);
         l2_loc[k] = {Tier::L2Gtt, gtt_slot};
         return gtt_slot;
+    }
+
+    uint32_t allocate_ram_slot(uint32_t k) {
+        if (l2_ram.cap == 0) return SlotLRU::NIL;
+        uint32_t ram_slot = l2_ram.try_pick_victim(epoch);
+        if (ram_slot == SlotLRU::NIL) return SlotLRU::NIL;
+        l2_ram.pin[ram_slot] = epoch;
+        uint32_t old_ram_key = l2_ram.key[ram_slot];
+        if (old_ram_key != SlotLRU::NIL) l2_loc[old_ram_key] = Loc{};
+        l2_ram.key[ram_slot] = k;
+        l2_ram.move_to_mru(ram_slot);
+        l2_loc[k] = {Tier::L2Ram, ram_slot};
+        return ram_slot;
     }
 
     void resolve_into(const std::vector<uint32_t> &keys, TransferPlan &plan) {
@@ -584,28 +603,60 @@ struct ZeroD2HTierPlanner {
             uint32_t ev_key = l1.key[dst_l1];
             if (ev_key != SlotLRU::NIL) {
                 l1_slot[ev_key] = SlotLRU::NIL; // Clean drop: ZERO D2H!
+                // Refresh evicted L1 expert in L2 so recently-hot experts stay in L2 instead of L1-resident duplicates.
+                Loc ev_l2 = l2_loc[ev_key];
+                if (ev_l2.tier == Tier::L2Gtt) l2_gtt.move_to_mru(ev_l2.slot);
+                else if (ev_l2.tier == Tier::L2Ram) l2_ram.move_to_mru(ev_l2.slot);
             }
 
             if (src.tier == Tier::L2Gtt) {
                 ++plan.l2_gtt_hits;
-                l2_gtt.move_to_mru(src.slot);
-                plan.h2d.push_back({false, src.slot, dst_l1});
+                plan.h2d.push_back({H2DSrc::L2Gtt, src.slot, dst_l1});
             } else if (src.tier == Tier::L2Ram) {
                 ++plan.l2_ram_hits;
-                l2_ram.move_to_mru(src.slot);
-                uint32_t stg = next_stage++;
-                plan.ram_to_stg.push_back({src.slot, stg, dst_l1});
-                plan.h2d.push_back({true, stg, dst_l1});
-            } else {
-                ++plan.l3_misses;
-                uint32_t gtt_slot = allocate_gtt_slot(k, plan);
-                if (gtt_slot != SlotLRU::NIL) {
-                    plan.nvme_reads.push_back({k, gtt_slot, dst_l1, SlotLRU::NIL});
-                    plan.h2d.push_back({false, gtt_slot, dst_l1});
+                if (direct_ram_dma) {
+                    plan.h2d.push_back({H2DSrc::L2Ram, src.slot, dst_l1});
                 } else {
                     uint32_t stg = next_stage++;
-                    plan.nvme_reads.push_back({k, SlotLRU::NIL, dst_l1, stg});
-                    plan.h2d.push_back({true, stg, dst_l1});
+                    plan.ram_to_stg.push_back({src.slot, stg, dst_l1});
+                    plan.h2d.push_back({H2DSrc::Stage, stg, dst_l1});
+                }
+            } else {
+                ++plan.l3_misses;
+                // When direct_ram_dma is active, stream NVMe directly into L2-RAM (zero bounce, zero gtt_to_ram)
+                // once any empty L2-GTT slots are filled.
+                bool has_empty_gtt = (l2_gtt.cap > 0 && l2_gtt.head != SlotLRU::NIL &&
+                                      l2_gtt.key[l2_gtt.head] == SlotLRU::NIL && l2_gtt.pin[l2_gtt.head] != epoch);
+                if (direct_ram_dma && l2_ram.cap > 0 && !has_empty_gtt) {
+                    uint32_t ram_slot = allocate_ram_slot(k);
+                    if (ram_slot != SlotLRU::NIL) {
+                        plan.nvme_reads.push_back({k, SlotLRU::NIL, dst_l1, SlotLRU::NIL, ram_slot});
+                        plan.h2d.push_back({H2DSrc::L2Ram, ram_slot, dst_l1});
+                    } else {
+                        uint32_t stg = next_stage++;
+                        plan.nvme_reads.push_back({k, SlotLRU::NIL, dst_l1, stg, SlotLRU::NIL});
+                        plan.h2d.push_back({H2DSrc::Stage, stg, dst_l1});
+                    }
+                } else {
+                    uint32_t gtt_slot = allocate_gtt_slot(k, plan);
+                    if (gtt_slot != SlotLRU::NIL) {
+                        plan.nvme_reads.push_back({k, gtt_slot, dst_l1, SlotLRU::NIL, SlotLRU::NIL});
+                        plan.h2d.push_back({H2DSrc::L2Gtt, gtt_slot, dst_l1});
+                    } else if (direct_ram_dma && l2_ram.cap > 0) {
+                        uint32_t ram_slot = allocate_ram_slot(k);
+                        if (ram_slot != SlotLRU::NIL) {
+                            plan.nvme_reads.push_back({k, SlotLRU::NIL, dst_l1, SlotLRU::NIL, ram_slot});
+                            plan.h2d.push_back({H2DSrc::L2Ram, ram_slot, dst_l1});
+                        } else {
+                            uint32_t stg = next_stage++;
+                            plan.nvme_reads.push_back({k, SlotLRU::NIL, dst_l1, stg, SlotLRU::NIL});
+                            plan.h2d.push_back({H2DSrc::Stage, stg, dst_l1});
+                        }
+                    } else {
+                        uint32_t stg = next_stage++;
+                        plan.nvme_reads.push_back({k, SlotLRU::NIL, dst_l1, stg, SlotLRU::NIL});
+                        plan.h2d.push_back({H2DSrc::Stage, stg, dst_l1});
+                    }
                 }
             }
 
@@ -614,6 +665,35 @@ struct ZeroD2HTierPlanner {
             l1_slot[k] = dst_l1;
             plan.l1_slots[i] = dst_l1;
         }
+    }
+
+    struct PrePromoteL1 {
+        H2DSrc src;
+        uint32_t src_slot; // gtt_slot or ram_slot
+        uint32_t l1_slot;
+    };
+
+    // Speculatively promote a predicted L+1 expert from L2-GTT or L2-RAM straight into L1 VRAM
+    // using the current `epoch` so none of layer L's 8 active L1 slots can ever be overwritten.
+    // Returns true if promoted (caller must DMA src_slot -> l1_slot before layer L+1 executes).
+    bool pre_promote_l1(uint32_t k, PrePromoteL1 &out) {
+        if (l1_slot[k] != SlotLRU::NIL) return false; // Already in L1!
+        Loc src = l2_loc[k];
+        if (src.tier != Tier::L2Gtt && src.tier != Tier::L2Ram) return false;
+        uint32_t dst_l1 = l1.pick_victim(epoch);
+        l1.pin[dst_l1] = epoch;
+        uint32_t ev_key = l1.key[dst_l1];
+        if (ev_key != SlotLRU::NIL) {
+            l1_slot[ev_key] = SlotLRU::NIL;
+            Loc ev_l2 = l2_loc[ev_key];
+            if (ev_l2.tier == Tier::L2Gtt) l2_gtt.move_to_mru(ev_l2.slot);
+            else if (ev_l2.tier == Tier::L2Ram) l2_ram.move_to_mru(ev_l2.slot);
+        }
+        l1.key[dst_l1] = k;
+        l1.insert_prob(dst_l1);
+        l1_slot[k] = dst_l1;
+        out = {src.tier == Tier::L2Gtt ? H2DSrc::L2Gtt : H2DSrc::L2Ram, src.slot, dst_l1};
+        return true;
     }
 
     Loc admit_prefetch(uint32_t k) {

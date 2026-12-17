@@ -199,7 +199,7 @@ void main() {
         for (uint t=0; t<batch*rows; ++t) acc[t]=0;
         for (uint r=0; r<rows; ++r) {
             for (uint k = 8*lane; k < columns; k += 8*gl_WorkGroupSize.x) {
-                uint index = row+(op==208 ? 512*r : r);
+                uint index = row+(op==208 ? gl_NumWorkGroups.x*r : r);
                 uint base = p.y + 34*((index*columns+k)/32);
                 // The first lane's window includes the shared Q8_0 scale.
                 uint at = base/4 + (k%32)/4;

@@ -170,10 +170,12 @@ void main() {
             if (lane%8 == rank) chosen = id;
         }
 #ifndef PREFILL
-        if (batch==1) {
-            bool hit = touch_hits(ids,lane,chosen);
-            if (!hit && lane==0) resolve(ids,t);
-        } else if (batch>1 && lane==0) resolve(ids,t);
+        if (op == 0) {
+            if (batch==1) {
+                bool hit = touch_hits(ids,lane,chosen);
+                if (!hit && lane==0) resolve(ids,t);
+            } else if (batch>1 && lane==0) resolve(ids,t);
+        }
 #endif
         float norm = max(subgroupAdd(owned),6.103515625e-5);
         if (lane < 8) v[ids+8+lane] = selected*(1.0/norm);

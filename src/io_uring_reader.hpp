@@ -2,12 +2,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <liburing.h>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -53,8 +55,9 @@ public:
         if (ret == 0) {
             ring_ready_ = true;
         } else if (-ret == ENOSYS || -ret == EPERM || -ret == EACCES) {
-            // Graceful fallback to synchronous pread() in seccomp-restricted environments.
+            // Graceful fallback to persistent parallel pread() pool in seccomp-restricted environments.
             ring_ready_ = false;
+            start_pool(4);
         } else {
             close_all();
             throw std::runtime_error("io_uring_queue_init failed: " + std::string(std::strerror(-ret)));
@@ -62,45 +65,19 @@ public:
     }
 
     bool using_io_uring() const { return ring_ready_; }
+    bool is_async() const { return ring_ready_ || !pool_.empty(); }
 
-    // Submit a batch of reads asynchronously (non-blocking when io_uring is active).
+    // Submit a batch of reads asynchronously (non-blocking for both io_uring and thread-pool fallback).
     uint32_t submit_batch(const std::vector<ReadReq> &reqs) {
         if (reqs.empty()) return 0;
         if (!ring_ready_) {
-            auto do_one = [&](const ReadReq &r) {
-                uint8_t *out = static_cast<uint8_t *>(r.dst);
-                uint32_t rem = r.bytes;
-                uint64_t off = r.offset;
-                while (rem > 0) {
-                    ssize_t n = ::pread(fds_.at(r.layer), out, rem, off);
-                    if (n < 0 && errno == EINTR) continue;
-                    if (n <= 0) return false;
-                    out += n;
-                    off += uint64_t(n);
-                    rem -= uint32_t(n);
-                }
-                return true;
-            };
-            if (reqs.size() == 1) {
-                if (!do_one(reqs[0])) throw std::runtime_error("pread bank read failed");
-                return 1;
+            {
+                std::lock_guard<std::mutex> lk(pool_mu_);
+                for (const auto &r : reqs) pool_queue_.push_back(r);
+                pool_inflight_ += uint32_t(reqs.size());
+                pool_failed_ = false;
             }
-            const size_t n_threads = std::min<size_t>(4, reqs.size());
-            std::atomic<size_t> next_idx{0};
-            std::atomic<bool> failed{false};
-            std::vector<std::thread> workers;
-            workers.reserve(n_threads - 1);
-            auto worker = [&] {
-                for (;;) {
-                    size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= reqs.size()) break;
-                    if (!do_one(reqs[i])) failed.store(true, std::memory_order_relaxed);
-                }
-            };
-            for (size_t t = 1; t < n_threads; ++t) workers.emplace_back(worker);
-            worker();
-            for (auto &w : workers) w.join();
-            if (failed.load(std::memory_order_relaxed)) throw std::runtime_error("pread bank read failed");
+            pool_cv_.notify_all();
             return uint32_t(reqs.size());
         }
         for (size_t i = 0; i < reqs.size(); ++i) {
@@ -122,7 +99,15 @@ public:
 
     // Wait for `count` completions submitted by submit_batch().
     void wait_batch(uint32_t count) {
-        if (!ring_ready_) return;
+        if (!count) return;
+        if (!ring_ready_) {
+            std::unique_lock<std::mutex> lk(pool_mu_);
+            pool_done_cv_.wait(lk, [&] { return pool_inflight_ == 0; });
+            bool err = pool_failed_;
+            pool_failed_ = false;
+            if (err) throw std::runtime_error("pread bank read failed");
+            return;
+        }
         for (uint32_t i = 0; i < count; ++i) {
             io_uring_cqe *cqe = nullptr;
             int ret = io_uring_wait_cqe(&ring_, &cqe);
@@ -145,6 +130,7 @@ public:
     }
 
     void close_all() {
+        stop_pool();
         if (ring_ready_) {
             io_uring_queue_exit(&ring_);
             ring_ready_ = false;
@@ -156,9 +142,72 @@ public:
     }
 
 private:
+    void start_pool(size_t n_threads) {
+        stop_pool();
+        pool_stop_ = false;
+        pool_inflight_ = 0;
+        pool_failed_ = false;
+        pool_queue_.clear();
+        pool_.reserve(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) {
+            pool_.emplace_back([this] {
+                for (;;) {
+                    ReadReq r{};
+                    {
+                        std::unique_lock<std::mutex> lk(pool_mu_);
+                        pool_cv_.wait(lk, [&] { return pool_stop_ || !pool_queue_.empty(); });
+                        if (pool_stop_ && pool_queue_.empty()) return;
+                        r = pool_queue_.back();
+                        pool_queue_.pop_back();
+                    }
+                    uint8_t *out = static_cast<uint8_t *>(r.dst);
+                    uint32_t rem = r.bytes;
+                    uint64_t off = r.offset;
+                    bool ok = true;
+                    while (rem > 0) {
+                        ssize_t n = ::pread(fds_.at(r.layer), out, rem, off);
+                        if (n < 0 && errno == EINTR) continue;
+                        if (n <= 0) {
+                            ok = false;
+                            break;
+                        }
+                        out += n;
+                        off += uint64_t(n);
+                        rem -= uint32_t(n);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(pool_mu_);
+                        if (!ok) pool_failed_ = true;
+                        if (--pool_inflight_ == 0) pool_done_cv_.notify_all();
+                    }
+                }
+            });
+        }
+    }
+
+    void stop_pool() {
+        if (pool_.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(pool_mu_);
+            pool_stop_ = true;
+        }
+        pool_cv_.notify_all();
+        for (auto &w : pool_)
+            if (w.joinable()) w.join();
+        pool_.clear();
+        pool_queue_.clear();
+    }
+
     io_uring ring_{};
     bool ring_ready_ = false;
     std::vector<int> fds_;
+    std::mutex pool_mu_;
+    std::condition_variable pool_cv_, pool_done_cv_;
+    std::vector<ReadReq> pool_queue_;
+    std::vector<std::thread> pool_;
+    uint32_t pool_inflight_ = 0;
+    bool pool_stop_ = false;
+    bool pool_failed_ = false;
 };
 
 } // namespace rdna

@@ -52,6 +52,103 @@ __attribute__((target("avx2"))) static void stream_copy_4k(void *dst, const void
 static void stream_copy_4k(void *dst, const void *src, size_t bytes) { std::memcpy(dst, src, bytes); }
 #endif
 
+// Lightweight persistent 4-thread DDR4 copy pool (3 workers + caller) to saturate dual-channel memory bandwidth
+// on 2.5 MiB expert copies (gtt_to_ram, ram_to_stg, bounce_to_gtt).
+struct CopyPool {
+    struct Job {
+        uint8_t *dst;
+        const uint8_t *src;
+        size_t bytes;
+    };
+    static constexpr size_t N_WORKERS = 3;
+    std::vector<std::thread> workers;
+    std::vector<Job> jobs;
+    std::atomic<uint64_t> gen{0};
+    std::atomic<size_t> next_job{0};
+    std::atomic<uint32_t> done_workers{0};
+    std::atomic<bool> stop{false};
+    std::mutex mu;
+    std::condition_variable cv;
+
+    void start() {
+        if (!workers.empty()) return;
+        stop.store(false, std::memory_order_relaxed);
+        workers.reserve(N_WORKERS);
+        for (size_t w = 0; w < N_WORKERS; ++w) {
+            workers.emplace_back([this] {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    uint64_t g = gen.load(std::memory_order_acquire);
+                    if (g == my_gen) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] { return stop.load(std::memory_order_relaxed) || gen.load(std::memory_order_acquire) != my_gen; });
+                        if (stop.load(std::memory_order_relaxed)) return;
+                        g = gen.load(std::memory_order_acquire);
+                    }
+                    my_gen = g;
+                    run_jobs();
+                    done_workers.fetch_add(1, std::memory_order_release);
+                }
+            });
+        }
+    }
+
+    void shutdown() {
+        if (workers.empty()) return;
+        stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            gen.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_all();
+        for (auto &w : workers)
+            if (w.joinable()) w.join();
+        workers.clear();
+    }
+
+    ~CopyPool() { shutdown(); }
+
+    void run_jobs() {
+        const size_t total = jobs.size();
+        for (;;) {
+            size_t i = next_job.fetch_add(1, std::memory_order_relaxed);
+            if (i >= total) break;
+            stream_copy_4k(jobs[i].dst, jobs[i].src, jobs[i].bytes);
+        }
+    }
+
+    void copy_many(const std::vector<Job> &in_jobs) {
+        if (in_jobs.empty()) return;
+        if (workers.empty()) start();
+        jobs.clear();
+        // Split each >= 1 MiB copy into 4x 4KiB-aligned stripes so even a single 2.5 MiB expert saturates all 4 threads.
+        for (const auto &j : in_jobs) {
+            if (j.bytes >= (1u << 20)) {
+                size_t stripe = ((j.bytes / 4) + 4095) & ~size_t(4095);
+                for (size_t off = 0; off < j.bytes; off += stripe) {
+                    size_t len = std::min(stripe, j.bytes - off);
+                    jobs.push_back({j.dst + off, j.src + off, len});
+                }
+            } else {
+                jobs.push_back(j);
+            }
+        }
+        next_job.store(0, std::memory_order_relaxed);
+        done_workers.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            gen.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_all();
+        run_jobs();
+        while (done_workers.load(std::memory_order_acquire) < N_WORKERS) {
+#if defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+    }
+};
+
 u32 param_u32(const json::Value &params, std::string_view key, u32 fallback) {
     if (auto *v = params.find(key)) {
         auto n = v->get<int64_t>();
@@ -165,22 +262,30 @@ struct VkEngine::Impl : Compute {
     static constexpr u32 tier_stage_slots = 32;
     ZeroD2HTierPlanner tier_planner;
     IoUringBankReader uring_reader;
+    IoUringBankReader uring_pf[2];
+    CopyPool copy_pool;
+    std::vector<CopyPool::Job> tier_copy_jobs;
     std::vector<Buffer> l2_gtt_bufs;
     std::vector<uint8_t *> l2_gtt_ptrs;
     uint8_t *l2_ram_buf = nullptr;
     uint8_t *nvme_bounce = nullptr;
-    Buffer tier_stage_buf{};
-    uint8_t *tier_stage_ptr = nullptr;
-    VkCommandBuffer tier_copy_cmd{};
+    Buffer tier_stage_buf{}, tier_pf_stage_buf{};
+    uint8_t *tier_stage_ptr = nullptr, *tier_pf_stage_ptr = nullptr;
+    VkCommandBuffer tier_copy_cmd{}, tier_pf_copy_cmd{};
+    VkSemaphore tier_pf_sem = VK_NULL_HANDLE;
+    VkFence tier_pf_fence = VK_NULL_HANDLE;
     ZeroD2HTierPlanner::TransferPlan tier_plan;
     std::vector<IoUringBankReader::ReadReq> tier_nvme_reqs;
     std::vector<VkCommandBuffer> tier_pre, tier_post;
     VkCommandBuffer tier_head{};
-    std::vector<u32> tier_ids_at;
+    std::vector<u32> tier_ids_at, tier_pred_ids_at, tier_pred2_ids_at;
     uint64_t tier_l1_hits = 0, tier_l2_gtt_hits = 0, tier_l2_ram_hits = 0, tier_l3_misses = 0;
     uint64_t dec_l1_hits = 0, dec_l2_gtt_hits = 0, dec_l2_ram_hits = 0, dec_l3_misses = 0;
-    uint64_t tier_prefetches = 0, tier_gtt_to_ram_cnt = 0;
+    uint64_t tier_prefetches = 0, tier_l1_prefetches = 0, tier_gtt_to_ram_cnt = 0;
+    uint64_t tier_pred_hits = 0, tier_pred_total = 0;
+    uint64_t tier_pred2_hits = 0, tier_pred2_total = 0;
     double tier_nvme_ms = 0, tier_cpu_ms = 0, tier_gpu_ms = 0;
+    double tier_pf_dma_wait_ms = 0, tier_pf_nvme_wait_ms = 0;
     double dec_hit_gpu_ms = 0, dec_miss_gpu_ms = 0;
     uint64_t dec_hit_layers = 0, dec_miss_layers = 0;
     uint64_t tier_d2h_cnt = 0, tier_h2d_cnt = 0;
@@ -358,16 +463,20 @@ struct VkEngine::Impl : Compute {
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-        // Allocate GTT staging buffer + page-aligned NVMe bounce buffer (32 slots).
+        // Allocate GTT staging buffer (32 slots), async L1-prefetch staging buffer (8 slots), and NVMe bounce buffer.
         const size_t stage_bytes = size_t(tier_stage_slots) * tier_slot_stride;
+        const size_t pf_stage_bytes = size_t(8) * tier_slot_stride;
         tier_stage_buf =
             allocate(stage_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
         tier_stage_ptr = static_cast<uint8_t *>(map(tier_stage_buf));
+        tier_pf_stage_buf =
+            allocate(pf_stage_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
+        tier_pf_stage_ptr = static_cast<uint8_t *>(map(tier_pf_stage_buf));
         nvme_bounce = static_cast<uint8_t *>(std::aligned_alloc(4096, (stage_bytes + 4095) & ~size_t(4095)));
         require(nvme_bounce != nullptr, "Failed to allocate aligned NVMe bounce buffer");
 
         // Allocate L2-GTT in <= 1 GiB chunks so each VkDeviceMemory stays well below limits.
-        const uint64_t gtt_for_l2 = remaining(gtt_budget, stage_bytes + (256ull << 20));
+        const uint64_t gtt_for_l2 = remaining(gtt_budget, stage_bytes + pf_stage_bytes + (256ull << 20));
         u32 l2_gtt_slots = u32(std::min<uint64_t>(gtt_for_l2 / tier_slot_stride, total_experts));
         tier_gtt_chunk_slots = std::max<u32>(1u, u32((1024ull << 20) / tier_slot_stride));
         u32 rem_gtt = l2_gtt_slots;
@@ -391,13 +500,24 @@ struct VkEngine::Impl : Compute {
             if (!l2_ram_buf) l2_ram_slots = 0;
         }
 
-        tier_planner.init(layers, tier_l1_slots, l2_gtt_slots, l2_ram_slots);
+        tier_planner.init(layers, tier_l1_slots, l2_gtt_slots, l2_ram_slots, false);
         route_prefetcher.init(layers);
         const char *pf_env = std::getenv("RDNA_PREFETCH");
         tier_prefetch_enabled = !(pf_env && std::strcmp(pf_env, "0") == 0);
         uring_reader.open_banks(root, layers, 64);
+        uring_pf[0].open_banks(root, layers, 16);
+        uring_pf[1].open_banks(root, layers, 16);
+        copy_pool.start();
         tier_copy_cmd = begin();
         VK_CHECK(vkEndCommandBuffer(tier_copy_cmd));
+        tier_pf_copy_cmd = begin();
+        VK_CHECK(vkEndCommandBuffer(tier_pf_copy_cmd));
+        VkSemaphoreCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        VK_CHECK(vkCreateSemaphore(device, &sci, nullptr, &tier_pf_sem));
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VK_CHECK(vkCreateFence(device, &fci, nullptr, &tier_pf_fence));
 
         if (const char *dump_dir = std::getenv("RDNA_DUMP_ROUTES")) {
             fs::create_directories(dump_dir);
@@ -444,54 +564,58 @@ struct VkEngine::Impl : Compute {
         counters.lru_misses += plan.l2_gtt_hits + plan.l2_ram_hits + plan.l3_misses;
 
         // 1. CPU demotions: L2-GTT -> L2-RAM before NVMe reads overwrite those GTT slots.
-        for (const auto &c : plan.gtt_to_ram) {
-            stream_copy_4k(l2_ram_buf + size_t(c.ram_slot) * tier_slot_stride, l2_gtt_ptr(c.gtt_slot),
-                           tier_slot_stride);
+        if (!plan.gtt_to_ram.empty()) {
+            tier_copy_jobs.clear();
+            for (const auto &c : plan.gtt_to_ram) {
+                tier_copy_jobs.push_back(
+                    {l2_ram_buf + size_t(c.ram_slot) * tier_slot_stride, l2_gtt_ptr(c.gtt_slot), tier_slot_stride});
+            }
+            copy_pool.copy_many(tier_copy_jobs);
         }
         tier_gtt_to_ram_cnt += plan.gtt_to_ram.size();
 
         if (plan.h2d.empty()) return false;
 
-        // 2. NVMe reads in waves of tier_stage_slots -> bounce -> L2-GTT (or stage if no GTT).
+        // 2. NVMe reads: bounce -> L2-GTT / stage in waves of tier_stage_slots.
         const bool fast_ram = plan.ram_to_stg.size() <= tier_stage_slots;
         bool ram_copied = false;
+        auto do_ram_to_stg = [&] {
+            tier_copy_jobs.clear();
+            for (const auto &p : plan.ram_to_stg) {
+                tier_copy_jobs.push_back({tier_stage_ptr + size_t(p.stage_idx) * tier_slot_stride,
+                                          l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride, tier_slot_stride});
+            }
+            copy_pool.copy_many(tier_copy_jobs);
+            ram_copied = true;
+        };
         for (size_t i = 0; i < plan.nvme_reads.size(); i += tier_stage_slots) {
             size_t end = std::min(plan.nvme_reads.size(), i + tier_stage_slots);
             tier_nvme_reqs.clear();
             for (size_t j = i; j < end; ++j) {
-                u32 l = plan.nvme_reads[j].key / 256, eid = plan.nvme_reads[j].key % 256;
+                const auto &r = plan.nvme_reads[j];
+                u32 l = r.key / 256, eid = r.key % 256;
                 tier_nvme_reqs.push_back({l, uint64_t(eid) * strides[l], strides[l],
                                           nvme_bounce + (j - i) * tier_slot_stride});
             }
             auto t_nv = Clock::now();
             uint32_t submitted = uring_reader.submit_batch(tier_nvme_reqs);
-            if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) {
-                for (const auto &p : plan.ram_to_stg) {
-                    stream_copy_4k(tier_stage_ptr + size_t(p.stage_idx) * tier_slot_stride,
-                                   l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride, tier_slot_stride);
-                }
-                ram_copied = true;
-            }
+            if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) do_ram_to_stg();
             if (submitted) {
                 uring_reader.wait_batch(submitted);
                 tier_nvme_ms += elapsed(t_nv);
+                tier_copy_jobs.clear();
                 for (size_t j = i; j < end; ++j) {
                     const auto &r = plan.nvme_reads[j];
                     u32 l = r.key / 256;
                     uint8_t *dst = (r.gtt_slot != SlotLRU::NIL)
                                        ? l2_gtt_ptr(r.gtt_slot)
                                        : (tier_stage_ptr + size_t(r.stage_idx) * tier_slot_stride);
-                    stream_copy_4k(dst, nvme_bounce + (j - i) * tier_slot_stride, strides[l]);
+                    tier_copy_jobs.push_back({dst, nvme_bounce + (j - i) * tier_slot_stride, strides[l]});
                 }
+                copy_pool.copy_many(tier_copy_jobs);
             }
         }
-        if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) {
-            for (const auto &p : plan.ram_to_stg) {
-                stream_copy_4k(tier_stage_ptr + size_t(p.stage_idx) * tier_slot_stride,
-                               l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride, tier_slot_stride);
-            }
-            ram_copied = true;
-        }
+        if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) do_ram_to_stg();
 
         // 3. Fast path (always in decode, and when L2-RAM promotes <= 32): ONE H2D command buffer!
         if (fast_ram) {
@@ -504,7 +628,7 @@ struct VkEngine::Impl : Compute {
             for (const auto &h : plan.h2d) {
                 VkBuffer src_buf = tier_stage_buf.handle;
                 uint64_t src_off = uint64_t(h.src_slot) * tier_slot_stride;
-                if (!h.from_stage) std::tie(src_buf, src_off) = l2_gtt_loc(h.src_slot);
+                if (h.src == ZeroD2HTierPlanner::H2DSrc::L2Gtt) std::tie(src_buf, src_off) = l2_gtt_loc(h.src_slot);
                 VkBufferCopy reg{src_off, uint64_t(h.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
                 vkCmdCopyBuffer(tier_copy_cmd, src_buf, cache[h.l1_slot & 7u].handle, 1, &reg);
             }
@@ -514,7 +638,7 @@ struct VkEngine::Impl : Compute {
             return true;
         }
 
-        // Prefill burst path (> 32 L2-RAM promotes): flush L2-RAM promotes in waves of 32, then L2-GTT H2D.
+        // Prefill burst path (> 32 L2-RAM promotes when direct_ram_dma is off): flush L2-RAM in waves of 32, then GTT.
         auto run_copy = [&](auto &&record) {
             VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
             VkCommandBufferBeginInfo bi{};
@@ -543,17 +667,17 @@ struct VkEngine::Impl : Compute {
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
             });
         }
-        std::vector<ZeroD2HTierPlanner::GpuH2D> gtt_h2d;
+        std::vector<ZeroD2HTierPlanner::GpuH2D> direct_h2d;
         for (const auto &h : plan.h2d)
-            if (!h.from_stage) gtt_h2d.push_back(h);
-        if (!gtt_h2d.empty()) {
-            tier_h2d_cnt += gtt_h2d.size();
+            if (h.src != ZeroD2HTierPlanner::H2DSrc::Stage) direct_h2d.push_back(h);
+        if (!direct_h2d.empty()) {
+            tier_h2d_cnt += direct_h2d.size();
             VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
             VkCommandBufferBeginInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             VK_CHECK(vkBeginCommandBuffer(tier_copy_cmd, &bi));
-            for (const auto &h : gtt_h2d) {
+            for (const auto &h : direct_h2d) {
                 auto [src_buf, src_off] = l2_gtt_loc(h.src_slot);
                 VkBufferCopy reg{src_off, uint64_t(h.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
                 vkCmdCopyBuffer(tier_copy_cmd, src_buf, cache[h.l1_slot & 7u].handle, 1, &reg);
@@ -797,10 +921,13 @@ struct VkEngine::Impl : Compute {
                 double l12p = 100.0 * double(tier_l1_hits + tier_l2_gtt_hits + tier_l2_ram_hits) / double(total_acc);
                 std::cerr << "[rdna-infer] 3-tier stats: acc=" << total_acc << " L1=" << l1p << "% L1+L2=" << l12p
                           << "% (L2-GTT=" << tier_l2_gtt_hits << " L2-RAM=" << tier_l2_ram_hits
-                          << " L3-NVMe=" << tier_l3_misses << " prefetches=" << tier_prefetches
+                          << " L3-NVMe=" << tier_l3_misses << " pf_nvme=" << tier_prefetches
+                          << " pf_l1=" << tier_l1_prefetches
                           << " d2h=" << tier_d2h_cnt << " h2d=" << tier_h2d_cnt
                           << " gtt2ram=" << tier_gtt_to_ram_cnt
                           << " dec_cpu_ms=" << tier_cpu_ms << " dec_gpu_ms=" << tier_gpu_ms
+                          << " pf_dma_wait_ms=" << tier_pf_dma_wait_ms
+                          << " pf_nvme_wait_ms=" << tier_pf_nvme_wait_ms
                           << " nvme_ms=" << tier_nvme_ms << " uring=" << uring_reader.using_io_uring() << ")\n";
                 uint64_t dec_acc = dec_l1_hits + dec_l2_gtt_hits + dec_l2_ram_hits + dec_l3_misses;
                 if (dec_acc > 0) {
@@ -810,17 +937,33 @@ struct VkEngine::Impl : Compute {
                               << "% (L2-GTT=" << dec_l2_gtt_hits << " L2-RAM=" << dec_l2_ram_hits
                               << " L3-NVMe=" << dec_l3_misses
                               << " hit_layers=" << dec_hit_layers << " (" << dec_hit_gpu_ms << "ms)"
-                              << " miss_layers=" << dec_miss_layers << " (" << dec_miss_gpu_ms << "ms))\n";
+                              << " miss_layers=" << dec_miss_layers << " (" << dec_miss_gpu_ms << "ms)";
+                    if (tier_pred_total > 0) {
+                        std::cerr << " pred1_recall="
+                                  << (100.0 * double(tier_pred_hits) / double(tier_pred_total)) << "%";
+                    }
+                    if (tier_pred2_total > 0) {
+                        std::cerr << " pred2_recall="
+                                  << (100.0 * double(tier_pred2_hits) / double(tier_pred2_total)) << "%";
+                    }
+                    std::cerr << ")\n";
                 }
             }
             if (tier_stage_ptr) vkUnmapMemory(device, tier_stage_buf.memory);
             if (tier_stage_buf.handle) release(tier_stage_buf);
+            if (tier_pf_stage_ptr) vkUnmapMemory(device, tier_pf_stage_buf.memory);
+            if (tier_pf_stage_buf.handle) release(tier_pf_stage_buf);
+            if (tier_pf_sem != VK_NULL_HANDLE) vkDestroySemaphore(device, tier_pf_sem, nullptr);
+            if (tier_pf_fence != VK_NULL_HANDLE) vkDestroyFence(device, tier_pf_fence, nullptr);
             for (size_t i = 0; i < l2_gtt_bufs.size(); ++i) {
                 if (l2_gtt_ptrs[i]) vkUnmapMemory(device, l2_gtt_bufs[i].memory);
                 release(l2_gtt_bufs[i]);
             }
+            copy_pool.shutdown();
             std::free(l2_ram_buf);
             std::free(nvme_bounce);
+            uring_pf[0].close_all();
+            uring_pf[1].close_all();
             uring_reader.close_all();
         } else {
             for (u32 l = 0; l < layers; ++l)
@@ -1260,7 +1403,7 @@ struct VkEngine::Impl : Compute {
     }
 
     void ffn(u32 x, u32 residual, u32 scatter, VkCommandBuffer *pre_out = nullptr, VkCommandBuffer *post_out = nullptr,
-             u32 *ids_out = nullptr) {
+             u32 *ids_out = nullptr, u32 *pred_ids_out = nullptr, u32 *pred2_ids_out = nullptr) {
         auto adjacent = [&](const Entry &a, const Entry &b, u32 type, u32 size, u32 next_size) {
             return a.type == type && b.type == type && a.size == size && b.size == next_size &&
                    a.offset + size == b.offset;
@@ -1298,7 +1441,7 @@ struct VkEngine::Impl : Compute {
         const auto &up = index.at(blk("ffn_up_shexp.weight"));
         const u32 q8_bytes = ffn_shexp * (embd / 32) * 34;
         u32 hidden;
-        if (!prompt && ffn_shexp == 512 && adjacent(gate, up, 8, q8_bytes, q8_bytes)) {
+        if (!prompt && adjacent(gate, up, 8, q8_bytes, q8_bytes)) {
             hidden = alloc(ffn_shexp);
             dispatch("dense", 208, {hidden, x, gate.offset, 0, embd}, ffn_shexp, 64);
         } else {
@@ -1372,6 +1515,37 @@ struct VkEngine::Impl : Compute {
             return interleaved ? src + width : src;
         };
         u32 packed = prepare(x, embd);
+        if (pred_ids_out && !prompt && layer + 1 < layers && !has_hc) {
+            const bool do_l2 = (pred2_ids_out && layer + 2 < layers);
+            const std::string pfx1 = "blk." + std::to_string(layer + 1) + ".";
+            u32 px1 = norm(residual, index.at(pfx1 + "post_attention_norm.weight").offset, embd, 1, embd, 0);
+            u32 px2 = 0;
+            if (do_l2) {
+                const std::string pfx2 = "blk." + std::to_string(layer + 2) + ".";
+                // Second norm also reads `residual` -> runs concurrently with px1 (no barrier needed).
+                px2 = norm(residual, index.at(pfx2 + "post_attention_norm.weight").offset, embd, 1, embd, 0, 0, 0,
+                           false);
+            }
+            const auto &nr1 = index.at(pfx1 + "ffn_gate_inp.weight");
+            u32 pl1 = alloc(256);
+            dispatch("dense", nr1.type, {pl1, px1, nr1.offset, nr1.type == 0 ? 0u : iq4_pairs, embd}, 256, 64, true);
+            u32 pl2 = 0;
+            if (do_l2) {
+                const auto &nr2 = index.at("blk." + std::to_string(layer + 2) + ".ffn_gate_inp.weight");
+                pl2 = alloc(256);
+                // Second router matmul runs concurrently with pl1 (both wait on the single barrier above).
+                dispatch("dense", nr2.type, {pl2, px2, nr2.offset, nr2.type == 0 ? 0u : iq4_pairs, embd}, 256, 64,
+                         false);
+            }
+            u32 pids1 = alloc(16);
+            dispatch("router", 2, {pids1, pl1, 0, 0, layer + 1, 0, 0, 0}, 1, 0, true);
+            *pred_ids_out = pids1;
+            if (do_l2) {
+                u32 pids2 = alloc(16);
+                dispatch("router", 2, {pids2, pl2, 0, 0, layer + 2, 0, 0, 0}, 1, 0, false);
+                *pred2_ids_out = pids2;
+            }
+        }
         if (pre_out) {
             if (ids_out) *ids_out = ids;
             *pre_out = finish(false);
@@ -1434,6 +1608,8 @@ struct VkEngine::Impl : Compute {
         tier_pre.resize(layers);
         tier_post.resize(layers);
         tier_ids_at.resize(layers);
+        tier_pred_ids_at.assign(layers, 0);
+        tier_pred2_ids_at.assign(layers, 0);
         for (layer = 0; layer < layers; ++layer) {
             cursor = scratch;
             if (has_hc) {
@@ -1441,13 +1617,15 @@ struct VkEngine::Impl : Compute {
                 auto [x, inject] = mixer(residual);
                 u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
                 auto [y, scatter] = mixer(residual, attn, inject);
-                ffn(y, residual, scatter, &tier_pre[layer], &tier_post[layer], &tier_ids_at[layer]);
+                ffn(y, residual, scatter, &tier_pre[layer], &tier_post[layer], &tier_ids_at[layer],
+                    &tier_pred_ids_at[layer], &tier_pred2_ids_at[layer]);
             } else {
                 u32 x = norm(initial, weight("attn_norm.weight"), embd, 1, embd, 0);
                 u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
                 u32 residual = element(20, embd, initial, attn);
                 u32 y = norm(residual, weight("post_attention_norm.weight"), embd, 1, embd, 0);
-                ffn(y, residual, 0, &tier_pre[layer], &tier_post[layer], &tier_ids_at[layer]);
+                ffn(y, residual, 0, &tier_pre[layer], &tier_post[layer], &tier_ids_at[layer],
+                    &tier_pred_ids_at[layer], &tier_pred2_ids_at[layer]);
             }
             require(cursor <= kv_mirror, "Decode scratch overlaps KV mirror");
         }
@@ -1620,12 +1798,27 @@ struct VkEngine::Impl : Compute {
         }
         if (tiered_mode) {
             submit(tier_pre[0]);
-            std::vector<u32> keys(8), pf_hints;
+            std::vector<u32> keys(8);
             std::vector<IoUringBankReader::ReadReq> pf_reqs;
+            std::vector<ZeroD2HTierPlanner::PrePromoteL1> pf_l1;
+            std::array<uint8_t, 8> prev_pred{};
+            std::array<std::array<uint8_t, 8>, 2> prev_pred2{};
+            std::array<bool, 2> has_prev_pred2{false, false};
+            std::array<uint32_t, 2> pf_nvme_pending{0, 0};
+            bool has_prev_pred = false;
+            bool pf_sem_pending = false;
             const u32 cur_tok = tokens.back();
-            const u32 prev_tok = tokens.size() >= 2 ? tokens[tokens.size() - 2] : 0;
             const u32 step_idx = u32(tokens.size() - 1);
             for (u32 l = 0; l < layers; ++l) {
+                // Drain the L-2 -> L ping-pong NVMe prefetch batch right before layer L resolves!
+                // By now it has overlapped with 2 full layers (~0.85-1.0 ms) of GPU compute.
+                const u32 pf_slot = l & 1u;
+                if (pf_nvme_pending[pf_slot]) {
+                    auto t_pfn = Clock::now();
+                    uring_pf[pf_slot].wait_batch(pf_nvme_pending[pf_slot]);
+                    tier_pf_nvme_wait_ms += elapsed(t_pfn);
+                    pf_nvme_pending[pf_slot] = 0;
+                }
                 const u32 ids_off = tier_ids_at[l];
                 std::array<uint8_t, 8> eids{};
                 for (u32 r = 0; r < 8; ++r) {
@@ -1636,6 +1829,29 @@ struct VkEngine::Impl : Compute {
                                                  " tok=" + std::to_string(tokens.size()));
                     keys[r] = l * 256 + eid;
                     eids[r] = uint8_t(eid);
+                }
+                if (has_prev_pred) {
+                    for (u32 r = 0; r < 8; ++r) {
+                        for (u32 p = 0; p < 8; ++p) {
+                            if (eids[r] == prev_pred[p]) {
+                                ++tier_pred_hits;
+                                break;
+                            }
+                        }
+                    }
+                    tier_pred_total += 8;
+                }
+                if (has_prev_pred2[pf_slot]) {
+                    for (u32 r = 0; r < 8; ++r) {
+                        for (u32 p = 0; p < 8; ++p) {
+                            if (eids[r] == prev_pred2[pf_slot][p]) {
+                                ++tier_pred2_hits;
+                                break;
+                            }
+                        }
+                    }
+                    tier_pred2_total += 8;
+                    has_prev_pred2[pf_slot] = false;
                 }
                 if (route_dump.is_open()) {
                     route_dump << "0," << route_step << "," << l;
@@ -1654,34 +1870,117 @@ struct VkEngine::Impl : Compute {
                 batch_cmds[n_cmds++] = tier_post[l];
                 batch_cmds[n_cmds++] = (l + 1 < layers) ? tier_pre[l + 1] : tier_head;
 
-                // Submit GPU compute + H2D (ZERO D2H!), then overlap speculative io_uring L3->L2-RAM prefetch!
                 auto t_gpu = Clock::now();
+                VkPipelineStageFlags pf_wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
                 VkSubmitInfo sinfo{};
                 sinfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                if (pf_sem_pending) {
+                    sinfo.waitSemaphoreCount = 1;
+                    sinfo.pWaitSemaphores = &tier_pf_sem;
+                    sinfo.pWaitDstStageMask = &pf_wait_stage;
+                    pf_sem_pending = false;
+                }
                 sinfo.commandBufferCount = n_cmds;
                 sinfo.pCommandBuffers = batch_cmds;
                 VK_CHECK(vkQueueSubmit(compute, 1, &sinfo, completed));
 
-                uint32_t pf_submitted = 0;
-                if (tier_prefetch_enabled && l2_ram_buf && uring_reader.using_io_uring() && l + 1 < layers) {
-                    route_prefetcher.predict(prev_tok, cur_tok, l, eids[0], pf_hints, 0.80f, 2);
+                // Dual-Horizon Residual-Guided Speculative Prefetch:
+                //   Horizon L+2 -> ping-pong async NVMe L3->L2-RAM (overlaps 2 full layers = ~0.9ms!)
+                //   Horizon L+1 -> async transfer-queue L2->L1 PCIe pre-DMA (overlaps 1 layer = ~0.4ms!)
+                bool pf_copy_submitted = false;
+                if (l + 2 < layers && tier_pred2_ids_at[l] != 0) {
+                    const u32 p2_off = tier_pred2_ids_at[l];
                     pf_reqs.clear();
-                    for (u32 hk : pf_hints) {
-                        auto loc = tier_planner.admit_prefetch(hk);
-                        if (loc.tier == ExclusiveTierPlanner::Tier::L2Ram) {
-                            u32 hl = hk / 256, he = hk % 256;
-                            pf_reqs.push_back({hl, uint64_t(he) * strides[hl], strides[hl],
-                                               l2_ram_buf + size_t(loc.slot) * tier_slot_stride});
+                    for (u32 r = 0; r < 8; ++r) {
+                        u32 peid = std::bit_cast<u32>(data[p2_off + r]);
+                        if (peid < 256) {
+                            prev_pred2[pf_slot][r] = uint8_t(peid);
+                            has_prev_pred2[pf_slot] = true;
+                            if (tier_prefetch_enabled && l2_ram_buf && uring_pf[pf_slot].is_async() &&
+                                pf_reqs.size() < 4) {
+                                u32 hk = (l + 2) * 256 + peid;
+                                auto loc = tier_planner.admit_prefetch(hk);
+                                if (loc.tier == ExclusiveTierPlanner::Tier::L2Ram) {
+                                    // Pin slot against immediate eviction until layer l+2 consumes it.
+                                    pf_reqs.push_back({l + 2, uint64_t(peid) * strides[l + 2], strides[l + 2],
+                                                       l2_ram_buf + size_t(loc.slot) * tier_slot_stride});
+                                }
+                            }
                         }
                     }
                     if (!pf_reqs.empty()) {
-                        pf_submitted = uring_reader.submit_batch(pf_reqs);
-                        tier_prefetches += pf_submitted;
+                        pf_nvme_pending[pf_slot] = uring_pf[pf_slot].submit_batch(pf_reqs);
+                        tier_prefetches += pf_nvme_pending[pf_slot];
+                    }
+                }
+                has_prev_pred = false;
+                if (l + 1 < layers && tier_pred_ids_at[l] != 0) {
+                    const u32 pids_off = tier_pred_ids_at[l];
+                    pf_l1.clear();
+                    for (u32 r = 0; r < 8; ++r) {
+                        u32 peid = std::bit_cast<u32>(data[pids_off + r]);
+                        if (peid < 256) {
+                            prev_pred[r] = uint8_t(peid);
+                            has_prev_pred = true;
+                            if (!tier_prefetch_enabled) continue;
+                            u32 hk = (l + 1) * 256 + peid;
+                            // Skip pre-DMA from L2-RAM if layer l+1's NVMe prefetch (on slot (l+1)&1) is still in flight!
+                            if (pf_nvme_pending[(l + 1) & 1u] != 0 &&
+                                tier_planner.l2_loc[hk].tier == ZeroD2HTierPlanner::Tier::L2Ram)
+                                continue;
+                            ZeroD2HTierPlanner::PrePromoteL1 pp{};
+                            if (tier_planner.pre_promote_l1(hk, pp)) pf_l1.push_back(pp);
+                        }
+                    }
+                    if (!pf_l1.empty()) {
+                        tier_copy_jobs.clear();
+                        u32 stg_idx = 0;
+                        std::array<u32, 8> ram_stg_map{};
+                        for (size_t i = 0; i < pf_l1.size(); ++i) {
+                            if (pf_l1[i].src == ZeroD2HTierPlanner::H2DSrc::L2Ram) {
+                                ram_stg_map[i] = stg_idx;
+                                tier_copy_jobs.push_back({tier_pf_stage_ptr + size_t(stg_idx) * tier_slot_stride,
+                                                          l2_ram_buf + size_t(pf_l1[i].src_slot) * tier_slot_stride,
+                                                          tier_slot_stride});
+                                ++stg_idx;
+                            }
+                        }
+                        if (!tier_copy_jobs.empty()) copy_pool.copy_many(tier_copy_jobs);
+                        VK_CHECK(vkResetCommandBuffer(tier_pf_copy_cmd, 0));
+                        VkCommandBufferBeginInfo bi{};
+                        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                        VK_CHECK(vkBeginCommandBuffer(tier_pf_copy_cmd, &bi));
+                        for (size_t i = 0; i < pf_l1.size(); ++i) {
+                            VkBuffer src_buf = tier_pf_stage_buf.handle;
+                            uint64_t src_off = uint64_t(ram_stg_map[i]) * tier_slot_stride;
+                            if (pf_l1[i].src == ZeroD2HTierPlanner::H2DSrc::L2Gtt)
+                                std::tie(src_buf, src_off) = l2_gtt_loc(pf_l1[i].src_slot);
+                            VkBufferCopy reg{src_off, uint64_t(pf_l1[i].l1_slot / 8) * tier_slot_stride,
+                                             tier_slot_stride};
+                            vkCmdCopyBuffer(tier_pf_copy_cmd, src_buf, cache[pf_l1[i].l1_slot & 7u].handle, 1, &reg);
+                        }
+                        VK_CHECK(vkEndCommandBuffer(tier_pf_copy_cmd));
+                        VkSubmitInfo pf_si{};
+                        pf_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                        pf_si.commandBufferCount = 1;
+                        pf_si.pCommandBuffers = &tier_pf_copy_cmd;
+                        pf_si.signalSemaphoreCount = 1;
+                        pf_si.pSignalSemaphores = &tier_pf_sem;
+                        VK_CHECK(vkQueueSubmit(transfer, 1, &pf_si, tier_pf_fence));
+                        pf_copy_submitted = true;
+                        pf_sem_pending = true;
+                        tier_l1_prefetches += pf_l1.size();
                     }
                 }
                 VK_CHECK(vkWaitForFences(device, 1, &completed, VK_TRUE, UINT64_MAX));
                 VK_CHECK(vkResetFences(device, 1, &completed));
-                if (pf_submitted) uring_reader.wait_batch(pf_submitted);
+                if (pf_copy_submitted) {
+                    auto t_pfd = Clock::now();
+                    VK_CHECK(vkWaitForFences(device, 1, &tier_pf_fence, VK_TRUE, UINT64_MAX));
+                    VK_CHECK(vkResetFences(device, 1, &tier_pf_fence));
+                    tier_pf_dma_wait_ms += elapsed(t_pfd);
+                }
                 double gpu_dt = elapsed(t_gpu);
                 tier_gpu_ms += gpu_dt;
                 if (has_copy) {
@@ -1690,6 +1989,12 @@ struct VkEngine::Impl : Compute {
                 } else {
                     ++dec_hit_layers;
                     dec_hit_gpu_ms += gpu_dt;
+                }
+            }
+            for (u32 s = 0; s < 2; ++s) {
+                if (pf_nvme_pending[s]) {
+                    uring_pf[s].wait_batch(pf_nvme_pending[s]);
+                    pf_nvme_pending[s] = 0;
                 }
             }
             if (route_dump.is_open()) ++route_step;
