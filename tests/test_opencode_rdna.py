@@ -61,32 +61,41 @@ if "stay" in sys.argv:
 
     def test_effort(self):
         for effort in ("low", "high", "off", "xhigh"):
-            cfg = json.loads(self.launch("--dry-run", "--effort", effort))["config"]
+            plan = json.loads(self.launch("--dry-run", "--effort", effort))
+            self.assertTrue(plan["daemon"])
+            self.assertEqual(plan["idle_timeout"], 900)
+            cfg = plan["config"]
             models = cfg["provider"]["local"]["models"]
-            for level in {"low", "high", effort}:
-                name = "Swift-" + level.title() if level in ("low", "high") else "Swift"
-                model = models[name]
-                self.assertEqual(model["options"]["reasoningEffort"], level)
-                self.assertEqual(model["limit"], dict(context=262144, output=65536))
-            self.assertEqual(models[cfg["model"].split("/")[1]]["options"]["reasoningEffort"], effort)
+            self.assertEqual(list(models.keys()), ["Swift"])
+            self.assertEqual(models["Swift"]["options"]["reasoningEffort"], effort)
+            self.assertEqual(models["Swift"]["limit"], dict(context=262144, output=65536))
+            self.assertEqual(cfg["model"], "local/Swift")
 
-    def test_reconnect_and_stop(self):
-        first = self.launch("--daemon", "--idle-timeout", "0")
-        self.assertTrue(first.startswith("local/Swift-Low "))
-        self.assertEqual(self.launch("--effort", "high"), first.replace("Low", "High"))
-        self.assertIn("settings differ", self.launch("--daemon", "--fast", ok=False))
+    def test_reconnect_status_and_stop(self):
+        self.assertEqual(self.launch("--status"), "No daemon running.")
+        first = self.launch("--idle-timeout", "0")
+        self.assertTrue(first.startswith("local/Swift "))
+        self.assertIn("Running on 127.0.0.1:", self.launch("--status"))
+        self.assertEqual(self.launch("--effort", "high"), first)
+        self.assertIn("settings differ", self.launch("--fast", ok=False))
         self.assertEqual(self.launch("--daemon"), first)
         self.assertEqual(len((self.root / "starts").read_text().splitlines()), 1)
         self.assertEqual(self.launch("--stop-daemon"), "Daemon stopped.")
         self.assertEqual(self.launch("--stop-daemon"), "No daemon running.")
-        self.launch()
+        self.assertEqual(self.launch("--status"), "No daemon running.")
+        self.launch("--no-daemon")
         self.assertEqual(len((self.root / "starts").read_text().splitlines()), 2)
+        self.assertEqual(self.launch("--status"), "No daemon running.")
 
-    def test_idle_only_after_exit(self):
-        self.launch("--daemon", "--idle-timeout", "1", "--", "stay")
-        self.launch("--daemon")
+    def test_idle_teardown_releases_cleanly(self):
+        self.launch("--idle-timeout", "1", "--", "stay")
+        self.launch()
         self.assertEqual(len((self.root / "starts").read_text().splitlines()), 1)
         time.sleep(1.6)
+        self.assertEqual(self.launch("--status"), "No daemon running.")
         self.assertEqual(self.launch("--stop-daemon"), "No daemon running.")
-        self.launch("--daemon")
+        self.assertFalse((self.root / "opencode-rdna/control").exists())
+        log = (self.root / "opencode-rdna/server.log").read_text()
+        self.assertIn("daemon stopped (idle timeout (1s)); VRAM released.", log)
+        self.launch()
         self.assertEqual(len((self.root / "starts").read_text().splitlines()), 2)
