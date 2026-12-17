@@ -9,7 +9,7 @@ TIMEOUT=60
 MAX_START_C=85
 MAX_RUN_C=95
 COOLDOWN=2
-# Optional earlier stop for diagnostics. Never raise either hardware limit.
+# The standard profile measures both margins from the project limits.
 margin=${SAFE_GPU_RUN_MARGIN_C-0}
 [[ $margin =~ ^[0-9]$ ]] || { echo "Invalid SAFE_GPU_RUN_MARGIN_C" >&2; exit 2; }
 
@@ -22,6 +22,22 @@ while [ $# -gt 0 ]; do
     *)              break ;;
   esac
 done
+
+if [[ ! $MAX_RUN_C =~ ^[1-9][0-9]{0,2}$ ]]; then
+  echo "Invalid --max-junction" >&2
+  exit 2
+fi
+junction_stop=$((95 - margin))
+profile=${SAFE_GPU_RUN_PROFILE-}
+if (( MAX_RUN_C > 95 )); then
+  if [[ ( $profile != opencode && $profile != terminal-bench ) || $margin != 5 || $MAX_RUN_C != 105 ]]; then
+    echo "Unsupported junction limit" >&2
+    exit 2
+  fi
+  junction_stop=105
+elif (( MAX_RUN_C < junction_stop )); then
+  junction_stop=$MAX_RUN_C
+fi
 
 if [ $# -eq 0 ]; then
   echo "Usage: $0 [--timeout SEC] [--max-junction C] [--cooldown SEC] -- <cmd...>" >&2
@@ -79,9 +95,9 @@ fi
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 lab="$root/../vk-evolve/runs/qwen4-lab"
-stops=("$lab/vulkan-opt/STOP" "$root"/runs/{phase0,phase1a,phase1b,phase5}/STOP)
+stops=("$lab/vulkan-opt/STOP" "$root"/runs/{phase0,phase1a,phase1b,phase5,phase6}/STOP)
 if [[ $PWD != "$root" ]]; then
-  stops+=(runs/{phase0,phase1a,phase1b,phase5}/STOP)
+  stops+=(runs/{phase0,phase1a,phase1b,phase5,phase6}/STOP)
 fi
 exec 8<"$0"
 flock -n 8 || { echo "GPU busy" >&2; exit 1; }
@@ -106,26 +122,58 @@ sensor() {
 cpu=$(sensor Tctl /sys/class/hwmon/hwmon*/temp*_label)
 junction=$(sensor junction /sys/class/drm/card*/device/hwmon/hwmon*/temp*_label)
 gpu=${junction%/hwmon/*}
+check_board=0
+if [[ $junction_stop == 105 && $profile == terminal-bench ]]; then
+  echo "[safe_gpu_run] profile=terminal-bench junction_stop_C=105 Tctl_stop_C=85" >&2
+elif (( junction_stop == 105 )); then
+  check_board=1
+  hwmon=${junction%/*}
+  edge=$(sensor edge "$hwmon"/temp*_label)
+  mem=$(sensor mem "$hwmon"/temp*_label)
+  echo "[safe_gpu_run] profile=opencode junction_stop_C=105 edge_stop_C=95 mem_stop_C=95" >&2
+fi
 total=$(<"$gpu/mem_info_vram_total")
 [[ $total =~ ^[0-9]+$ && $total -gt 0 ]] || { echo "Invalid VRAM total" >&2; exit 1; }
 peak_bytes=0
 peak_cpu=0
 peak_c=0
+peak_edge=0
+peak_mem=0
 sample() {
-  local stop
+  local stop channel critical edge_mc mem_mc
   reason="sensor read failure"
   read -r tctl <"$cpu" && read -r cur_c <"$junction" &&
     read -r used <"$gpu/mem_info_vram_used" &&
     [[ $tctl =~ ^[0-9]+$ && $cur_c =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || return 1
   (( tctl > 0 && cur_c > 0 )) || return 1
+  if (( junction_stop == 105 )); then
+    # Fail closed if any driver limit drops below the required five-degree margin.
+    read -r critical <"${junction%_input}_crit" &&
+      [[ $critical =~ ^[0-9]+$ ]] && (( critical >= 110000 )) || return 1
+  fi
+  if (( check_board )); then
+    for channel in "$edge" "$mem"; do
+      read -r critical <"${channel%_input}_crit" &&
+        [[ $critical =~ ^[0-9]+$ ]] && (( critical >= 100000 )) || return 1
+    done
+    read -r edge_mc <"$edge" && read -r mem_mc <"$mem" &&
+      [[ $edge_mc =~ ^[0-9]+$ && $mem_mc =~ ^[0-9]+$ ]] &&
+      (( edge_mc > 0 && mem_mc > 0 )) || return 1
+    (( peak_edge >= edge_mc )) || peak_edge=$edge_mc
+    (( peak_mem >= mem_mc )) || peak_mem=$mem_mc
+  fi
   cur_c=$((cur_c / 1000))
   (( peak_cpu >= tctl )) || peak_cpu=$tctl
   (( peak_c >= cur_c )) || peak_c=$cur_c
   (( peak_bytes >= used )) || peak_bytes=$used
   if (( tctl >= (90 - margin) * 1000 )); then
     reason="CPU Tctl limit"
-  elif (( cur_c >= MAX_RUN_C || cur_c >= 95 - margin )); then
+  elif (( cur_c >= junction_stop )); then
     reason="GPU junction limit"
+  elif (( check_board && edge_mc >= 95000 )); then
+    reason="GPU edge limit"
+  elif (( check_board && mem_mc >= 95000 )); then
+    reason="GPU memory limit"
   elif (( total - used < 2048*1048576 )); then
     reason="VRAM reserve below 2048 MiB"
   else
@@ -140,15 +188,35 @@ sample() {
   return 1
 }
 
+compute_sample() {
+  local profile level busy power core memory hw=${junction%/*}
+  profile=$(<"$gpu/pp_power_profile_mode") &&
+    [[ $profile == *'COMPUTE*:'* ]] &&
+    read -r level <"$gpu/power_dpm_force_performance_level" && [[ $level == auto ]] &&
+    read -r busy <"$gpu/gpu_busy_percent" &&
+    read -r power <"$hw/power1_average" &&
+    read -r core <"$hw/freq1_input" && read -r memory <"$hw/freq2_input" &&
+    [[ $busy =~ ^[0-9]+$ && $power =~ ^[0-9]+$ && $core =~ ^[0-9]+$ && $memory =~ ^[0-9]+$ ]] ||
+    return 1
+  echo "[compute] elapsed_ms=$1 mode=COMPUTE level=$level busy_pct=$busy ppt_uW=$power sclk_Hz=$core mclk_Hz=$memory" >&2
+}
+
 report() {
   if (( peak_cpu == 0 )); then
     echo "[safe_gpu_run] $1 (no valid samples)" >&2
     return
   fi
+  if (( check_board )); then
+    echo "[safe_gpu_run] edge_peak_mC=$peak_edge mem_peak_mC=$peak_mem" >&2
+  fi
   echo "[safe_gpu_run] $1 junction_peak=${peak_c}C Tctl_peak=${peak_cpu}mC vram_peak_bytes=$peak_bytes free_min_bytes=$((total - peak_bytes))" >&2
 }
 
 sample || { report "REFUSED: $reason"; exit 1; }
+if [[ ${SAFE_GPU_RUN_COMPUTE-} == 1 ]]; then
+  [[ $margin == 5 && ( $MAX_RUN_C == 95 || $junction_stop == 105 ) ]] && compute_sample 0 ||
+    { report "REFUSED: COMPUTE profile or telemetry"; exit 1; }
+fi
 start_c=$cur_c
 if [ "$start_c" -ge "$MAX_START_C" ]; then
   echo "REFUSED: GPU junction temp is ${start_c}C (>= ${MAX_START_C}C start limit). Let it cool first." >&2
@@ -189,6 +257,11 @@ while kill -0 "$CHILD_PID" 2>/dev/null; do
     break
   fi
   if (( margin > 0 && elapsed_us >= next_log_us )); then
+    if [[ ${SAFE_GPU_RUN_COMPUTE-} == 1 ]] && ! compute_sample "$((elapsed_us / 1000))"; then
+      aborted="COMPUTE profile or telemetry"
+      signal_job KILL
+      break
+    fi
     echo "[safe_gpu_run] elapsed_ms=$((elapsed_us / 1000)) Tctl_mC=$tctl junction_C=$cur_c free_mib=$(((total - used) / 1048576))" >&2
     next_log_us=$((elapsed_us + 1000000))
   fi

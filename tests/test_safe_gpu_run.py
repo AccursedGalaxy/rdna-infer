@@ -30,12 +30,101 @@ class Guard(unittest.TestCase):
         self.used = gpu / "mem_info_vram_used"
         self.used.write_text(f"{2048 << 20}\n")
 
-    def invoke(self, *cmd, margin="0"):
-        return subprocess.run([self.guard, "--timeout", "2", "--max-junction", "95",
+    def invoke(self, *cmd, margin="0", junction="95", profile="", compute=""):
+        return subprocess.run([self.guard, "--timeout", "2", "--max-junction", junction,
                                "--cooldown", "0", "--", *(cmd or ["true"])],
                               cwd=self.guard.parent,
-                              env=dict(os.environ, SAFE_GPU_RUN_MARGIN_C=margin),
+                              env=dict(os.environ, SAFE_GPU_RUN_MARGIN_C=margin,
+                                       SAFE_GPU_RUN_PROFILE=profile, SAFE_GPU_RUN_COMPUTE=compute),
                               capture_output=True, text=True, timeout=5)
+
+    def compute_sensors(self):
+        device = self.used.parent
+        mode = device / "pp_power_profile_mode"
+        mode.write_text(" 5 COMPUTE*:\n")
+        (device / "power_dpm_force_performance_level").write_text("auto\n")
+        (device / "gpu_busy_percent").write_text("22\n")
+        for field in ("power1_average", "freq1_input", "freq2_input"):
+            (self.gpu.parent / field).write_text("1000000\n")
+        return mode
+
+    def test_compute_profile(self):
+        mode = self.compute_sensors()
+        opts = dict(margin="5", compute="1")
+        result = self.invoke(**opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mode=COMPUTE level=auto busy_pct=22", result.stderr)
+        child = "import sys,time,pathlib; pathlib.Path(sys.argv[1]).write_text('0 BOOTUP_DEFAULT*:'); time.sleep(3)"
+        result = self.invoke(sys.executable, "-c", child, str(mode), **opts)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("ABORTED by safe_gpu_run.sh: COMPUTE", result.stderr)
+        self.assertIn("REFUSED: COMPUTE", self.invoke(**opts).stderr)
+
+    def test_compute_junction_margin(self):
+        self.compute_sensors()
+        self.check_opencode_margin("1")
+
+    def test_junction_margin(self):
+        self.check_opencode_margin("")
+
+    def test_terminal_bench_junction_only(self):
+        self.compute_sensors()
+        opts = dict(junction="105", margin="5", profile="terminal-bench", compute="1")
+        critical = self.gpu.with_name("temp2_crit")
+        critical.write_text("110000\n")
+        child = ("import sys,time; from pathlib import Path; "
+                 "p=Path(sys.argv[1]); tmp=p.with_suffix('.new'); "
+                 "tmp.write_text(sys.argv[2]+'\\n'); tmp.replace(p); time.sleep(.2)")
+        for value, expected in [(95000, 0), (104999, 0), (105000, 124)]:
+            result = self.invoke(sys.executable, "-c", child, str(self.gpu), str(value), **opts)
+            self.gpu.write_text("50000\n")
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertIn("profile=terminal-bench junction_stop_C=105", result.stderr)
+            self.assertNotIn("edge", result.stderr)
+        self.assertIn("GPU junction limit", result.stderr)
+        self.cpu.write_text("85000\n")
+        self.assertIn("CPU Tctl limit", self.invoke(**opts).stderr)
+        self.cpu.write_text("50000\n")
+        critical.write_text("109000\n")
+        self.assertIn("sensor read failure", self.invoke(**opts).stderr)
+        critical.unlink()
+        self.assertNotEqual(self.invoke(**opts).returncode, 0)
+
+    def check_opencode_margin(self, compute):
+        hw = self.gpu.parent
+        for i, label, critical in [(1, "edge", 100000), (2, "junction", 110000), (3, "mem", 100000)]:
+            (hw / f"temp{i}_label").write_text(label + "\n")
+            (hw / f"temp{i}_crit").write_text(f"{critical}\n")
+            (hw / f"temp{i}_input").write_text("50000\n")
+        self.assertNotEqual(self.invoke(junction="105", margin="5").returncode, 0)
+        for limit, margin in [("105", "0"), ("106", "5"), ("110", "5"), ("105+1", "5")]:
+            self.assertNotEqual(self.invoke(junction=limit, margin=margin, profile="opencode").returncode, 0)
+        opts = dict(junction="105", margin="5", profile="opencode", compute=compute)
+        result = self.invoke(**opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("junction_stop_C=105", result.stderr)
+        if compute:
+            self.assertIn("mode=COMPUTE level=auto", result.stderr)
+        for path, target, reason in [(self.cpu, 85000, "CPU Tctl"), (self.gpu, 105000, "GPU junction"),
+                                      (hw/"temp1_input", 95000, "GPU edge"), (hw/"temp3_input", 95000, "GPU memory")]:
+            child = ("import sys,time; from pathlib import Path; "
+                     "p=Path(sys.argv[1]); tmp=p.with_suffix('.new'); "
+                     "tmp.write_text(sys.argv[2]+'\\n'); tmp.replace(p); time.sleep(.2)")
+            for value, expected in [(target-1, 0), (target, 124)]:
+                with self.subTest(path=path, value=value):
+                    r = self.invoke(sys.executable, "-c", child, str(path), str(value), **opts)
+                    path.write_text("50000\n")
+                    self.assertEqual(r.returncode, expected, r.stderr)
+                    if expected:
+                        self.assertIn(reason + " limit", r.stderr)
+        self.gpu.write_text("85000\n")
+        self.assertIn("start limit", self.invoke(**opts).stderr)
+        self.gpu.write_text("50000\n")
+        (hw/"temp2_crit").write_text("109000\n")
+        self.assertNotEqual(self.invoke(**opts).returncode, 0)
+        (hw/"temp2_crit").write_text("110000\n")
+        (hw/"temp3_input").unlink()
+        self.assertNotEqual(self.invoke(**opts).returncode, 0)
 
     def test_preflight(self):
         self.assertEqual(self.invoke().returncode, 0)
@@ -44,6 +133,11 @@ class Guard(unittest.TestCase):
         self.stop.touch()
         self.assertIn("REFUSED: STOP file", self.invoke().stderr)
         self.stop.unlink()
+        (self.stop.parent.parent / "phase6").mkdir()
+        stop = self.stop.parent.parent / "phase6/STOP"
+        stop.touch()
+        self.assertIn("REFUSED: STOP file", self.invoke().stderr)
+        stop.unlink()
         self.used.write_text(f"{(2048 << 20) + 1}\n")
         self.assertIn("REFUSED: VRAM reserve", self.invoke().stderr)
         self.cpu.unlink()
