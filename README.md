@@ -83,20 +83,32 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
     --ctx 262144 --vram-reserve-mb 2500 --chunk 512 --reasoning-effort low
 ```
 
-Or launch OpenCode directly with the bundled wrapper (defaults to `--deep`: 262,144 context, 65,536 max output, `low` effort, `temp=1.0`, automatic compaction):
+### 4. Use OpenCode
+
+The launcher opens OpenCode with Swift (low), 262,144 tokens of context, up to 65,536 output tokens, temperature 1.0 and automatic compaction. Use `/models` to switch to Swift (high) during a session. Both choices use the same loaded weights. Switching effort changes the first system message, so the first request at a new effort needs a fresh prefill.
 
 ```sh
-# Daily coding (262K context, 64K output, low effort)
+# Start OpenCode and keep the server warm after exit
+python3 scripts/opencode_rdna.py --daemon
+
+# Reconnect from another project, or run for one session if no daemon is up
 python3 scripts/opencode_rdna.py
 
-# Hard math/algorithmic tasks (262K context, high effort)
+# Start with Swift (high) on the same server
 python3 scripts/opencode_rdna.py --effort high
+
+# Release VRAM before gaming or changing presets
+python3 scripts/opencode_rdna.py --stop-daemon
 
 # Fast preset (128K context, 16K output)
 python3 scripts/opencode_rdna.py --fast
 ```
 
-For manual OpenCode configuration (`opencode.json`), set the full 262K context window, 64K output budget, and `reasoning_content` interleaving:
+The daemon unloads 15 minutes after the last OpenCode client exits. Set `--daemon --idle-timeout 300` for five minutes or `--daemon --idle-timeout 0` to disable idle shutdown. The GPU guard still enforces a four-hour limit from startup by default. Reconnecting leaves that deadline unchanged. Stop the daemon before changing server or guard settings.
+
+The server keeps up to three recent prefixes in host RAM within the existing `--prefix-cache-mb` budget (2,048 MiB by default). A prefix includes the effort, tool definitions and leading system and developer messages. The server checks every token before reuse. Your new question and any uncached history still need processing. Shutdown clears the cache.
+
+For manual OpenCode configuration, add both models to `opencode.json`. An explicit `reasoning_effort` in an API request takes precedence over the model name.
 
 ```json
 {
@@ -107,18 +119,25 @@ For manual OpenCode configuration (`opencode.json`), set the full 262K context w
       "name": "Local (rdna-infer)",
       "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
       "models": {
-        "Swift": {
-          "name": "Swift 35B IQ3",
+        "Swift-Low": {
+          "name": "Swift (low)",
           "tool_call": true,
           "limit": { "context": 262144, "output": 65536 },
           "interleaved": { "field": "reasoning_content" },
           "options": { "reasoningEffort": "low" }
+        },
+        "Swift-High": {
+          "name": "Swift (high)",
+          "tool_call": true,
+          "limit": { "context": 262144, "output": 65536 },
+          "interleaved": { "field": "reasoning_content" },
+          "options": { "reasoningEffort": "high" }
         }
       }
     }
   },
-  "model": "local/Swift",
-  "small_model": "local/Swift",
+  "model": "local/Swift-Low",
+  "small_model": "local/Swift-Low",
   "compaction": { "auto": true, "background": false, "buffer": "15%", "keep": { "tokens": 8192 } }
 }
 ```

@@ -249,8 +249,18 @@ ChatMessage message(const Value &v) {
     return m;
 }
 
-ChatRequest thinking(const Value &v, const ServerConfig &config) {
+constexpr std::pair<const char *, const char *> aliases[] = {{"Swift-Low", "low"}, {"Swift-High", "high"}};
+
+ChatRequest thinking(const Value &v, const ServerConfig &config, std::string &alias) {
     ChatRequest opts;
+    if (auto model = field(v, "model")) {
+        for (auto [name, effort] : aliases) {
+            if (*model == name) {
+                alias = name;
+                opts.reasoning_effort = effort;
+            }
+        }
+    }
     auto kwargs = field(v, "chat_template_kwargs");
     if (kwargs && !kwargs->is<Object>()) throw BadRequest{"Invalid chat_template_kwargs"};
     auto option = [&](const char *key) {
@@ -261,7 +271,7 @@ ChatRequest thinking(const Value &v, const ServerConfig &config) {
     if (auto p = option("enable_thinking")) opts.enable_thinking = p->get<bool>();
     if (auto p = option("reasoning_effort")) {
         opts.reasoning_effort = p->get<std::string>();
-    } else {
+    } else if (!opts.reasoning_effort) {
         if (!opts.enable_thinking) opts.enable_thinking = config.default_enable_thinking;
         opts.reasoning_effort = config.default_reasoning_effort;
         if (opts.enable_thinking == false) opts.reasoning_effort = "off";
@@ -273,6 +283,8 @@ ChatRequest thinking(const Value &v, const ServerConfig &config) {
 
 struct Completion {
     ChatRequest chat;
+    std::string alias;
+    size_t system_tokens = 0;
     SamplingParams sampling;
     std::vector<ToolSpec> tools;
     Tokens prompt, response_prefix;
@@ -285,7 +297,7 @@ Completion parse_completion(std::string_view body, const ServerConfig &config, c
     try {
         auto v = json::parse(body);
         Completion r;
-        r.chat = thinking(v, config);
+        r.chat = thinking(v, config, r.alias);
         if (auto p = field(v, "stream")) r.stream = p->get<bool>();
         if (auto opts = field(v, "stream_options")) {
             if (!opts->is<Object>()) throw BadRequest{"Invalid stream_options"};
@@ -343,7 +355,7 @@ Completion parse_completion(std::string_view body, const ServerConfig &config, c
                 r.tools.push_back({item});
             }
         }
-        r.prompt = tokenize_chat(tokenizer, messages, r.tools, r.chat);
+        r.prompt = tokenize_chat(tokenizer, messages, r.tools, r.chat, &r.system_tokens);
         if (r.prompt.size() >= context) throw BadRequest{"Prompt exceeds context"};
         if (auto p = field(v, "response_prefix")) {
             if (r.chat.effort() != "off" || !r.tools.empty())
@@ -615,8 +627,13 @@ void Server::handle(int fd) {
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
-            Object model{{"id", m.name}, {"object", "model"}, {"created", 0}, {"owned_by", "rdna-infer"}};
-            conn.reply("200 OK", Object{{"object", "list"}, {"data", Array{std::move(model)}}});
+            auto model = [](const std::string &id) {
+                return Object{{"id", id}, {"object", "model"}, {"created", 0}, {"owned_by", "rdna-infer"}};
+            };
+            Array models{model(m.name)};
+            for (auto [name, effort] : aliases)
+                if (m.name != name) models.emplace_back(model(name));
+            conn.reply("200 OK", Object{{"object", "list"}, {"data", std::move(models)}});
             return;
         }
         if (req.method != "POST" || req.path != "/v1/chat/completions")
@@ -644,7 +661,7 @@ void Server::handle(int fd) {
         const size_t prompt = ids.size();
         const size_t limit = std::min<size_t>(r.limit, context - prompt);
         if (r.response_prefix.size() > limit) throw BadRequest{"Response prefix exceeds completion budget"};
-        Response response(conn, m.name, ++request_seq_, call_seq_);
+        Response response(conn, r.alias.empty() ? m.name : r.alias, ++request_seq_, call_seq_);
         Output output(tokenizer_, r, response);
         std::mt19937_64 rng(r.sampling.seed);
         if (r.stream) {
@@ -657,7 +674,7 @@ void Server::handle(int fd) {
         const char *reason = "stop";
         bool loop_broken = false;
         try {
-            auto logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride);
+            auto logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride, r.system_tokens);
             auto count = engine_.stats().prefill_tokens - before.prefill_tokens;
             cached = prompt - count;
             bool matched = false;
@@ -725,7 +742,7 @@ void Server::handle(int fd) {
         }
         auto after = engine_.stats();
         double ms = after.decode_ms - before.decode_ms;
-        std::cerr << "prompt_tok=" << prompt << " cached_tok=" << cached
+        std::cerr << "prompt_tok=" << prompt << " cached_tok=" << cached << " effort=" << r.chat.effort()
                   << " prefill_ms=" << after.prefill_ms - before.prefill_ms << " gen_tok=" << ids.size() - prompt
                   << " decode_tok_s=" << (ms > 0 ? 1000 * (after.decode_tokens - before.decode_tokens) / ms : 0)
                   << " finish_reason=" << reason

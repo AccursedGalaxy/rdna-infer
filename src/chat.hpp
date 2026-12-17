@@ -31,7 +31,8 @@ struct ChatRequest {
 };
 
 std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const ChatMessage> messages,
-                                    std::span<const ToolSpec> tools = {}, const ChatRequest &options = {});
+                                    std::span<const ToolSpec> tools = {}, const ChatRequest &options = {},
+                                    size_t *system_tokens = nullptr);
 
 // Assistant history after the generation prompt, including the turn terminator.
 std::vector<uint32_t> tokenize_reply(const Tokenizer &, const ChatMessage &, bool thinking);

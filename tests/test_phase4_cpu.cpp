@@ -228,6 +228,33 @@ void test_prefix_cache() {
     periodic.prefill(long_turn, Ids{1, 2, 3, 4, 5, 8, 7});
     CHECK(long_turn.stats().prefill_tokens == 10 && long_turn.restores == 1);
     CHECK(periodic.prepare(long_turn, Ids{1, 2, 3, 4, 5, 6, 8}) == 6);
+
+    MockEngine projects;
+    PrefixCache slots(4 * bytes);
+    auto visit = [&](uint32_t repo, uint32_t question) {
+        auto before = projects.stats().prefill_tokens;
+        Ids ids{repo, 0, 0, 0, question, 6, 7};
+        slots.prefill(projects, ids, 2, 4);
+        CHECK(slots.byte_size() <= 4 * bytes && slots.system_count() <= 3);
+        CHECK(projects.live == ids);
+        return projects.stats().prefill_tokens - before;
+    };
+    for (auto repo : {1, 2, 3}) CHECK(visit(repo, 42) == 7);
+    CHECK(slots.system_count() == 3);
+    CHECK(visit(1, 43) == 3);
+    CHECK(visit(4, 44) == 7);
+    CHECK(visit(1, 45) == 3);
+    CHECK(visit(2, 46) == 7);
+    PrefixCache tiny(bytes);
+    tiny.prefill(projects, left, 0, 2);
+    tiny.prefill(projects, Ids{7, 8, 9}, 0, 2);
+    CHECK(tiny.system_count() == 1 && tiny.byte_size() <= bytes);
+    CHECK(tiny.prepare(projects, left) == 0);
+    PrefixCache short_turn;
+    short_turn.prefill(projects, left, 0, 2);
+    CHECK(short_turn.size() == 1 && short_turn.system_count() == 1);
+    short_turn.prefill(projects, right, 0, 2);
+    CHECK(short_turn.size() == 1 && projects.live == right);
 }
 
 void test_json() {
@@ -697,6 +724,8 @@ void test_server(const Tokenizer &t) {
         CHECK(health.at("cache_slots") == 47 && health.at("free_vram_mib") == 4096);
         auto models = json::parse(service.http("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"));
         CHECK(models.at("object") == "list" && models.at("data").get<Value::Array>().at(0).at("id") == "test-model");
+        CHECK(models.at("data").get<Value::Array>().at(1).at("id") == "Swift-Low");
+        CHECK(models.at("data").get<Value::Array>().at(2).at("id") == "Swift-High");
         CHECK(service.http("OPTIONS /v1/chat/completions HTTP/1.1\r\n\r\n", 204).empty());
         auto reply = service.chat(first);
         CHECK(reply.at("object") == "chat.completion" && reply.at("model") == "test-model");
@@ -809,6 +838,46 @@ void test_server(const Tokenizer &t) {
     auto edited = service.chat(replay);
     CHECK(count(edited.at("usage").at("prompt_tokens_details"), "cached_tokens") ==
           prompt + int64_t(e.script.size() - 1));
+}
+
+void test_projects(const Tokenizer &t) {
+    MockEngine e;
+    script(e, t, "why</think>ok");
+    ServerConfig config;
+    config.port = 0;
+    config.default_reasoning_effort = "low";
+    config.prefix_checkpoint_stride = 0;
+    std::string first = R"({"model":"Swift-Low","tools":[{"name":"read"}],"messages":[
+        {"role":"system","content":"rules"},{"role":"developer","content":"repo A"},
+        {"role":"user","content":"question"}]})";
+    auto other = first;
+    other.replace(other.find("repo A"), 6, "repo B");
+    auto high = first;
+    high.replace(high.find("Swift-Low"), 9, "Swift-High");
+    auto cached = [](const Value &reply) {
+        return count(reply.at("usage").at("prompt_tokens_details"), "cached_tokens");
+    };
+    std::vector<ChatMessage> messages{{"system", "rules"}, {"developer", "repo A"}, {"user", "new"}};
+    std::vector<ToolSpec> tools{{json::parse(R"({"name":"read"})")}};
+    size_t boundary = 0;
+    auto prompt = tokenize_chat(t, messages, tools, ChatRequest{"low"}, &boundary);
+    CHECK(prompt == tokenize_chat(t, messages, tools, ChatRequest{"low"}));
+    CHECK(t.decode(Ids(prompt.begin() + boundary, prompt.end())).starts_with("<|im_start|>user"));
+    {
+        Loopback service(e, t, config);
+        auto low = service.chat(first);
+        CHECK(low.at("model") == "Swift-Low" && cached(low) == 0);
+        CHECK(cached(service.chat(other)) == 0);
+        auto answer = service.chat(high);
+        CHECK(answer.at("model") == "Swift-High" && cached(answer) == 0);
+        first.replace(first.find("question"), 8, "new");
+        CHECK(cached(service.chat(first)) == int64_t(boundary));
+        high.insert(1, R"("stream":true,"reasoning_effort":"low",)");
+        auto stream = service.http(Loopback::post(high), 200, true);
+        CHECK(stream.find(R"("model":"Swift-High")") != stream.npos);
+    }
+    CHECK(t.decode(e.live).find("effort is set to low.") != std::string::npos);
+    CHECK(e.restores == 2);
 }
 
 void test_disconnect(const Tokenizer &t) {
@@ -994,6 +1063,7 @@ int main(int argc, char **argv) {
         test_chat(t);
         test_stream();
         test_server(t);
+        test_projects(t);
         test_server_limits(t);
         test_disconnect(t);
         if (argc > 1) test_reference(argv[1], argc > 2 ? argv[2] : "");

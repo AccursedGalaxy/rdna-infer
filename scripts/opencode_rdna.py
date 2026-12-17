@@ -2,9 +2,12 @@
 """Launch OpenCode against a guarded local rdna-infer server with large context."""
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import http.client
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -45,13 +48,18 @@ def find_opencode() -> str:
 
 
 def build_config(port: int, ctx: int, max_out: int, effort: str) -> dict:
-    model = {
-        "name": "Swift 35B IQ3",
-        "tool_call": True,
-        "limit": {"context": ctx, "output": max_out},
-        "interleaved": {"field": "reasoning_content"},
-        "options": {"reasoningEffort": effort},
-    }
+    models = {}
+    levels = {"low": "Swift-Low", "high": "Swift-High"}
+    levels.setdefault(effort, "Swift")
+    for level, name in levels.items():
+        models[name] = {
+            "name": f"Swift ({level})",
+            "tool_call": True,
+            "limit": {"context": ctx, "output": max_out},
+            "interleaved": {"field": "reasoning_content"},
+            "options": {"reasoningEffort": level},
+        }
+    selected = "local/" + levels[effort]
     return {
         "enabled_providers": ["local"],
         "provider": {
@@ -62,11 +70,11 @@ def build_config(port: int, ctx: int, max_out: int, effort: str) -> dict:
                     "baseURL": f"http://127.0.0.1:{port}/v1",
                     "apiKey": "local",
                 },
-                "models": {"Swift": model},
+                "models": models,
             }
         },
-        "model": "local/Swift",
-        "small_model": "local/Swift",
+        "model": selected,
+        "small_model": selected,
         "autoupdate": False,
         "share": "disabled",
         "automations": False,
@@ -95,6 +103,10 @@ def parse_args(argv):
     grp.add_argument("--deep", action="store_const", const="deep", dest="preset", help="262K ctx / 64K output (default)")
     grp.add_argument("--fast", action="store_const", const="fast", dest="preset", help="128K ctx / 16K output")
     p.set_defaults(preset="deep")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--daemon", action="store_true", help="Keep the guarded server warm between OpenCode sessions")
+    mode.add_argument("--stop-daemon", action="store_true", help="Stop the warm server and release VRAM")
+    p.add_argument("--idle-timeout", type=int, help="Unload after N seconds without clients (default 900, 0 disables)")
     p.add_argument("--effort", choices=EFFORTS, default="low", help="Reasoning effort (default: low; use high for hard math/algos)")
     p.add_argument("--model-dir", default=str(ROOT / "runs/phase1b"), help="Packed rdna-infer model bundle directory")
     p.add_argument("--binary", default=str(ROOT / "build/rdna-infer"), help="Path to rdna-infer binary")
@@ -106,6 +118,10 @@ def parse_args(argv):
     p.add_argument("--dry-run", action="store_true", help="Print launch plan and OpenCode config without starting")
     p.add_argument("opencode_args", nargs=argparse.REMAINDER, help="Extra arguments passed to opencode (prefix with --)")
     args = p.parse_args(argv)
+    if args.idle_timeout is not None and (not args.daemon or args.idle_timeout < 0):
+        p.error("--idle-timeout requires --daemon and a nonnegative number of seconds")
+    if args.timeout <= 0:
+        p.error("--timeout must be positive")
     if args.opencode_args and args.opencode_args[0] == "--":
         args.opencode_args = args.opencode_args[1:]
     return args
@@ -138,29 +154,23 @@ def wait_ready(proc: sp.Popen, port: int, timeout: float = 90.0) -> dict:
     raise TimeoutError("rdna-infer health check timed out")
 
 
-def main(argv=None) -> int:
-    args = parse_args(sys.argv[1:] if argv is None else argv)
-    ctx, max_out = PRESETS[args.preset]
-    port = 0 if args.dry_run else free_port()
-    cli = find_opencode()
-    cfg = build_config(port, ctx, max_out, args.effort)
-
+def server_plan(args):
+    ctx, _ = PRESETS[args.preset]
     server_cmd = [
         str(ROOT / "scripts/safe_gpu_run.sh"),
         "--timeout", str(args.timeout),
         "--max-junction", str(args.max_junction),
         "--cooldown", "6",
         "--",
-        args.binary,
+        str(Path(args.binary).resolve()),
         "serve",
-        args.model_dir,
+        str(Path(args.model_dir).resolve()),
         "--host", "127.0.0.1",
-        "--port", str(port),
         "--ctx", str(ctx),
         "--vram-reserve-mb", str(args.vram_reserve_mb),
         "--chunk", str(args.chunk),
         "--temp", str(args.temp),
-        "--reasoning-effort", args.effort,
+        "--reasoning-effort", "low",
     ]
     server_env = os.environ.copy()
     server_env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/radeon_icd.json"
@@ -170,7 +180,121 @@ def main(argv=None) -> int:
         server_env["SAFE_GPU_RUN_MARGIN_C"] = "5"
         server_env["SAFE_GPU_RUN_COMPUTE"] = "1"
 
-    client_cmd = [cli, "--standalone", *args.opencode_args]
+    return server_cmd, server_env
+
+
+@contextmanager
+def guarded_server(command, env, log=None):
+    port = free_port()
+    proc = sp.Popen([*command, "--port", str(port)], env=env, stdin=sp.DEVNULL,
+                    stdout=sp.DEVNULL, stderr=log, start_new_session=True)
+    try:
+        health = wait_ready(proc, port)
+        yield proc, port, health
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=15)
+
+
+def daemon_loop(listener, command, env, idle):
+    # Each launcher holds its socket open for the lifetime of its OpenCode process.
+    clients = set()
+    stop = None
+    with guarded_server(command, env) as (proc, port, _):
+        info = json.dumps(dict(command=command, port=port, idle=idle)).encode()
+        last = time.monotonic()
+        while proc.poll() is None:
+            ready, _, _ = select.select([listener, *clients], [], [], 0.25)
+            for sock in ready:
+                if sock is listener:
+                    conn, _ = listener.accept()
+                    conn.settimeout(2)
+                    try:
+                        action = conn.recv(16)
+                        if action == b"stop":
+                            stop = conn
+                            break
+                        if action == b"attach":
+                            conn.sendall(info)
+                            clients.add(conn)
+                            continue
+                    except OSError:
+                        pass
+                    conn.close()
+                else:
+                    clients.remove(sock)
+                    sock.close()
+                    last = time.monotonic()
+            if stop or (idle and not clients and time.monotonic() - last >= idle):
+                break
+    Path(listener.getsockname()).unlink(missing_ok=True)
+    listener.close()
+    if stop:
+        with stop:
+            stop.sendall(b"stopped")
+
+
+def runtime_dir():
+    base = os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache"
+    path = Path(base) / "opencode-rdna"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+        raise RuntimeError(f"Expected a private runtime directory: {path}")
+    return path
+
+
+def connect_daemon(args, sock, command, env):
+    directory = runtime_dir()
+    address = str(directory / "control")
+    log = directory / "server.log"
+    # Serialize first launch and the readiness handshake across terminals.
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            sock.connect(address)
+        except (FileNotFoundError, ConnectionRefusedError):
+            if not args.daemon:
+                return None
+            Path(address).unlink(missing_ok=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, log.open("w") as out:
+                listener.bind(address)
+                listener.listen()
+                idle = args.idle_timeout if args.idle_timeout is not None else 900
+                fd = listener.fileno()
+                sp.Popen([sys.executable, __file__, "--serve-daemon", str(fd), str(idle), *command[1:]],
+                         pass_fds=(fd,), env=env, stdin=sp.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+                sock.connect(address)
+        sock.settimeout(100)
+        try:
+            if args.stop_daemon:
+                sock.sendall(b"stop")
+                if sock.recv(32) != b"stopped":
+                    raise RuntimeError(f"Daemon shutdown failed. See {log}")
+                return True
+            sock.sendall(b"attach")
+            data = sock.recv(65536)
+        except OSError as exc:
+            raise RuntimeError(f"Daemon unavailable. See {log}") from exc
+        if not data:
+            raise RuntimeError(f"Daemon exited. See {log}")
+        info = json.loads(data)
+        if info["command"] != command or args.idle_timeout not in (None, info["idle"]):
+            raise RuntimeError("Daemon settings differ. Use --stop-daemon before changing server options.")
+        return info
+
+
+def main(argv=None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    ctx, max_out = PRESETS[args.preset]
+    command, env = server_plan(args)
+    if args.stop_daemon:
+        if not args.dry_run:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
+                stopped = connect_daemon(args, sock, command, env)
+                print("Daemon stopped." if stopped else "No daemon running.")
+        return 0
+    client_cmd = [find_opencode(), "--standalone", *args.opencode_args]
 
     if args.dry_run:
         print(json.dumps({
@@ -179,20 +303,41 @@ def main(argv=None) -> int:
             "context": ctx,
             "output": max_out,
             "effort": args.effort,
-            "server_cmd": server_cmd,
+            "daemon": args.daemon,
+            "idle_timeout": (900 if args.idle_timeout is None else args.idle_timeout) if args.daemon else None,
+            "server_cmd": [*command, "--port", "0"],
             "client_cmd": client_cmd,
-            "config": cfg,
+            "config": build_config(0, ctx, max_out, args.effort),
         }, indent=2))
         return 0
 
     if not os.access(args.binary, os.X_OK):
         raise RuntimeError(f"Missing rdna-infer binary: {args.binary}")
 
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
+        info = connect_daemon(args, sock, command, env)
+        if info:
+            print(f"Warm server on 127.0.0.1:{info['port']} (idle timeout {info['idle']}s).", file=sys.stderr)
+            return run_client(client_cmd, build_config(info["port"], ctx, max_out, args.effort))
+
+    start = time.monotonic()
+    with tempfile.TemporaryFile(mode="w+") as log:
+        print(f"Starting rdna-infer ({args.preset}, effort={args.effort})...", file=sys.stderr)
+        try:
+            with guarded_server(command, env, log) as (_, port, health):
+                print(f"Ready in {time.monotonic() - start:.1f}s (free_vram={health.get('free_vram_mib')} MiB).",
+                      file=sys.stderr)
+                return run_client(client_cmd, build_config(port, ctx, max_out, args.effort))
+        except Exception:
+            log.seek(0)
+            print(log.read()[-1200:], file=sys.stderr)
+            raise
+
+
+def run_client(client_cmd, config):
     with tempfile.TemporaryDirectory(prefix="rdna-opencode-") as tmp:
-        tmp_path = Path(tmp)
-        cfg_path = tmp_path / "config.json"
-        cfg_path.write_text(json.dumps(cfg, indent=2))
-        log_path = tmp_path / "server.log"
+        cfg_path = Path(tmp) / "config.json"
+        cfg_path.write_text(json.dumps(config, indent=2))
 
         client_env = {k: v for k, v in os.environ.items() if not k.startswith("OPENCODE_")}
         client_env.update({
@@ -205,46 +350,23 @@ def main(argv=None) -> int:
             "no_proxy": "127.0.0.1,localhost," + client_env.get("no_proxy", ""),
         })
 
-        print(
-            f"Starting rdna-infer ({args.preset}: {ctx} ctx / {max_out} out, effort={args.effort}, temp={args.temp}) on 127.0.0.1:{port}...",
-            file=sys.stderr,
-            flush=True,
-        )
-        t0 = time.monotonic()
-        with log_path.open("w") as log_f:
-            srv = sp.Popen(server_cmd, env=server_env, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=log_f, start_new_session=True)
-            try:
-                health = wait_ready(srv, port)
-                print(
-                    f"Ready in {time.monotonic() - t0:.1f}s (free_vram={health.get('free_vram_mib')} MiB).",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                app = sp.Popen(client_cmd, env=client_env)
-                try:
-                    return app.wait()
-                finally:
-                    if app.poll() is None:
-                        app.terminate()
-                        app.wait(timeout=5)
-            except Exception:
-                log_f.flush()
-                tail = log_path.read_text(errors="replace")[-1200:]
-                if tail:
-                    print(tail, file=sys.stderr)
-                raise
-            finally:
-                if srv.poll() is None:
-                    os.killpg(srv.pid, signal.SIGTERM)
-                    try:
-                        srv.wait(timeout=15)
-                    except sp.TimeoutExpired:
-                        os.killpg(srv.pid, signal.SIGKILL)
-                        srv.wait()
+        app = sp.Popen(client_cmd, env=client_env)
+        try:
+            return app.wait()
+        finally:
+            if app.poll() is None:
+                app.terminate()
+                app.wait(timeout=5)
 
 
 if __name__ == "__main__":
     try:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+        if sys.argv[1:2] == ["--serve-daemon"]:
+            with socket.socket(fileno=int(sys.argv[2])) as listener:
+                daemon_loop(listener, [str(ROOT / "scripts/safe_gpu_run.sh"), *sys.argv[4:]],
+                            os.environ, int(sys.argv[3]))
+            sys.exit(0)
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)

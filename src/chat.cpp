@@ -53,11 +53,15 @@ public:
     explicit Prompt(const Tokenizer &t) : tokenizer(t) {}
 
     void text(std::string_view s) { data += s; }
-    void control(std::string_view tag) {
+    size_t flush() {
         if (!data.empty()) {
             append(data, false);
             data.clear();
         }
+        return ids.size();
+    }
+    void control(std::string_view tag) {
+        flush();
         append(tag, true);
     }
     std::vector<uint32_t> finish() {
@@ -223,7 +227,7 @@ std::vector<uint32_t> tokenize_reply(const Tokenizer &tokenizer, const ChatMessa
 }
 
 std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const ChatMessage> messages,
-                                    std::span<const ToolSpec> tools, const ChatRequest &options) {
+                                    std::span<const ToolSpec> tools, const ChatRequest &options, size_t *system_tokens) {
     Prompt p(tokenizer);
     auto effort = options.effort();
     p.start("system");
@@ -239,8 +243,13 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
             if (messages[i].role == "user") last_user = i;
 
     std::unordered_map<std::string, size_t> positions;
+    if (system_tokens) *system_tokens = 0;
     for (size_t i = 0; i < messages.size();) {
         auto &msg = messages[i];
+        if (system_tokens && msg.role != "system" && msg.role != "developer") {
+            if (i || !tools.empty()) *system_tokens = p.flush();
+            system_tokens = nullptr;
+        }
         if (msg.role == "tool") {
             std::vector<const ChatMessage *> run;
             bool resolved = true;
