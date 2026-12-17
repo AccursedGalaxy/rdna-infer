@@ -170,14 +170,14 @@ def reference(path, planes):
                 values.tofile(out)
 
 
-def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False):
+def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, reuse_lookup=None):
     tensors = {t.name: t for t in reader.tensors}
     if not mtp:
-        table, = (t for t in lookup.tensors if t.name == "per_layer_token_embd.weight")
+        table = None if reuse_lookup else next(t for t in lookup.tensors if t.name == "per_layer_token_embd.weight")
         output = tensors["output.weight"]
         if tuple(output.shape) != (2048, 248320) or output.tensor_type.name != "Q6_K":
             raise ValueError("Unexpected projection")
-        if table.shape[0] != 128 or table.tensor_type.name != "Q8_0":
+        if table is not None and (table.shape[0] != 128 or table.tensor_type.name != "Q8_0"):
             raise ValueError("Unexpected lookup")
     entries = []
 
@@ -212,8 +212,11 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False):
                     raise ValueError(f"{key}: SHA-256 mismatch")
                 line = f"{key} {name} {offset} {size} {count} {stride} {digest.hexdigest()}"
                 if full or mtp:
-                    tensor = tensors.get(key) if mtp else tensors.get(key, table if key == table.name else None)
-                    line += f" {int(tensor.tensor_type) if tensor is not None else -1}"
+                    tensor = tensors.get(key) if mtp else tensors.get(key, table if (table is not None and key == table.name) else None)
+                    qtype = int(tensor.tensor_type) if tensor is not None else -1
+                    if key.endswith("conv1d.weight") and qtype == int(gguf.GGMLQuantizationType.F16):
+                        qtype = int(gguf.GGMLQuantizationType.F32)
+                    line += f" {qtype}"
                 print(line, flush=True)
                 entries.append(line)
                 offset += size
@@ -221,13 +224,18 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False):
                 raise ValueError(f"{path}: nonzero padding")
 
     def part(t, count=1):
+        if t.name.endswith("conv1d.weight") and t.tensor_type == gguf.GGMLQuantizationType.F16:
+            arr = t.data.view(np.float16).astype(np.float32)
+            return t.name, arr.view('u1').reshape(count, -1)
         return t.name, t.data.view('u1').reshape(count, -1)
 
     dense = []
     grids = (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S)
     if full:
         grids += (IQ3_XXS,)
-    allowed = {gguf.GGMLQuantizationType.Q4_K} if mtp else {q.qtype for q in grids}
+    allowed = {gguf.GGMLQuantizationType.Q4_K} if mtp else (
+        {q.qtype for q in grids} | {gguf.GGMLQuantizationType.IQ4_XS, gguf.GGMLQuantizationType.Q4_K}
+    )
     for layer in ([40] if mtp else range(40 if full else 4)):
         prefix = f"blk.{layer}."
         routed = []
@@ -244,9 +252,41 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False):
         for field in ("norm", "down", "up"):
             dense.append(part(tensors[f"output_hc_{field}.weight"]))
         emb = tensors["token_embd.weight"]
-        if tuple(emb.shape) != (2048, 248320) or emb.tensor_type.name != "BF16":
+        if tuple(emb.shape) != (2048, 248320):
             raise ValueError("Unexpected token embeddings")
-        slab("embedding", [part(emb)])
+        if emb.tensor_type.name == "BF16":
+            slab("embedding", [part(emb)])
+        else:
+            # Dequantize quantized token embeddings (e.g. Q5_K) to BF16 in chunks at pack time.
+            emb_path = directory / "embedding.slab"
+            rows_n = 248320
+            row_bytes = emb.data.nbytes // rows_n
+            raw_rows = emb.data.view("u1").reshape(rows_n, row_bytes)
+            digest = hashlib.sha256()
+            chunk_rows = 4096
+            if not verify_only:
+                with emb_path.open("xb") as dst:
+                    for r0 in range(0, rows_n, chunk_rows):
+                        r1 = min(rows_n, r0 + chunk_rows)
+                        f32 = gguf.quants.dequantize(raw_rows[r0:r1], emb.tensor_type).astype(np.float32)
+                        u32 = f32.view(np.uint32)
+                        # Round-to-nearest-even FP32 -> BF16
+                        u32 = u32 + ((u32 >> 16) & 1) + 0x7fff
+                        bf16 = (u32 >> 16).astype(np.uint16).tobytes()
+                        dst.write(bf16)
+                        digest.update(bf16)
+                    dst.truncate((dst.tell() + 4095) & ~4095)
+            else:
+                with emb_path.open("rb") as src:
+                    for r0 in range(0, rows_n, chunk_rows):
+                        chunk = src.read(min(chunk_rows, rows_n - r0) * 4096)
+                        digest.update(chunk)
+            total_emb = rows_n * 4096
+            if emb_path.stat().st_size != (total_emb + 4095) & ~4095:
+                raise ValueError(f"{emb_path}: wrong length")
+            line = f"token_embd.weight embedding 0 {total_emb} 1 {total_emb} {digest.hexdigest()} {int(gguf.GGMLQuantizationType.BF16)}"
+            print(line, flush=True)
+            entries.append(line)
     if mtp:
         slab("nextn", dense)
         index = directory / "mtp.tsv"
@@ -260,7 +300,16 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False):
             dense.append((key, np.asarray(values, dtype="<u8").view('u1').reshape(1, -1)))
         slab("dense", dense)
         slab("output", [part(output)])
-        slab("lookup", [part(table)])
+        if reuse_lookup:
+            dst_lookup = directory / "lookup.slab"
+            if not verify_only:
+                dst_lookup.symlink_to(reuse_lookup.resolve())
+            size = dst_lookup.stat().st_size
+            line = f"per_layer_token_embd.weight lookup 0 {size} 1 {size} reused {int(gguf.GGMLQuantizationType.Q8_0)}"
+            print(line, flush=True)
+            entries.append(line)
+        else:
+            slab("lookup", [part(table)])
         index = directory / ("full.tsv" if full else "slice.tsv")
     content = "\n".join(entries) + "\n"
     if verify_only:
@@ -281,6 +330,7 @@ if __name__ == "__main__":
     mode.add_argument("--mtp-only", action="store_true", help="Pack only the Block 40 sidecar")
     mode.add_argument("--slice-lookup", type=Path, help="Pack layers 0–3, lookup and projection")
     mode.add_argument("--full-lookup", type=Path, help="Pack all 40 decode layers and the head")
+    mode.add_argument("--reuse-lookup", type=Path, help="Pack all 40 decode layers and symlink an existing lookup.slab")
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     reader = gguf.GGUFReader(args.gguf)
@@ -290,10 +340,11 @@ if __name__ == "__main__":
     if args.mtp_only:
         slice_pack(reader, None, args.directory, args.verify_only, mtp=True)
         raise SystemExit(0)
-    if args.slice_lookup or args.full_lookup:
-        slice_pack(reader, gguf.GGUFReader(args.slice_lookup or args.full_lookup),
-                   args.directory, args.verify_only, bool(args.full_lookup))
-        if args.full_lookup and not args.verify_only:
+    if args.slice_lookup or args.full_lookup or args.reuse_lookup:
+        lreader = None if args.reuse_lookup else gguf.GGUFReader(args.slice_lookup or args.full_lookup)
+        slice_pack(reader, lreader, args.directory, args.verify_only,
+                   bool(args.full_lookup or args.reuse_lookup), reuse_lookup=args.reuse_lookup)
+        if (args.full_lookup or args.reuse_lookup) and not args.verify_only:
             export_metadata(reader, args.gguf, args.directory)
         raise SystemExit(0)
     for layer in (0, 37):

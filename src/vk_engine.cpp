@@ -17,7 +17,7 @@
 namespace rdna {
 namespace {
 
-constexpr u32 vocab = 248320, layers = 40, cpu_layers = 12;
+constexpr u32 vocab = 248320, layers = 40, cpu_layers = 12, max_expert_stride = 512 * 4096;
 constexpr u32 gather_stride = 2 * (8 * 12 + 128), prefill_stride = 256u << 10;
 constexpr u32 output_bytes = 417177600;
 using expert_cache::link_stride;
@@ -76,6 +76,8 @@ struct VkEngine::Impl : Compute {
     std::map<std::string, Entry> index;
     std::map<std::tuple<std::string, u32, u32, u32, u32>, VkPipeline> kernels;
     std::vector<Buffer> banks;
+    Buffer dummy_bank{};
+    bool layer_pinned[layers]{};
     ExpertPool cache{};
     Buffer history{}, readback{};
     float *data{}, *logits{};
@@ -173,22 +175,31 @@ struct VkEngine::Impl : Compute {
         if (free_vram() < reserve) throw std::runtime_error("VRAM reserve exhausted");
     }
 
-    void init_cache(uint64_t max_range) {
+    void init_cache(uint64_t max_range, const fs::path &root, u32 rate) {
         // Leave another 192 MiB for pipelines and changes in desktop use.
         const uint64_t budget = std::min(max_range, remaining(free_vram(), reserve + (192ull << 20)) / 8);
-        const uint64_t row = std::accumulate(strides, strides + 39, 0ull);
-        // All layers route eight experts per decode step. Keep the final layer
-        // even with the others before handing out surplus slots.
-        auto transient = [](u32 n) { return (32 - n) * slot_size; };
-        auto required = [&](u32 n) { return n * (row + strides[39]) + transient(n); };
+        const u32 max_stride = std::max(slot_size, *std::max_element(strides, strides + layers));
+        uint64_t pinned_bytes = 0, unpinned_row = 0;
+        u32 unpinned_count = 0;
+        for (u32 l = 0; l < layers; ++l) {
+            if (layer_pinned[l])
+                pinned_bytes += 32ull * strides[l];
+            else {
+                unpinned_row += strides[l];
+                ++unpinned_count;
+            }
+        }
+        auto transient = [&](u32 n) { return unpinned_count ? (32 - n) * max_stride : 0u; };
+        auto required = [&](u32 n) { return pinned_bytes + n * unpinned_row + transient(n); };
         u32 rows = 0;
         while (rows < 32 && required(rows + 1) <= budget) ++rows;
-        if (!rows) throw std::runtime_error("Insufficient VRAM for expert cache and reserve");
+        if (!rows && unpinned_count) throw std::runtime_error("Insufficient VRAM for expert cache and reserve");
+        if (required(rows) > budget) throw std::runtime_error("Insufficient VRAM for pinned layers and reserve");
         uint64_t extra = budget - required(rows);
         u32 bytes = transient(rows);
         for (u32 l = 0; l < layers; ++l) {
-            u32 n = rows;
-            if (n < 32 && extra >= strides[l]) {
+            u32 n = layer_pinned[l] ? 32u : rows;
+            if (!layer_pinned[l] && n < 32 && extra >= strides[l]) {
                 ++n;
                 extra -= strides[l];
             }
@@ -196,10 +207,47 @@ struct VkEngine::Impl : Compute {
             layer_slots[l] = n * 8;
             counters.cache_slots += n * 8;
             bytes += n * strides[l];
-            for (u32 s = 0; s < n * 8; ++s) put(table + 256 * l + s, (256u << 8) | s);
+            for (u32 s = 0; s < n * 8; ++s)
+                put(table + 256 * l + s, ((layer_pinned[l] ? s : 256u) << 8) | s);
         }
         for (auto &b : cache)
-            b = allocate(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            b = allocate(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        // Preload any VRAM-pinned layers directly into cache[0..7] via one reusable staging buffer.
+        uint64_t stage_bytes = 0;
+        for (u32 l = 0; l < layers; ++l)
+            if (layer_pinned[l]) stage_bytes = std::max<uint64_t>(stage_bytes, 256ull * strides[l]);
+        if (stage_bytes) {
+            Buffer stage = allocate(stage_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host);
+            void *mapped = map(stage);
+            VkCommandBuffer copy_cmd = begin();
+            for (u32 l = 0; l < layers; ++l) {
+                if (!layer_pinned[l]) continue;
+                auto path = root / ("bank" + std::to_string(l) + ".slab");
+                load_slab(path, mapped, 256ull * strides[l], rate);
+                VK_CHECK(vkResetCommandBuffer(copy_cmd, 0));
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                VK_CHECK(vkBeginCommandBuffer(copy_cmd, &bi));
+                for (u32 b = 0; b < 8; ++b) {
+                    std::array<VkBufferCopy, 32> regions{};
+                    for (u32 r = 0; r < 32; ++r) {
+                        u32 e = r * 8 + b;
+                        regions[r].srcOffset = uint64_t(e) * strides[l];
+                        regions[r].dstOffset = uint64_t(layer_page[l]) * 4096 + uint64_t(r) * strides[l];
+                        regions[r].size = strides[l];
+                    }
+                    vkCmdCopyBuffer(copy_cmd, stage.handle, cache[b].handle, 32, regions.data());
+                }
+                VK_CHECK(vkEndCommandBuffer(copy_cmd));
+                submit(copy_cmd);
+            }
+            vkFreeCommandBuffers(device, pool, 1, &copy_cmd);
+            vkUnmapMemory(device, stage.memory);
+            release(stage);
+        }
     }
 
     // Only the LRU metadata changes representation. Weights stay at their native
@@ -272,7 +320,7 @@ struct VkEngine::Impl : Compute {
                     "Invalid slab index");
             if (slab == "lookup" || slab == "output" || slab == "embedding") continue;
             bool fixed = slab == "dense";
-            require(size <= stride && offset <= stride - size && stride <= (fixed ? dense_size : slot_size) &&
+            require(size <= stride && offset <= stride - size && stride <= (fixed ? dense_size : max_expert_stride) &&
                         count == (fixed ? 1u : 256u),
                     "Invalid slab range");
             require(index.emplace(key, Entry{u32(offset), u32(size), u32(stride), u32(type)}).second,
@@ -288,6 +336,14 @@ struct VkEngine::Impl : Compute {
         params("layer_multipliers", heads.multipliers);
         params("head_vocab_sizes", heads.head_sizes);
         params("head_offsets", heads.head_offsets);
+        uint64_t gtt_budget = UINT64_MAX;
+        if (!drm.empty()) {
+            uint64_t gtt_total = 0, gtt_used = 0;
+            if ((std::ifstream(drm / "mem_info_gtt_total") >> gtt_total) &&
+                (std::ifstream(drm / "mem_info_gtt_used") >> gtt_used))
+                gtt_budget = remaining(remaining(gtt_total, gtt_used), 1536ull << 20);
+        }
+        uint64_t total_bank_bytes = 0;
         for (layer = 0; layer < layers; ++layer) {
             auto path = root / ("bank" + std::to_string(layer) + ".slab");
             size_t length = fs::file_size(path);
@@ -295,9 +351,11 @@ struct VkEngine::Impl : Compute {
                         length % (256 * 4096) == 0 && length <= max_range,
                     "Invalid expert bank");
             strides[layer] = length / 256;
-            banks.push_back(allocate(length, storage, host));
-            load_slab(path, map(banks.back()), length, rate);
-            vkUnmapMemory(device, banks.back().memory);
+            total_bank_bytes += length;
+        }
+        for (u32 l = 0; l < layers && total_bank_bytes > gtt_budget; ++l) {
+            layer_pinned[l] = true;
+            total_bank_bytes -= 256ull * strides[l];
         }
         constexpr int levels[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
         iq4_pairs = alloc(256);
@@ -329,11 +387,28 @@ struct VkEngine::Impl : Compute {
         // One tile for layer scratch, one for the full-vocabulary head.
         kv_mirror = initial + 2 * prefill_stride;
         mirror_depth = std::min<uint64_t>(depth, (vectors.size / 4 - kv_mirror) / (40 * 68)) & ~7u;
-        init_cache(max_range);
-        bind_buffers(sizeof(Args), history, &cache, banks);
         VkFenceCreateInfo fi{};
         fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VK_CHECK(vkCreateFence(device, &fi, nullptr, &completed));
+        init_cache(max_range, root, rate);
+        banks.resize(layers);
+        Buffer first_unpinned{};
+        for (layer = 0; layer < layers; ++layer) {
+            if (layer_pinned[layer]) continue;
+            auto path = root / ("bank" + std::to_string(layer) + ".slab");
+            size_t length = 256ull * strides[layer];
+            banks[layer] = allocate(length, storage, host);
+            load_slab(path, map(banks[layer]), length, rate);
+            vkUnmapMemory(device, banks[layer].memory);
+            if (!first_unpinned.handle) first_unpinned = banks[layer];
+        }
+        if (!first_unpinned.handle) {
+            dummy_bank = allocate(4096, storage, host);
+            first_unpinned = dummy_bank;
+        }
+        for (u32 l = 0; l < layers; ++l)
+            if (layer_pinned[l]) banks[l] = first_unpinned;
+        bind_buffers(sizeof(Args), history, &cache, banks);
         reset();
         record_decode();
         // A single prompt row has different arithmetic from decode. Its short
@@ -353,7 +428,9 @@ struct VkEngine::Impl : Compute {
         if (dense) vkUnmapMemory(device, weights.memory);
         if (kv) vkUnmapMemory(device, history.memory);
         if (logits) vkUnmapMemory(device, readback.memory);
-        for (auto b : banks) release(b);
+        for (u32 l = 0; l < layers; ++l)
+            if (!layer_pinned[l] && l < banks.size()) release(banks[l]);
+        if (dummy_bank.handle) release(dummy_bank);
         for (auto b : cache) release(b);
         release(readback);
         release(history);
@@ -815,6 +892,9 @@ struct VkEngine::Impl : Compute {
 
         auto grid = [&](u32 type) {
             switch (type) {
+            case 12:
+            case 23:
+                return 0u;
             case 16:
                 return index.at("IQ2_XXS").offset;
             case 17:
@@ -831,6 +911,11 @@ struct VkEngine::Impl : Compute {
                 throw std::invalid_argument("Unsupported expert type");
             }
         };
+        const auto &tg_check = index.at(name("ffn_gate_exps.weight"));
+        const auto &td_check = index.at(name("ffn_down_exps.weight"));
+        const bool q8_experts = (tg_check.type == 12 || tg_check.type == 23 ||
+                                 td_check.type == 12 || td_check.type == 23);
+        const bool use_fp32_resident = resident && !q8_experts;
         auto expert = [&](std::string plane, u32 src, bool down) {
             const auto &t = index.at(name("ffn_" + plane + "_exps.weight"));
             u32 rows = down ? 2048 : 512;
@@ -840,18 +925,18 @@ struct VkEngine::Impl : Compute {
             args[3] = grid(t.type);
             args[4] = down ? 512 : 2048;
             args[6] = t.size / 4096;
-            bool paired = (!prompt && !resident) || (resident && down && t.type == 21);
+            bool paired = (!prompt && !use_fp32_resident) || (use_fp32_resident && down && t.type == 21);
             if (prompt) {
                 dispatch("moe", t.type, args, 64, stable_prefill ? 3 : 1, true, group_at + 6);
             } else
-                dispatch("routed", t.type, args, rows * (paired ? 4 : 8), 2 * resident + down,
+                dispatch("routed", t.type, args, rows * (paired ? 4 : 8), 2 * use_fp32_resident + down,
                          plane != "gate");
             return args[0];
         };
         // The mixer and SwiGLU also emit interleaved quads for resident weights.
-        const bool interleaved = resident && !prompt;
+        const bool interleaved = use_fp32_resident && !prompt;
         auto prepare = [&](u32 src, u32 width) {
-            if (prompt || !resident) return quantize(src, width / 256);
+            if (prompt || !use_fp32_resident) return quantize(src, width / 256);
             return interleaved ? src + width : src;
         };
         u32 packed = prepare(x, 2048);
@@ -875,7 +960,7 @@ struct VkEngine::Impl : Compute {
             u = expert("up", packed, false);
         }
         u32 h = alloc(interleaved ? 8192 : 4096);
-        dispatch("routed", 1, {h, g, u}, 128, (resident && prompt) ? 2 : resident);
+        dispatch("routed", 1, {h, g, u}, 128, (use_fp32_resident && prompt) ? 2 : use_fp32_resident);
         u32 down = expert("down", prepare(h, 4096), true);
         // Each lane replaces its own residual. Intermediate terms are probe-only.
         dispatch("block", 12, {0, down, ids + 8, 0, shared, 0, initial, residual, scatter, scale, 0, counts + 40},

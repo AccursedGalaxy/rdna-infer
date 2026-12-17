@@ -95,6 +95,13 @@ def build_config(port: int, ctx: int, max_out: int, effort: str) -> dict:
     }
 
 
+def default_model_dir() -> str:
+    iq4 = ROOT / "runs/models/swift-iq4-xs"
+    if (iq4 / "manifest.json").is_file():
+        return str(iq4)
+    return str(ROOT / "runs/phase1b")
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(
         description="Start OpenCode backed by a guarded local rdna-infer server."
@@ -108,7 +115,7 @@ def parse_args(argv):
     mode.add_argument("--stop-daemon", action="store_true", help="Stop the warm server and release VRAM")
     p.add_argument("--idle-timeout", type=int, help="Unload after N seconds without clients (default 900, 0 disables)")
     p.add_argument("--effort", choices=EFFORTS, default="low", help="Reasoning effort (default: low; use high for hard math/algos)")
-    p.add_argument("--model-dir", default=str(ROOT / "runs/phase1b"), help="Packed rdna-infer model bundle directory")
+    p.add_argument("--model-dir", default=default_model_dir(), help="Packed rdna-infer model bundle directory")
     p.add_argument("--binary", default=str(ROOT / "build/rdna-infer"), help="Path to rdna-infer binary")
     p.add_argument("--chunk", type=int, default=512, help="Prefill chunk size (default: 512)")
     p.add_argument("--vram-reserve-mb", type=int, default=2500, help="Free VRAM reserve in MiB (default: 2500)")

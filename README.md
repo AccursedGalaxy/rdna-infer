@@ -158,20 +158,20 @@ Server startup took 5.8-6.0 s, decode ran at 92-103 tok/s up to 104K context wit
 
 ### Uncapped OpenCode comparison vs `llama.cpp`
 
-Single-run head-to-head on the same repository bug-fix task (fix streaming completion validation in `scripts/phase5.py`, add mocked HTTP regression tests in `tests/test_phase5.py`, and run `unittest`). Both engines ran uncapped (no CPU quota, no Vulkan validation layer) on the same RX 6800 XT with OpenCode 2.5.1, `Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `Q8_0` lookup, 262,144 context, 65,536 max output, and `low` reasoning effort.
+Single-run head-to-head on the same repository bug-fix task (fix streaming completion validation in `scripts/phase5.py`, add mocked HTTP regression tests in `tests/test_phase5.py`, and run `unittest`). All three runs were uncapped (no CPU quota, no Vulkan validation layer) on the same RX 6800 XT with OpenCode 2.5.1, 262,144 context, 65,536 max output, and `low` reasoning effort.
 
-| Metric | `rdna-infer` (`--chunk 512`) | `llama.cpp` (Vulkan, `-b 1024 -t 2`) |
-| --- | ---: | ---: |
-| Grader result | Pass (14/14 public, 2/2 hidden) | Pass (14/14 public, 2/2 hidden) |
-| Cold server startup | 6.41 s | 7.02 s |
-| End-to-end wall time | 112.48 s | 157.52 s |
-| Generated tokens / turns | 9,310 tok (11 turns) | 4,629 tok (10 turns) |
-| 10.7K file-read prefill (Turn 1 TTFT) | 8.26 s (1,326 tok/s) | 10.70 s (999 tok/s) |
-| Decode speed (12K-23K ctx) | 101.7-103.6 tok/s | 33.3-33.9 tok/s |
-| Peak GPU junction / CPU `Tctl` | 81 C / 54.2 C | 84 C / 69.6 C |
-| Minimum free VRAM | 2,690 MiB | 2,186 MiB |
+| Metric | `rdna-infer` `IQ4_XS` (4-bit) | `rdna-infer` `IQ3_XXS` (3-bit) | `llama.cpp` `IQ3_XXS` (3-bit) |
+| --- | ---: | ---: | ---: |
+| Grader result | Pass (18/18 public, 2/2 hidden) | Pass (14/14 public, 2/2 hidden) | Pass (14/14 public, 2/2 hidden) |
+| Cold server startup | 6.42 s | 6.41 s | 7.02 s |
+| End-to-end wall time | 83.16 s | 112.48 s | 157.52 s |
+| Generated tokens / turns | 5,265 tok (7 turns) | 9,310 tok (11 turns) | 4,629 tok (10 turns) |
+| 10.7K file-read prefill (Turn 1 TTFT) | 12.20 s | 8.26 s (1,326 tok/s) | 10.70 s (999 tok/s) |
+| Decode speed (12K-23K ctx) | 78.9-86.9 tok/s | 101.7-103.6 tok/s | 33.3-33.9 tok/s |
+| Peak GPU junction / CPU `Tctl` | 79 C / 58.0 C | 81 C / 54.2 C | 84 C / 69.6 C |
+| Minimum free VRAM | 2,686 MiB | 2,690 MiB | 2,186 MiB |
 
-Both engines solved the bug and wrote regression tests that fail on the unpatched code. Unlike the 3-process medians in the Phase 3 table above, this is a single agent run on one task; `llama.cpp` used its tuned `-ncmoe 12 -t 2` 262K preset (offloading 12 MoE layers to CPU).
+All three runs solved the bug and wrote regression tests that fail on the unpatched code; `IQ4_XS` passed on its first test run with 5 new regression tests. For models whose expert banks exceed Linux AMDGPU's default 50%-RAM GTT cap (16.25 GiB for `IQ4_XS` on 32 GiB RAM), `rdna-infer` automatically pins the overflow layers 100% resident in VRAM so no kernel boot parameters are needed. Unlike the 3-process medians in the Phase 3 table above, this is a single agent run on one task; `llama.cpp` used its tuned `-ncmoe 12 -t 2` 262K preset (offloading 12 MoE layers to CPU).
 
 The Phase 3 probe benchmarks still use `vk_slice`.
 

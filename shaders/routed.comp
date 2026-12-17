@@ -38,11 +38,47 @@ uint signed_grid(uint mag, uint signs) {
     return (mag ^ (flip*255)) + flip;
 }
 
+const uint IQ4_LUT[16] = uint[16](
+    0x81u, 0x98u, 0xadu, 0xbfu, 0xcfu, 0xddu, 0xeau, 0xf6u,
+    0x01u, 0x0du, 0x19u, 0x26u, 0x35u, 0x45u, 0x59u, 0x71u
+);
+
 // One lane owns four consecutive quads with a common scale.
 ivec4 unpack16(uint q, uint group, out uint level, out uint negative) {
     uint g = group/2, side = group%2;
     uint codes, signs = 0;
     negative = 0;
+    if (op == 23) { // IQ4_XS
+        uint lo = (read8(q + 4 + (g >> 1)) >> (4 * (g & 1))) & 15u;
+        uint hi = (read16(q + 2) >> (2 * g)) & 3u;
+        level = lo | (hi << 4);
+        ivec4 result;
+        uint base_w = q / 4u + 2u + 4u * g;
+        for (uint j = 0; j < 4; ++j) {
+            uint u = pool[bank].words[base_w + j] >> (4u * side);
+            result[j] = int(
+                IQ4_LUT[u & 15u] |
+                (IQ4_LUT[(u >> 8u) & 15u] << 8u) |
+                (IQ4_LUT[(u >> 16u) & 15u] << 16u) |
+                (IQ4_LUT[(u >> 24u) & 15u] << 24u)
+            );
+        }
+        return result;
+    }
+    if (op == 12) { // Q4_K
+        uint shift = 8u * (g & 3u);
+        uint a = pool[bank].words[q / 4u + 1u] >> shift;
+        uint b = pool[bank].words[q / 4u + 2u] >> shift;
+        uint c = pool[bank].words[q / 4u + 3u] >> shift;
+        level = g < 4u ? (a & 63u) : (((a >> 2u) & 48u) | (c & 15u));
+        negative = g < 4u ? (b & 63u) : (((b >> 2u) & 48u) | ((c >> 4u) & 15u));
+        ivec4 result;
+        uint base_w = q / 4u + 4u + 8u * (g >> 1u) + 4u * side;
+        uint nib = 4u * (g & 1u);
+        for (uint j = 0; j < 4; ++j)
+            result[j] = int((pool[bank].words[base_w + j] >> nib) & 0x0f0f0f0fu);
+        return result;
+    }
     if (op == 29) { // IQ1_M
         negative = read8(q+32+group);
         codes = read16(q+2*group);
@@ -346,6 +382,7 @@ void run_row(uint base, uint blocks, uint lane) {
 #else
         uint q = base+b*p.c;
         float d = block_scale(q);
+        float dmin = op == 12 ? unpackHalf2x16(pool[bank].words[q / 4u]).y : 0.0;
         uint level, neg;
         ivec4 words = unpack16(q,lane%16,level,neg);
 #endif
@@ -370,22 +407,25 @@ void run_row(uint base, uint blocks, uint lane) {
             if (op==29) adjust[t].x = fma(scale*a,float(bias[t]),adjust[t].x);
         }
 #else
+        int mult = op == 23 ? (int(level) - 32) : op == 12 ? int(level) : int(2*level+1);
         for (uint t=0; t<batch; ++t) if (used(t)) {
             uint x = sources[t]+65*b;
             ivec4 part, bias;
             for (uint j=0; j<4; ++j) {
                 int act = floatBitsToInt(v[x+1+4*(lane%16)+j]);
-                part[j] = dotPacked4x8EXT(words[j],act)*int(2*level+1);
-                if (op==29) bias[j] = dotPacked4x8EXT(0x01010101,act)*int(2*level+1)*
+                part[j] = dotPacked4x8EXT(words[j],act)*mult;
+                if (op==29) bias[j] = dotPacked4x8EXT(0x01010101,act)*mult*
                                       ((neg & (8u<<(4*(j/2))))!=0 ? -1 : 1);
+                else if (op==12) bias[j] = dotPacked4x8EXT(0x01010101,act)*int(neg);
             }
             for (uint delta=8; delta>=2; delta>>=1) {
                 part += subgroupShuffleXor(part,delta);
-                if (op==29) bias += subgroupShuffleXor(bias,delta);
+                if (op==29 || op==12) bias += subgroupShuffleXor(bias,delta);
             }
             precise float scale = d*v[x];
             sum[t] = fma(vec4(scale),vec4(part),sum[t]);
             if (op==29) adjust[t] = fma(vec4(scale),vec4(bias),adjust[t]);
+            else if (op==12) adjust[t] = fma(vec4(-dmin*v[x]),vec4(bias),adjust[t]);
         }
 #endif
     }
@@ -397,8 +437,9 @@ void run_row(uint base, uint blocks, uint lane) {
 #else
         float result = fold(sum[t]);
         if (op == 29) result += 0.125*fold(adjust[t]);
+        else if (op == 12) result += fold(adjust[t]);
         else if (op == 18) result *= 0.25;
-        else if (op != 21) result *= 0.125;
+        else if (op != 21 && op != 23) result *= 0.125;
         if (lane%16 == 0) v[outputs[t]] = result;
 #endif
     }

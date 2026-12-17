@@ -56,9 +56,46 @@ uint fold_iq1m(uint mag, bool neg) {
     return (neg ? (b - 0x01010101u) : (b + 0x01010101u)) ^ 0x80808080u;
 }
 
-ivec4 unpack16_folded(uint q, uint group, out uint level) {
+const uint IQ4_LUT[16] = uint[16](
+    0x81u, 0x98u, 0xadu, 0xbfu, 0xcfu, 0xddu, 0xeau, 0xf6u,
+    0x01u, 0x0du, 0x19u, 0x26u, 0x35u, 0x45u, 0x59u, 0x71u
+);
+
+ivec4 unpack16_folded(uint q, uint group, out uint level, out uint mn) {
     uint g = group >> 1, side = group & 1u;
     uint codes, signs = 0u, negative = 0u;
+    mn = 0u;
+    if (op == 23u) {
+        uint lo = (read8(q + 4u + (g >> 1u)) >> (4u * (g & 1u))) & 15u;
+        uint hi = (read16(q + 2u) >> (2u * g)) & 3u;
+        level = lo | (hi << 4u);
+        ivec4 result;
+        uint base_w = q / 4u + 2u + 4u * g;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint u = pool[bank].words[base_w + j] >> (4u * side);
+            result[j] = int(
+                IQ4_LUT[u & 15u] |
+                (IQ4_LUT[(u >> 8u) & 15u] << 8u) |
+                (IQ4_LUT[(u >> 16u) & 15u] << 16u) |
+                (IQ4_LUT[(u >> 24u) & 15u] << 24u)
+            );
+        }
+        return result;
+    }
+    if (op == 12u) {
+        uint shift = 8u * (g & 3u);
+        uint a = pool[bank].words[q / 4u + 1u] >> shift;
+        uint b = pool[bank].words[q / 4u + 2u] >> shift;
+        uint c = pool[bank].words[q / 4u + 3u] >> shift;
+        level = g < 4u ? (a & 63u) : (((a >> 2u) & 48u) | (c & 15u));
+        mn = g < 4u ? (b & 63u) : (((b >> 2u) & 48u) | ((c >> 4u) & 15u));
+        ivec4 result;
+        uint base_w = q / 4u + 4u + 8u * (g >> 1u) + 4u * side;
+        uint nib = 4u * (g & 1u);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j)
+            result[j] = int((pool[bank].words[base_w + j] >> nib) & 0x0f0f0f0fu);
+        return result;
+    }
     if (op == 29u) {
         negative = read8(q + 32u + group);
         codes = read16(q + 2u * group);
@@ -107,7 +144,7 @@ ivec4 unpack16_folded(uint q, uint group, out uint level) {
 }
 
 float fmt_scale() {
-    if (op == 21u) return 1.0;
+    if (op == 21u || op == 23u || op == 12u) return 1.0;
     if (op == 18u) return 0.25;
     return 0.125;
 }
@@ -194,24 +231,33 @@ void main() {
                 uint qb1 = base1 + b * p.c;
                 float d0 = block_scale(qb0) * fmt_scale();
                 float d1 = block_scale(qb1) * fmt_scale();
+                float dm0 = op == 12u ? unpackHalf2x16(pool[bank].words[qb0 / 4u]).y : 0.0;
+                float dm1 = op == 12u ? unpackHalf2x16(pool[bank].words[qb1 / 4u]).y : 0.0;
                 [[dont_unroll]] for (uint half_b = 0u; half_b < 2u; ++half_b) {
                     uint g_own = 8u * half_b + s_lane;
-                    uint level0, level1;
-                    ivec4 q_own0 = unpack16_folded(qb0, g_own, level0);
-                    ivec4 q_own1 = unpack16_folded(qb1, g_own, level1);
-                    float sc_own0 = d0 * float(2u * level0 + 1u);
-                    float sc_own1 = d1 * float(2u * level1 + 1u);
+                    uint level0, level1, mn0, mn1;
+                    ivec4 q_own0 = unpack16_folded(qb0, g_own, level0, mn0);
+                    ivec4 q_own1 = unpack16_folded(qb1, g_own, level1, mn1);
+                    float sc_own0 = d0 * (op == 23u ? float(int(level0) - 32) : op == 12u ? float(level0) : float(2u * level0 + 1u));
+                    float sc_own1 = d1 * (op == 23u ? float(int(level1) - 32) : op == 12u ? float(level1) : float(2u * level1 + 1u));
+                    float mb_own0 = op == 12u ? -dm0 * float(mn0) : 0.0;
+                    float mb_own1 = op == 12u ? -dm1 * float(mn1) : 0.0;
 
                     [[dont_unroll]] for (uint r = 0u; r < T; ++r) {
                         uint owner = row_base_lane + s + P * r;
                         uint g = 8u * half_b + s + P * r;
                         ivec4 w0 = q_own0, w1 = q_own1;
                         float sc0 = sc_own0, sc1 = sc_own1;
+                        float mb0 = mb_own0, mb1 = mb_own1;
                         if (T != 1u) {
                             w0 = subgroupShuffle(q_own0, owner);
                             w1 = subgroupShuffle(q_own1, owner);
                             sc0 = subgroupShuffle(sc_own0, owner);
                             sc1 = subgroupShuffle(sc_own1, owner);
+                            if (op == 12u) {
+                                mb0 = subgroupShuffle(mb_own0, owner);
+                                mb1 = subgroupShuffle(mb_own1, owner);
+                            }
                         }
                         [[unroll]] for (uint j = 0u; j < 8u; ++j) {
                             if (T * j < cnt) {
@@ -223,6 +269,12 @@ void main() {
                                          + dotPacked4x8EXT(w1.z, x.z) + dotPacked4x8EXT(w1.w, x.w);
                                 acc0[j] = fma(sc0 * sx[j], float(dot0), acc0[j]);
                                 acc1[j] = fma(sc1 * sx[j], float(dot1), acc1[j]);
+                                if (op == 12u) {
+                                    int sumx = dotPacked4x8EXT(0x01010101, x.x) + dotPacked4x8EXT(0x01010101, x.y)
+                                             + dotPacked4x8EXT(0x01010101, x.z) + dotPacked4x8EXT(0x01010101, x.w);
+                                    acc0[j] = fma(mb0 * sx[j], float(sumx), acc0[j]);
+                                    acc1[j] = fma(mb1 * sx[j], float(sumx), acc1[j]);
+                                }
                             }
                         }
                     }
