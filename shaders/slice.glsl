@@ -88,7 +88,7 @@ void store_sum(uint row, float acc, uint token) {
             precise float total = 0;
             for (uint j = 0; j < 4; ++j) total += partials[4*token+j];
             // The 8192-column mixer keeps four unactivated injection weights.
-            if (columns==8192) {
+            if (columns==8192 && gl_NumWorkGroups.x<=260u) {
                 total *= 0.25;
                 if (row<256) total = silu(total);
             }

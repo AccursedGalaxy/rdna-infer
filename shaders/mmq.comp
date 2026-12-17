@@ -42,7 +42,7 @@ void q8_rows(uint first, uint end) {
     uint row = gl_WorkGroupID.x;
     float sum = q8_row(row,x,first,end);
     if (gl_SubgroupInvocationID!=0) return;
-    if (gl_NumWorkGroups.y==1 && columns==8192) {
+    if (gl_NumWorkGroups.y==1 && columns==8192 && p.b<=260u) {
         sum *= 0.25;
         if (row<256) sum = silu(sum);
     }
@@ -116,7 +116,7 @@ void main() {
                     if (gl_NumWorkGroups.y > 1u) {
                         v[p.dst + n * tokenStride + gl_WorkGroupID.y * p.b + m] = val;
                     } else {
-                        if (columns == 8192u) {
+                        if (columns == 8192u && p.b <= 260u) {
                             val *= 0.25;
                             if (m < 256u) val = silu(val);
                         }

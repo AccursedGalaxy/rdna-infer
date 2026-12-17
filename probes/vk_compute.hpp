@@ -249,8 +249,8 @@ struct Compute {
         for (u32 i = 0; i < count; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         if (experts) bindings[3].descriptorCount = experts->size();
-        if (experts) bindings[4].descriptorCount = 42;
-        const u32 total = experts ? 3 + experts->size() + 42 : count;
+        if (experts) bindings[4].descriptorCount = 64;
+        const u32 total = experts ? 3 + experts->size() + 64 : count;
         VkDescriptorSetLayoutCreateInfo lc{};
         lc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         lc.bindingCount = count;
@@ -268,7 +268,7 @@ struct Compute {
         alloc.descriptorSetCount = 1;
         alloc.pSetLayouts = &layout;
         VK_CHECK(vkAllocateDescriptorSets(device, &alloc, &set));
-        VkDescriptorBufferInfo info[53] = {{weights.handle, 0, weights.size}, {vectors.handle, 0, vectors.size},
+        VkDescriptorBufferInfo info[75] = {{weights.handle, 0, weights.size}, {vectors.handle, 0, vectors.size},
                                          {history.handle, 0, history.size}};
         if (experts)
             for (size_t i=0; i<experts->size(); ++i)

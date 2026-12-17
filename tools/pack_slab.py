@@ -177,6 +177,8 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
     has_ple = (arch == "qwen4exp")
     prefix_arch = arch + "."
     embd = int(reader.fields[prefix_arch + "embedding_length"].contents())
+    ffn_exp = int(reader.fields[prefix_arch + "expert_feed_forward_length"].contents()) if (prefix_arch + "expert_feed_forward_length") in reader.fields else 512
+    n_exp = int(reader.fields[prefix_arch + "expert_count"].contents()) if (prefix_arch + "expert_count") in reader.fields else EXPERTS
     vocab = len(reader.fields["tokenizer.ggml.tokens"].contents())
     block_count = int(reader.fields[prefix_arch + "block_count"].contents())
     nextn = int(reader.fields[prefix_arch + "nextn_predict_layers"].contents()) if (prefix_arch + "nextn_predict_layers") in reader.fields else 0
@@ -184,8 +186,8 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
     if not mtp:
         table = None if (reuse_lookup or not has_ple) else next(t for t in lookup.tensors if t.name == "per_layer_token_embd.weight")
         output = tensors["output.weight"]
-        if tuple(output.shape) != (embd, vocab) or output.tensor_type.name != "Q6_K":
-            raise ValueError("Unexpected projection")
+        if tuple(output.shape) != (embd, vocab) or output.tensor_type.name not in ("Q6_K", "Q5_K", "Q4_K", "Q8_0", "IQ4_XS"):
+            raise ValueError(f"Unexpected projection: {output.shape} {output.tensor_type.name}")
         if table is not None and (table.shape[0] != 128 or table.tensor_type.name != "Q8_0"):
             raise ValueError("Unexpected lookup")
     entries = []
@@ -254,10 +256,10 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
         routed = []
         for plane in ("gate", "up", "down"):
             t = tensors[prefix + f"ffn_{plane}_exps.weight"]
-            shape = (512, 2048) if plane == "down" else (2048, 512)
-            if tuple(t.shape) != (*shape, EXPERTS) or t.tensor_type not in allowed:
-                raise ValueError(f"Unexpected expert tensor {t.name}")
-            routed.append(part(t, EXPERTS))
+            shape = (ffn_exp, embd) if plane == "down" else (embd, ffn_exp)
+            if tuple(t.shape) != (*shape, n_exp) or t.tensor_type not in allowed:
+                raise ValueError(f"Unexpected expert tensor {t.name}: {t.shape} {t.tensor_type.name}")
+            routed.append(part(t, n_exp))
         slab(f"bank{layer}", routed)
         dense.extend(part(t) for k, t in tensors.items()
                      if k.startswith(prefix) and "_exps.weight" not in k)

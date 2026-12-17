@@ -4,7 +4,7 @@
 layout(local_size_x=64) in;
 
 layout(binding=3,std430) writeonly buffer Cache { uvec4 data[]; } pool[8];
-layout(binding=4,std430) readonly buffer Source { uvec4 data[]; } banks[42];
+layout(binding=4,std430) readonly buffer Source { uvec4 data[]; } banks[64];
 
 uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }

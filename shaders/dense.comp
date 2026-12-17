@@ -174,7 +174,7 @@ void main() {
 #ifdef PREFILL
     matrix_tile();
 #endif
-    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
     float sum[batch];
     for (uint t=0; t<batch; ++t) sum[t]=0;
     if (op==123) {

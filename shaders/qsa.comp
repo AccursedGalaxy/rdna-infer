@@ -90,14 +90,18 @@ f16vec4 load_value(uint base, uint cell) {
 // half-wave retains the FP32 output for just one of the two queries.
 void attention(uint pair, uint lane) {
     const bool dense_gqa = (mode & 16u) != 0u;
+    uint n_head = p.a != 0 ? p.a : 16u;
+    uint n_pairs = n_head / 2u;
+    uint q_dim = n_head * 256u;
+    uint tile_stride = q_dim + 2u * n_head;
     uint completed = dense_gqa ? positions : picked;
     bool tail = !dense_gqa && positions%4!=0;
     uint parts = (completed+31)/32 + uint(tail);
-    uint tile = op==10 ? pair/8 : 0;
+    uint tile = op==10 ? pair/n_pairs : 0;
     if (tile >= (dense_gqa ? min(parts, 64u) : parts)) return;
-    pair %= 8;
+    pair %= n_pairs;
     uint block = lane%8, stripe = lane/8;
-    uint base = p.y + (pair/4)*headStride;
+    uint base = p.y + (pair/(n_pairs/2u))*headStride;
     int packed[2][8];
     float qscale[2];
     [[unroll]] for (uint h=0; h<2; ++h) {
@@ -187,10 +191,10 @@ void attention(uint pair, uint lane) {
     }
     if (stripe%4==0) {
         uint head = 2*pair+uint(second);
-        uint dst = p.dst+tile*4128+256*head;
+        uint dst = p.dst+tile*tile_stride+256*head;
         if (op==10 && block==0) {
-            v[p.dst+tile*4128+4096+2*head] = second ? high.y : high.x;
-            v[p.dst+tile*4128+4097+2*head] = denom;
+            v[p.dst+tile*tile_stride+q_dim+2*head] = second ? high.y : high.x;
+            v[p.dst+tile*tile_stride+q_dim+1+2*head] = denom;
         }
         for (uint j=0; j<8; ++j)
             for (uint k=0; k<4; ++k)
@@ -202,14 +206,17 @@ void attention(uint pair, uint lane) {
 // The partially filled pool starts after the padded selection.
 void attention(uint head, uint lane) {
     const bool dense_gqa = (mode & 16u) != 0u;
-    uint tile = head/16;
-    if (op==10) head %= 16;
+    uint n_head = p.a != 0 ? p.a : 16u;
+    uint q_dim = n_head * 256u;
+    uint tile_stride = q_dim + 2u * n_head;
+    uint tile = head/n_head;
+    if (op==10) head %= n_head;
     uint slices = (mode & 15u) == 0u ? 1u : (mode & 15u);
     uint start = (head%slices)*(8/slices);
     head /= slices;
     uint block = lane%8, stripe = lane/8;
     uint q = p.x + head*256 + block*32;
-    uint base = p.y + (head/8)*headStride;
+    uint base = p.y + (head/(n_head/2u))*headStride;
     float peak = 0;
     for (uint j=0; j<32; ++j) peak = max(peak,abs(v[q+j]));
     float d = peak*(0.0625/127.0);
@@ -279,10 +286,10 @@ void attention(uint head, uint lane) {
     if (stripe==0) {
         uint dst = p.dst+256*head;
         if (op==10) {
-            dst += tile*4128;
+            dst += tile*tile_stride;
             if (lane==0) {
-                v[p.dst+tile*4128+4096+2*head] = high;
-                v[p.dst+tile*4128+4097+2*head] = denom;
+                v[p.dst+tile*tile_stride+q_dim+2*head] = high;
+                v[p.dst+tile*tile_stride+q_dim+1+2*head] = denom;
             }
         }
         for (uint j=0; j<8/slices; ++j)
@@ -302,14 +309,17 @@ void merge(inout vec3 acc, vec3 next) {
 
 void reduce_tiles(uint row, uint lane) {
     const bool dense_gqa = (mode & 16u) != 0u;
+    uint n_head = p.a != 0 ? p.a : 16u;
+    uint q_dim = n_head * 256u;
+    uint tile_stride = q_dim + 2u * n_head;
 #ifdef PREFILL
     // Replay the prompt's online softmax in tile order, including the tail.
     uint col = row*64+lane;
     uint parts = dense_gqa ? min((positions+31)/32, 64u) : (picked+31)/32+uint(positions%4!=0);
     vec3 acc = vec3(-1e30,0,0);
     for (uint t=0; t<parts; ++t) {
-        uint base = p.x+t*4128;
-        uint at = base+4096+2*(col/256);
+        uint base = p.x+t*tile_stride;
+        uint at = base+q_dim+2*(col/256);
         merge(acc,vec3(v[at],v[at+1],v[base+col]));
     }
     v[p.dst+col] = acc.z*(1.0/acc.y);
@@ -320,8 +330,8 @@ void reduce_tiles(uint row, uint lane) {
     vec3 acc = vec3(-1e30,0,0);
     uint limit = dense_gqa ? tiles : tiles+uint(part==0 && positions%4!=0)*8;
     for (uint t=part; t<limit; t+=8) {
-        uint base = p.x+(dense_gqa ? t : min(t,tiles))*4128;
-        uint at = base+4096+2*(col/256);
+        uint base = p.x+(dense_gqa ? t : min(t,tiles))*tile_stride;
+        uint at = base+q_dim+2*(col/256);
         merge(acc,vec3(v[at],v[at+1],v[base+col]));
     }
     vec3 partial = acc;

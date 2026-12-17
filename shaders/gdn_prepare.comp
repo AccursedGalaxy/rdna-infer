@@ -27,7 +27,7 @@ void main() {
     if (wave == 0u) {
         bool valid = lane < cnt;
         uint at = p.a + (chunkStart + lane) * tokenStride;
-        float g = valid ? v[at + 32u + head] : 0.0;
+        float g = valid ? v[at + gl_NumWorkGroups.x + head] : 0.0;
         beta_s[lane] = valid ? v[at + head] : 0.0;
         float z = 0.0;
         [[dont_unroll]] for (int j = 31; j >= 0; --j) {

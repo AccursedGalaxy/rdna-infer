@@ -2,7 +2,7 @@
 #include "slice.glsl"
 layout(local_size_x=64) in;
 layout(binding=3,std430) writeonly buffer Cache { uvec4 data[]; } pool[8];
-layout(binding=4,std430) readonly buffer Source { uvec4 data[]; } banks[42];
+layout(binding=4,std430) readonly buffer Source { uvec4 data[]; } banks[64];
 
 uint get(uint i) { return floatBitsToUint(v[i]); }
 void put(uint i, uint value) { v[i] = uintBitsToFloat(value); }
@@ -103,9 +103,11 @@ void main() {
     for (uint j=misses+lane; j<idle; j+=64) put(p.y+j-misses,tags[j]);
     if (lane==0) {
         put(p.b+p.a,invalid!=0 ? 0xffffffffu : (jobs<<16)|misses);
+        uint gu_x = (p.f & 0xffffu) != 0u ? (p.f & 0xffffu) : 16u;
+        uint dn_x = (p.f >> 16) != 0u ? (p.f >> 16) : 16u;
         command(p.dst,p.e,misses);
-        command(p.dst+3,16,jobs);
-        command(p.dst+6,16,jobs);
+        command(p.dst+3,gu_x,jobs);
+        command(p.dst+6,dn_x,jobs);
     }
     barrier();
     for (uint i=lane; i<8*p.c; i+=64) {

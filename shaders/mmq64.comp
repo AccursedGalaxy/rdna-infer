@@ -27,7 +27,7 @@ void main() {
                 uint n = tok0 + ty + 16u * j;
                 if (n < p.h) {
                     float val = acc[i][j];
-                    if (columns == 8192u) {
+                    if (columns == 8192u && p.b <= 260u) {
                         val *= 0.25;
                         if (m < 256u) val = silu(val);
                     }

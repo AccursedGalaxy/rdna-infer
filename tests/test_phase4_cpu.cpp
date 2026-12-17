@@ -3,8 +3,10 @@
 #include "phase2_capture.hpp"
 #include "manifest.hpp"
 #include "prefix_cache.hpp"
+#include "route_prefetch.hpp"
 #include "sampler.hpp"
 #include "server.hpp"
+#include "tiered_cache.hpp"
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -1068,6 +1070,91 @@ void test_reference(const fs::path &directory, const fs::path &prompt) {
     std::cout << "Reference bundle passed (" << t.vocab_size() << " tokens)\n";
 }
 
+void test_tiered_cache() {
+    ExclusiveTierPlanner p;
+    // 2 layers (512 keys), L1=8 slots, L2-GTT=8 slots, L2-RAM=8 slots => 24 distinct slots total.
+    p.init(2, 8, 8, 8);
+    auto verify_exclusive = [&] {
+        std::vector<uint8_t> seen(p.total_keys, 0);
+        for (uint32_t s = 0; s < p.l1.cap; ++s) {
+            uint32_t k = p.l1.key[s];
+            if (k != SlotLRU::NIL) {
+                CHECK(p.loc[k].tier == ExclusiveTierPlanner::Tier::L1 && p.loc[k].slot == s);
+                CHECK(++seen[k] == 1);
+            }
+        }
+        for (uint32_t s = 0; s < p.l2_gtt.cap; ++s) {
+            uint32_t k = p.l2_gtt.key[s];
+            if (k != SlotLRU::NIL) {
+                CHECK(p.loc[k].tier == ExclusiveTierPlanner::Tier::L2Gtt && p.loc[k].slot == s);
+                CHECK(++seen[k] == 1);
+            }
+        }
+        for (uint32_t s = 0; s < p.l2_ram.cap; ++s) {
+            uint32_t k = p.l2_ram.key[s];
+            if (k != SlotLRU::NIL) {
+                CHECK(p.loc[k].tier == ExclusiveTierPlanner::Tier::L2Ram && p.loc[k].slot == s);
+                CHECK(++seen[k] == 1);
+            }
+        }
+        for (uint32_t k = 0; k < p.total_keys; ++k) {
+            if (seen[k] == 0) CHECK(p.loc[k].tier == ExclusiveTierPlanner::Tier::None);
+        }
+    };
+
+    // Cold batch 0..7 => 8 L3 misses into L1, 0 D2H.
+    auto r1 = p.resolve({0, 1, 2, 3, 4, 5, 6, 7});
+    CHECK(r1.l3_misses == 8 && r1.l1_hits == 0 && r1.d2h.empty());
+    verify_exclusive();
+
+    // Repeat batch 0..7 => 8 L1 hits, 0 transfers.
+    auto r2 = p.resolve({0, 1, 2, 3, 4, 5, 6, 7});
+    CHECK(r2.l1_hits == 8 && r2.l2_gtt_hits == 0 && r2.l3_misses == 0 && r2.d2h.empty() && r2.h2d.empty());
+    verify_exclusive();
+
+    // New batch 8..15 => 8 L3 misses, 0..7 demoted to L2-GTT.
+    auto r3 = p.resolve({8, 9, 10, 11, 12, 13, 14, 15});
+    CHECK(r3.l3_misses == 8 && r3.d2h.size() == 8 && r3.gtt_to_ram.empty());
+    verify_exclusive();
+
+    // New batch 16..23 => 8 L3 misses, 8..15 demoted to L2-GTT, 0..7 cascaded to L2-RAM!
+    auto r4 = p.resolve({16, 17, 18, 19, 20, 21, 22, 23});
+    CHECK(r4.l3_misses == 8 && r4.d2h.size() == 8 && r4.gtt_to_ram.size() == 8);
+    verify_exclusive();
+
+    // Re-access 0..3 (L2-RAM) + 8..11 (L2-GTT) => 4 L2-RAM hits + 4 L2-GTT hits, 0 L3 misses!
+    auto r5 = p.resolve({0, 1, 2, 3, 8, 9, 10, 11});
+    CHECK(r5.l2_ram_hits == 4 && r5.l2_gtt_hits == 4 && r5.l3_misses == 0 && r5.nvme_reads.empty());
+    verify_exclusive();
+
+    // Prefetch admission into L2-RAM for cold key 30, and no-op for resident key 0.
+    auto pf1 = p.admit_prefetch(30);
+    CHECK(pf1.tier == ExclusiveTierPlanner::Tier::L2Ram);
+    auto pf2 = p.admit_prefetch(0);
+    CHECK(pf2.tier == ExclusiveTierPlanner::Tier::None);
+    verify_exclusive();
+}
+
+void test_route_prefetch() {
+    RoutePrefetcher rp;
+    rp.init(4);
+    std::array<uint8_t, 8> e0{10, 11, 12, 13, 14, 15, 16, 17};
+    std::array<uint8_t, 8> e1{20, 21, 22, 23, 24, 25, 26, 27};
+    // Train online transition L0:10 -> L1:20 five times (100% precision >= 80%).
+    for (uint32_t s = 0; s < 5; ++s) {
+        rp.record_token_layer(100 + s, s, 0, e0);
+        rp.record_token_layer(100 + s, s, 1, e1);
+    }
+    std::vector<uint32_t> hints;
+    rp.predict(999, 998, 0, 10, hints, 0.80f, 4);
+    CHECK(hints.size() == 1 && hints[0] == 1 * 256u + 20u);
+
+    // Next turn: trajectory replay on matching bigram (101, 102) replays L1 experts.
+    rp.begin_turn();
+    rp.predict(101, 102, 0, 99, hints, 0.80f, 4);
+    CHECK(hints.size() == 4 && hints[0] == 1 * 256u + 20u && hints[1] == 1 * 256u + 21u);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1075,6 +1162,8 @@ int main(int argc, char **argv) {
         TempDir dir;
         test_json();
         test_expert_cache();
+        test_tiered_cache();
+        test_route_prefetch();
         test_prefix_cache();
         test_manifest(dir.path);
         auto path = dir.path / "tokenizer.bin";

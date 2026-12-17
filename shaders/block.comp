@@ -56,7 +56,7 @@ void main() {
 #endif
     uint off = tokenIndex*tokenStride;
     p.dst += off;
-    p.x += op==6 ? tokenIndex*2176 : op==18 ? tokenIndex*4096 : off;
+    p.x += op==6 ? tokenIndex*2176 : op==18 ? tokenIndex*(2u*(p.a!=0 ? p.a : 2048u)) : off;
     if (op==1 || op==7 || op==8 || op==9 || op==10 || op==12 || op==16 || op==20) p.y += off;
     if (op==9 || op==12) p.z += off;
     if (op==4 && mode==1) p.a += off;
@@ -101,10 +101,11 @@ void main() {
         }
         return;
     } else if (op == 4) {
-        if (i < 32) outval = sigmoid(v[p.x+i]);
+        uint heads = p.b != 0 ? p.b : 32u;
+        if (i < heads) outval = sigmoid(v[p.x+i]);
         else {
-            float a = (mode == 1 ? v[p.a + (i - 32)] : v[p.x + i]) + weight(p.y, i - 32);
-            outval = softplus(a) * weight(p.z, i - 32);
+            float a = (mode == 1 ? v[p.a + (i - heads)] : v[p.x + i]) + weight(p.y, i - heads);
+            outval = softplus(a) * weight(p.z, i - heads);
         }
     } else if (op == 5) { // eight columns per wave, 16 rows per lane
         uint col = 8*row + lane/8;
@@ -122,7 +123,8 @@ void main() {
         for (uint b=0; b<steps; ++b) {
             uint at = b*tokenStride;
             uint q = p.x+at+(head%16)*128+j;
-            float decay = exp(v[p.a+at+32+head]);
+            uint v_heads = p.b != 0 ? p.b : 32u;
+            float decay = exp(v[p.a+at+v_heads+head]);
             float pred = 0;
             [[unroll]] for (uint t=0; t<16; ++t) {
                 s[t] *= decay;
@@ -154,7 +156,8 @@ void main() {
         for (uint b=0; b<steps; ++b) {
             uint at = b*tokenStride;
             uint q = p.x+at+(head%16)*128+j;
-            float decay = exp(v[p.a+at+32+head]);
+            uint v_heads = p.b != 0 ? p.b : 32u;
+            float decay = exp(v[p.a+at+v_heads+head]);
             precise float pred = 0;
             for (uint t=0; t<4; ++t) {
                 s[t] *= decay;
@@ -180,7 +183,8 @@ void main() {
 #endif
         return;
     } else if (op == 18) {
-        outval = bf16(p.x+2*(i%2048));
+        uint dim = p.a != 0 ? p.a : 2048u;
+        outval = bf16(p.x+2*(i%dim));
     } else if (op == 19) { // 4-way split-K reduction for small-M mmq
         if (i >= p.a) return;
         float val = v[p.x + i] + v[p.x + p.a + i] + v[p.x + 2u * p.a + i] + v[p.x + 3u * p.a + i];
@@ -209,11 +213,12 @@ void main() {
     }
     else if (op == 10) outval = silu(v[p.x+i])*v[p.y+i];
     else if (op == 12) {
+        uint dim = (mode == 2 && p.e != 0) ? p.e : 2048u;
         precise float sum = 0;
         for (uint j = 0; j < 8; ++j) {
-            precise float term = v[p.x+2048*j+i]*v[p.y+j];
+            precise float term = v[p.x+dim*j+i]*v[p.y+j];
 #ifndef PREFILL
-            if (mode==0) v[p.z+2048*j+i] = term;
+            if (mode==0) v[p.z+dim*j+i] = term;
 #endif
             sum += term;
         }

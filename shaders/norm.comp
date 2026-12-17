@@ -32,7 +32,7 @@ void main() {
             float a = v[start+i+512*j];
             sum += a*a;
         }
-    } else if (gl_WorkGroupSize.x == 512) {
+    } else if (gl_WorkGroupSize.x == 512 && p.a == 2048) {
         float x0 = v[start+i], x1 = v[start+i+512];
         float x2 = v[start+i+1024], x3 = v[start+i+1536];
         values = vec4(x0,x1,x2,x3);
@@ -46,6 +46,12 @@ void main() {
         }
         sum = fma(values.w,values.w,fma(values.z,values.z,
               fma(values.x,values.x,values.y*values.y)));
+    } else if (gl_WorkGroupSize.x == 512) {
+        uint chunks = p.a / 512u;
+        for (uint j=0; j<chunks; ++j) {
+            float a = v[start+i+512*j];
+            sum = fma(a,a,sum);
+        }
     } else if (i < p.a) {
         float a = v[start+i];
         sum = a*a;
@@ -67,10 +73,11 @@ void main() {
         v[p.dst+row*128+(i/32)*32+4*(i%8)+(i/8)%4] = a*uintBitsToFloat(0x3db504f3u);
         return;
     }
-    uint width = gl_WorkGroupSize.x==512 ? 2048 : gl_WorkGroupSize.x;
-    for (uint t=0; t<(op==4 ? 16 : gl_WorkGroupSize.x==512 ? 4 : 1); ++t) {
+    uint width = gl_WorkGroupSize.x==512 ? p.a : gl_WorkGroupSize.x;
+    uint iters = op==4 ? 16u : gl_WorkGroupSize.x==512 ? p.a/512u : 1u;
+    for (uint t=0; t<iters; ++t) {
         uint j = i+512*t;
-        precise float a = (gl_WorkGroupSize.x==512 && op!=4 ? values[t] : v[start+j])*factor;
+        precise float a = (gl_WorkGroupSize.x==512 && p.a==2048 && op!=4 ? values[t] : v[start+j])*factor;
         if (op == 1) a *= uintBitsToFloat(0x3db504f3u);
         else a *= uintBitsToFloat(w[p.y/4 + row*p.c + j]);
         if (op == 2) a *= sigmoid(v[p.z+row*width+j]);

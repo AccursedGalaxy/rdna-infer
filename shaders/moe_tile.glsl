@@ -183,8 +183,9 @@ void main() {
 
     uint wave = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
-    const uint blocks = gateUp ? 8u : 2u;
-    const uint rows = gateUp ? 512u : 2048u;
+    uint blocks = gateUp ? (p.f != 0u ? p.f / 256u : 8u) : (p.a != 0u ? p.a / 256u : 2u);
+    uint rows = p.b != 0u ? p.b : (gateUp ? 512u : 2048u);
+    bool preload_x = !gateUp && blocks <= 2u;
     const uint rowPairStride = gateUp ? 16u : 32u;
     const uint rowTiles = gateUp ? 1u : 2u;
     uint plane = gateUp ? wave / 4u : 0u;
@@ -199,11 +200,11 @@ void main() {
         if (wave == 0u && lane < cnt) R[lane] = floatBitsToUint(v[list + base_t + lane]);
         barrier();
 
-        if (!gateUp) {
-            [[unroll]] for (uint b = 0u; b < 2u; ++b) {
+        if (preload_x) {
+            for (uint b = 0u; b < blocks; ++b) {
                 for (uint t = gl_LocalInvocationID.x / 16u; t < cnt; t += 16u) {
                     uint route = R[t];
-                    uint src = p.x + (route >> 3) * tokenStride + (route & 7u) * 130u + 65u * b;
+                    uint src = p.x + (route >> 3) * tokenStride + (route & 7u) * (blocks * 65u) + 65u * b;
                     uint g = gl_LocalInvocationID.x % 16u, at = src + 1u + 4u * g;
                     X[b * (routes * 16u) + x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
                     if (g == 0u) scales[b * routes + t] = v[src];
@@ -221,7 +222,7 @@ void main() {
             uint row0 = (gateUp ? 32u : 128u) * gl_WorkGroupID.x + (gateUp ? 0u : 64u * rt)
                       + 4u * (gateUp ? wave % 4u : wave) + lane / 8u;
             uint row1 = row0 + rowPairStride;
-            uint base0 = (slot >> 3) * p.e + p.y + (plane * 4096u + row0 * blocks) * p.c;
+            uint base0 = (slot >> 3) * p.e + p.y + (plane * rows * blocks + row0 * blocks) * p.c;
             uint base1 = base0 + rowPairStride * blocks * p.c;
 
             float acc0[8], acc1[8];
@@ -231,10 +232,11 @@ void main() {
             }
 
             [[dont_unroll]] for (uint b = 0u; b < blocks; ++b) {
-                if (gateUp) {
+                if (!preload_x) {
                     for (uint t = gl_LocalInvocationID.x / 16u; t < cnt; t += 16u) {
                         uint route = R[t];
-                        uint src = p.x + (route >> 3) * tokenStride + 65u * b;
+                        uint src = p.x + (route >> 3) * tokenStride
+                                 + (gateUp ? 0u : (route & 7u) * (blocks * 65u)) + 65u * b;
                         uint g = gl_LocalInvocationID.x % 16u, at = src + 1u + 4u * g;
                         X[x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
                         if (g == 0u) scales[t] = v[src];
@@ -242,7 +244,7 @@ void main() {
                     barrier();
                 }
 
-                uint b_lds = gateUp ? 0u : b;
+                uint b_lds = preload_x ? b : 0u;
                 float sx[8];
                 [[unroll]] for (uint j = 0u; j < 8u; ++j)
                     if (T * j < cnt) sx[j] = scales[b_lds * routes + min(T * j + tt, cnt - 1u)];
@@ -305,7 +307,7 @@ void main() {
                         }
                     }
                 }
-                if (gateUp) barrier();
+                if (!preload_x) barrier();
             }
 
             [[unroll]] for (uint j = 0u; j < 8u; ++j) {

@@ -51,43 +51,46 @@ struct PromptSlab {
         uint64_t row;
         u32 dst;
     };
-    template<size_t Width>
-    void prefetch(std::vector<Request>& requests) const {
+    void prefetch(std::vector<Request>& requests, size_t width) const {
         std::sort(requests.begin(),requests.end(),[](auto a, auto b) { return a.row<b.row; });
         const uint64_t page = getpagesize();
         uint64_t first = 0, end = 0;
         for (auto request : requests) {
-            require(request.row<bytes/Width,"Invalid input row");
-            uint64_t at = request.row*Width;
+            require(request.row<bytes/width,"Invalid input row");
+            uint64_t at = request.row*width;
             if (!end || at/page > (end-1)/page+1) {
                 if (end) posix_fadvise(fd,first,end-first,POSIX_FADV_WILLNEED);
                 first = at;
             }
-            end = at+Width;
+            end = at+width;
         }
         if (end) posix_fadvise(fd,first,end-first,POSIX_FADV_WILLNEED);
     }
-    template<size_t Width>
-    void scatter(uint8_t* out, const std::vector<Request>& requests) const {
+    void scatter(uint8_t* out, const std::vector<Request>& requests, size_t width) const {
         uint64_t previous = UINT64_MAX;
         const uint8_t* src = nullptr;
         for (auto [row,dst] : requests) {
-            if (row!=previous) src = data+row*Width;
-            std::memcpy(out+dst,src,Width);
+            if (row!=previous) src = data+row*width;
+            std::memcpy(out+dst,src,width);
             src = out+dst;
             previous = row;
         }
     }
+    template<size_t Width>
+    void prefetch(std::vector<Request>& requests) const { prefetch(requests, Width); }
+    template<size_t Width>
+    void scatter(uint8_t* out, const std::vector<Request>& requests) const { scatter(out, requests, Width); }
 };
 
 struct PromptInputs {
     std::optional<PromptSlab> lookup;
     PromptSlab embedding;
+    u32 embd_bytes;
     std::array<std::vector<uint8_t>,2> staging;
-    PromptInputs(const fs::path& root, u32 chunk, bool has_lookup = true)
-        : embedding(root/"embedding.slab") {
+    PromptInputs(const fs::path& root, u32 chunk, bool has_lookup = true, u32 embd_row_bytes = 4096)
+        : embedding(root/"embedding.slab"), embd_bytes(embd_row_bytes) {
         if (has_lookup) lookup.emplace(root/"lookup.slab");
-        for (auto& buffer : staging) buffer.resize(chunk*(4096 + (has_lookup ? 2176 : 0)));
+        for (auto& buffer : staging) buffer.resize(chunk*(embd_bytes + (has_lookup ? 2176 : 0)));
     }
 
     void gather(const Lookup& heads, const std::vector<u32>& ids, u32 first, u32 end, u32 slot) {
@@ -101,13 +104,13 @@ struct PromptInputs {
                     rows.push_back({row,(i-first)*2176+h*136});
                 });
             }
-            tokens.push_back({ids[i],lookup_bytes+(i-first)*4096});
+            tokens.push_back({ids[i],lookup_bytes+(i-first)*embd_bytes});
         }
         // Queue both files before touching a potentially cold mapped page.
-        embedding.prefetch<4096>(tokens);
+        embedding.prefetch(tokens, embd_bytes);
         if (lookup) lookup->prefetch<136>(rows);
         auto* out = staging[slot].data();
-        embedding.scatter<4096>(out,tokens);
+        embedding.scatter(out, tokens, embd_bytes);
         if (lookup) lookup->scatter<136>(out,rows);
     }
 };

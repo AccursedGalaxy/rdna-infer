@@ -327,17 +327,17 @@ void main() {
         float gate = v[p.x+off+i], up = v[p.y+off+i];
         float h = mode==0 ? cpu_swiglu(gate,up) : silu(gate)*up;
         v[p.dst+off+i] = h;
-        if (mode==1) v[p.dst+off+4096+expert_quad(i)] = h;
+        if (mode==1) v[p.dst+off+(p.a!=0 ? p.a : 4096u)+expert_quad(i)] = h;
         return;
     }
     bool paired = mode<2 || (op==21 && mode==3);
-    uint rows = (mode&1)==0 ? 512 : 2048;
+    uint rows = p.b != 0 ? p.b : ((mode&1)==0 ? 512u : 2048u);
 #ifndef PREFILL
     // Both rows belong to one expert. Keep the descriptor index wave-uniform.
     uint rank = row / (paired ? rows/2 : rows);
     if (paired) row = 2*row+lane/16;
 #endif
-    uint blocks = (mode&1)==0 ? 8 : 2;
+    uint blocks = p.a != 0 ? p.a / 256u : ((mode&1)==0 ? 8u : 2u);
 #ifdef PREFILL
     uint job = p.d+3*gl_WorkGroupID.y;
     uint slot = floatBitsToUint(v[job]);
@@ -369,7 +369,7 @@ void main() {
             uint route = floatBitsToUint(v[list+min(first+t,n-1)]);
             uint src = (route/8)*tokenStride;
             outputs[t] = first+t<n ? p.dst+src+(route%8)*rows+row : 0;
-            sources[t] = p.x+src+((mode&1)==0 ? 0 : (route%8)*(mode==1 ? 130 : 512));
+            sources[t] = p.x+src+((mode&1)==0 ? 0 : (route%8)*(mode==1 ? blocks*65u : (p.a!=0 ? p.a : 512u)));
         }
         run_row(base,blocks,lane);
     }
@@ -379,7 +379,7 @@ void main() {
     for (uint t=0; t<batch; ++t) {
         uint r = (mask>>(4*t))&15;
         outputs[t] = r==0 ? 0 : p.dst+t*tokenStride+(r-1)*rows+row%rows;
-        sources[t] = p.x+t*tokenStride+((mode&1)==0 ? 0 : (r-1)*(mode==1 ? 130 : 512));
+        sources[t] = p.x+t*tokenStride+((mode&1)==0 ? 0 : (r-1)*(mode==1 ? blocks*65u : (p.a!=0 ? p.a : 512u)));
     }
     uint slot = floatBitsToUint(v[p.d+off+rank]) & 0x7fffffffu;
     bank = slot%8;
