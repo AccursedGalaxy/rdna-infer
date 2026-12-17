@@ -96,6 +96,10 @@ void main() {
             uint dst = base+stateOffset(slot,b+1);
             for (uint j=1; j<hist; ++j) history[j-1] = history[j];
             history[hist-1] = x;
+#if defined(PREFILL) && defined(PERSISTENT)
+            if (p.a!=0)
+                for (uint j=0; j<hist; ++j) v[p.a+b*p.b+hist*i+j] = history[j];
+#endif
             if (mode>=2 || b+1==steps)
                 for (uint j=0; j<hist; ++j) v[dst+j] = history[j];
             v[p.dst+b*tokenStride+i] = (mode&1)==0 ? silu(conv) : conv;
@@ -156,6 +160,9 @@ void main() {
         for (uint t=0; t<4; ++t) s[t] = load_terms(src,t);
         for (uint b=0; b<steps; ++b) {
             uint at = b*tokenStride;
+#if defined(PREFILL) && defined(PERSISTENT)
+            if (p.c!=0) at = b*p.c;
+#endif
             uint q = p.x+at+(head%16)*128+j;
             uint v_heads = p.b != 0 ? p.b : 32u;
             float decay = exp(v[p.a+at+v_heads+head]);
@@ -183,6 +190,13 @@ void main() {
         }
 #endif
         return;
+#if defined(PREFILL) && defined(PERSISTENT)
+    } else if (op == 21) {
+        // Pack normalized Q/K, convolved V and both per-head decay inputs.
+        uint src = i<4096 ? baseArgs.x+i : i<p.a ? p.y+i : p.z+i-p.a;
+        v[baseArgs.dst+tokenIndex*p.b+i] = v[src+off];
+        return;
+#endif
     } else if (op == 18) {
         uint dim = p.a != 0 ? p.a : 2048u;
         outval = bf16(p.x+2*(i%dim));

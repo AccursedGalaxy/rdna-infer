@@ -8,6 +8,33 @@
 
 namespace rdna {
 
+// Keep first-use order for demand. Rank hints by frequency, then best router rank.
+struct ExpertRoutes {
+    std::array<uint32_t, 256> count{}, rank{};
+    std::vector<uint32_t> keys;
+
+    void clear() {
+        count.fill(0);
+        keys.clear();
+    }
+
+    void add(uint32_t layer, uint32_t id, uint32_t r) {
+        if (!count[id]++) {
+            keys.push_back(layer * 256 + id);
+            rank[id] = r;
+        } else rank[id] = std::min(rank[id], r);
+    }
+
+    void prioritize() {
+        std::sort(keys.begin(), keys.end(), [&](uint32_t a, uint32_t b) {
+            a %= 256;
+            b %= 256;
+            if (count[a] != count[b]) return count[a] > count[b];
+            return rank[a] != rank[b] ? rank[a] < rank[b] : a < b;
+        });
+    }
+};
+
 // Phase D: Cross-layer lookahead predictor + Coding-Agent routing-trajectory replay.
 // Pure hint generator: never alters router outputs; only issues high-precision
 // speculative prefetch candidates for layers L+1..L+4.

@@ -14,7 +14,7 @@ add_library(rdna_core STATIC src/tokenizer.cpp src/chat.cpp src/server.cpp)
 target_link_libraries(rdna_core PUBLIC Threads::Threads)
 target_include_directories(rdna_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(test_phase4_cpu tests/test_phase4_cpu.cpp)
-target_link_libraries(test_phase4_cpu PRIVATE rdna_core)
+target_link_libraries(test_phase4_cpu PRIVATE rdna_core ${URING_LIB})
 enable_testing()
 add_test(NAME phase4_cpu COMMAND test_phase4_cpu)
 
@@ -70,7 +70,7 @@ if(IS_SYMLINK "${CMAKE_CURRENT_BINARY_DIR}/rdna-infer")
 endif()
 target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-foreach(kernel projection dense block norm router routed qsa nextn
+foreach(kernel projection dense block norm router routed verify_routed qsa nextn
                prefill_projection prefill_dense prefill_block prefill_norm prefill_router
                prefill_routed prefill_qsa prefill_select prefill_group prefill_mmq prefill_mmq4 prefill_mmq64 prefill_moe prefill_moe_gu
                prefill_gdn_prepare prefill_gdn_apply)
@@ -78,6 +78,9 @@ foreach(kernel projection dense block norm router routed qsa nextn
     set(flags)
     if(kernel MATCHES "^prefill_")
         set(flags -DPREFILL=1)
+    elseif(kernel STREQUAL "verify_routed")
+        set(source routed)
+        set(flags -DVERIFY=1)
     endif()
     if(source STREQUAL "mmq4")
         set(source mmq)
@@ -88,6 +91,8 @@ foreach(kernel projection dense block norm router routed qsa nextn
         set(tile_source shaders/mmq_tile.glsl)
     elseif(source MATCHES "^moe(_gu)?$")
         set(tile_source shaders/moe_tile.glsl)
+    elseif(source STREQUAL "dense")
+        set(tile_source shaders/q5_accumulate.glsl shaders/q8_accumulate.glsl)
     endif()
     set(spv ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv)
     add_custom_command(OUTPUT ${spv}

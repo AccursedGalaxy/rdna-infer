@@ -3,6 +3,8 @@
 #extension GL_KHR_shader_subgroup_quad : require
 #define MATRIX
 #include "slice.glsl"
+#include "q5_accumulate.glsl"
+#include "q8_accumulate.glsl"
 
 vec4 values(uint at) {
     return vec4(v[at], v[at+1], v[at+2], v[at+3]);
@@ -46,25 +48,76 @@ void q4k(uint row, uint lane, inout float acc[batch]) {
         }
         for (uint t=0; t<batch; ++t) {
             float sum = 0, offset = 0;
+            vec4 x[4];
             for (int i = 3; i >= 0; --i) {
                 uint g = side*2 + uint(i%2) + 4*uint(i/2);
+                x[i] = values(src+t*tokenStride+256*b+32*g+start);
                 float part = 0;
                 uint word = words[i/2];
                 for (int k = 3; k >= 0; --k) {
                     uint q = (word >> (8*k+4*(g%2))) & 15;
-                    part = fma(v[src+t*tokenStride+256*b+32*g+start+k], float(q), part);
+                    part = fma(x[i][k], float(q), part);
                 }
                 sum = fma(part, scales[i], sum);
             }
             for (int k = 3; k >= 0; --k)
-                for (int i = 3; i >= 0; --i) {
-                    uint g = side*2 + uint(i%2) + 4*uint(i/2);
-                    offset = fma(v[src+t*tokenStride+256*b+32*g+start+k], mins[i], offset);
-                }
+                for (int i = 3; i >= 0; --i)
+                    offset = fma(x[i][k], mins[i], offset);
             acc[t] = fma(dm.x, sum, fma(-dm.y, offset, acc[t]));
         }
     }
 }
+
+#ifdef PREFILL
+// Q5_K verification tile. Two weight rows share each Q8_1 activation.
+// Keep decode's 16 columns/lane and four Wave64 partials per result.
+shared vec2 q5_partials[4*batch];
+void q5_tile(uint row, uint lane) {
+    vec2 acc[batch];
+    for (uint t=0; t<batch; ++t) acc[t]=vec2(0);
+    for (uint i=lane; i<columns/16; i+=256) {
+        uint g = (i/2)%8;
+        uint k = 4*(i%2);
+        uint at = p.x + 9*(i/2);
+        ivec4 weights[2];
+        vec2 scale, off;
+        for (uint r=0; r<2; ++r) {
+            uint base = p.y + 176*((row+r)*(columns/256)+i/16);
+            for (uint j=0; j<4; ++j) {
+                uint lo = w[base/4+12+8*(g/2)+k+j] >> (4*(g%2));
+                uint hi = w[base/4+4+k+j] >> g;
+                weights[r][j] = int((lo&0x0f0f0f0fu) | ((hi&0x01010101u)<<4));
+            }
+            scale[r] = fp16(base)*float(scale6(base,g,0));
+            off[r] = fp16(base+2)*float(scale6(base,g,1));
+        }
+        for (uint t=0; t<batch; ++t) {
+            uint x = at+t*tokenStride;
+            vec2 ds = unpackHalf2x16(floatBitsToUint(v[x]));
+            ivec2 sum = ivec2(0);
+            for (uint j=0; j<4; ++j) {
+                int a = floatBitsToInt(v[x+1+k+j]);
+                sum.x += dotPacked4x8EXT(weights[0][j],a);
+                sum.y += dotPacked4x8EXT(weights[1][j],a);
+            }
+            for (uint r=0; r<2; ++r)
+                acc[t][r] = q5_accumulate(acc[t][r],ds.x,ds.y,scale[r],off[r],sum[r]);
+        }
+    }
+    for (uint t=0; t<batch; ++t) {
+        vec2 sum = subgroupAdd(acc[t]);
+        if (gl_SubgroupInvocationID==0) q5_partials[4*t+gl_SubgroupID] = sum;
+    }
+    barrier();
+    if (lane<batch && gl_WorkGroupID.z*batch+lane<p.h) {
+        precise vec2 total = vec2(0);
+        for (uint j=0; j<4; ++j) total += q5_partials[4*lane+j];
+        uint dst = p.dst+row+lane*tokenStride;
+        v[dst] = total.x;
+        v[dst+1] = total.y;
+    }
+}
+#endif
 
 // Short Q5_K rows use FP32 activations. Each lane spans four scale groups.
 void q5_float(uint row, uint lane, inout float acc[batch]) {
@@ -117,7 +170,8 @@ void packed_k(uint row, uint lane, inout float acc[batch]) {
         float off = fp16(base+2)*float(scale6(base,g,1));
         for (uint t=0; t<batch; ++t) {
             vec2 ds = unpackHalf2x16(floatBitsToUint(v[at+t*stride]));
-            acc[t] += ds.x*scale*float(sum[t]) - off*(0.5*ds.y);
+            if (op==13) acc[t] = q5_accumulate(acc[t],ds.x,ds.y,scale,off,sum[t]);
+            else acc[t] += ds.x*scale*float(sum[t]) - off*(0.5*ds.y);
         }
     }
 }
@@ -175,6 +229,12 @@ void main() {
     matrix_tile();
 #endif
     uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+#ifdef PREFILL
+    if (op==213) {
+        q5_tile(2*row,lane);
+        return;
+    }
+#endif
     float sum[batch];
     for (uint t=0; t<batch; ++t) sum[t]=0;
     if (op==123) {
@@ -183,8 +243,13 @@ void main() {
         barrier();
         row = 4*row+gl_SubgroupID;
         iq4(row,gl_SubgroupInvocationID,sum);
-        float result = subgroupAdd(sum[0]);
-        if (gl_SubgroupInvocationID==0) v[p.dst+row] = result;
+        for (uint t=0; t<batch; ++t) {
+#ifdef PREFILL
+            if (gl_WorkGroupID.z*batch+t>=p.h) break;
+#endif
+            float result = subgroupAdd(sum[t]);
+            if (gl_SubgroupInvocationID==0) v[p.dst+row+t*tokenStride] = result;
+        }
         return;
     }
     if (op==12 || op==112) q4k(row,lane,sum);
@@ -214,14 +279,19 @@ void main() {
                 }
                 for (uint t=0; t<batch; ++t) {
                     uint x = p.x+t*tokenStride+k;
-                    acc[r*batch+t] += scale*(dot(a,values(x)) + dot(b,values(x+4)));
+                    acc[r*batch+t] = q8_accumulate(acc[r*batch+t],scale,a,b,values(x),values(x+4));
                 }
             }
         }
         if (op==208) {
             // The shared expert has contiguous Q8 gate and up matrices.
-            float gate = subgroupAdd(acc[0]), up = subgroupAdd(acc[1]);
-            if (lane==0) v[p.dst+row] = silu(gate)*up;
+            for (uint t=0; t<batch; ++t) {
+#ifdef PREFILL
+                if (gl_WorkGroupID.z*batch+t>=p.h) break;
+#endif
+                float gate = subgroupAdd(acc[t]), up = subgroupAdd(acc[batch+t]);
+                if (lane==0) v[p.dst+row+t*tokenStride] = silu(gate)*up;
+            }
         } else {
             for (uint r=0; r<rows; ++r)
                 for (uint t=0; t<batch; ++t) store_sum(row+r,acc[r*batch+t],t);

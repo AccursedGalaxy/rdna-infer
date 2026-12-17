@@ -496,6 +496,7 @@ struct ZeroD2HTierPlanner {
     std::vector<Loc> l2_loc;
     SegmentedSlotLRU l1;
     SlotLRU l2_gtt, l2_ram;
+    std::vector<uint8_t> ram_busy;
 
     void init(uint32_t layers, uint32_t l1_cap, uint32_t l2_gtt_cap, uint32_t l2_ram_cap,
               bool direct_ram = false) {
@@ -507,6 +508,7 @@ struct ZeroD2HTierPlanner {
         l1.init(l1_cap, 70);
         l2_gtt.init(l2_gtt_cap);
         l2_ram.init(l2_ram_cap);
+        ram_busy.assign(l2_ram_cap, 0);
     }
 
     void reset() {
@@ -515,7 +517,15 @@ struct ZeroD2HTierPlanner {
         l1.init(l1.cap, 70);
         l2_gtt.init(l2_gtt.cap);
         l2_ram.init(l2_ram.cap);
+        std::fill(ram_busy.begin(), ram_busy.end(), 0);
         epoch = 1;
+    }
+
+    // NVMe writes span two resolve epochs. Neither demand nor hints may reuse the destination.
+    uint32_t ram_victim() const {
+        for (auto s = l2_ram.head; s != SlotLRU::NIL; s = l2_ram.next[s])
+            if (!ram_busy[s] && l2_ram.pin[s] != epoch) return s;
+        return SlotLRU::NIL;
     }
 
     uint32_t allocate_gtt_slot(uint32_t k, TransferPlan &plan) {
@@ -527,7 +537,7 @@ struct ZeroD2HTierPlanner {
         if (old_gtt_key != SlotLRU::NIL) {
             // If old_gtt_key is hot in L1-Protected, skip cascading to L2-RAM (saves memcpy + L2-RAM capacity).
             bool in_l1_prot = (l1_slot[old_gtt_key] != SlotLRU::NIL && l1.seg[l1_slot[old_gtt_key]] == 1);
-            uint32_t ram_slot = (!in_l1_prot && l2_ram.cap > 0) ? l2_ram.try_pick_victim(epoch) : SlotLRU::NIL;
+            uint32_t ram_slot = !in_l1_prot ? ram_victim() : SlotLRU::NIL;
             if (ram_slot != SlotLRU::NIL) {
                 l2_ram.pin[ram_slot] = epoch;
                 uint32_t old_ram_key = l2_ram.key[ram_slot];
@@ -548,7 +558,7 @@ struct ZeroD2HTierPlanner {
 
     uint32_t allocate_ram_slot(uint32_t k) {
         if (l2_ram.cap == 0) return SlotLRU::NIL;
-        uint32_t ram_slot = l2_ram.try_pick_victim(epoch);
+        uint32_t ram_slot = ram_victim();
         if (ram_slot == SlotLRU::NIL) return SlotLRU::NIL;
         l2_ram.pin[ram_slot] = epoch;
         uint32_t old_ram_key = l2_ram.key[ram_slot];
@@ -673,14 +683,41 @@ struct ZeroD2HTierPlanner {
         uint32_t l1_slot;
     };
 
-    // Speculatively promote a predicted L+1 expert from L2-GTT or L2-RAM straight into L1 VRAM
-    // using the current `epoch` so none of layer L's 8 active L1 slots can ever be overwritten.
-    // Returns true if promoted (caller must DMA src_slot -> l1_slot before layer L+1 executes).
+    static constexpr uint32_t verify_uploads = 14, verify_ram_uploads = 6;
+
+    // Keys are in prediction order. Protect every hit before picking any victim.
+    void plan_uploads(const std::vector<uint32_t> &keys, bool scalar, std::vector<PrePromoteL1> &out) {
+        out.clear();
+        for (auto k : keys)
+            if (l1_slot[k] != SlotLRU::NIL) l1.pin[l1_slot[k]] = epoch;
+
+        auto promote = [&](Tier source, uint32_t budget) {
+            for (auto k : keys) {
+                if (!budget) break;
+                if (!scalar && l2_loc[k].tier != source) continue;
+                PrePromoteL1 upload;
+                if (pre_promote_l1(k, upload)) {
+                    out.push_back(upload);
+                    --budget;
+                }
+            }
+        };
+        if (scalar) return promote(Tier::None, 8);
+        promote(Tier::L2Gtt, verify_uploads);
+        promote(Tier::L2Ram, std::min<uint32_t>(verify_ram_uploads, verify_uploads - out.size()));
+    }
+
+    // Only idle probationary slots may receive speculative DMA.
     bool pre_promote_l1(uint32_t k, PrePromoteL1 &out) {
         if (l1_slot[k] != SlotLRU::NIL) return false; // Already in L1!
         Loc src = l2_loc[k];
         if (src.tier != Tier::L2Gtt && src.tier != Tier::L2Ram) return false;
-        uint32_t dst_l1 = l1.pick_victim(epoch);
+        if (src.tier == Tier::L2Ram && ram_busy[src.slot]) return false;
+        uint32_t dst_l1 = l1.prob_head;
+        while (dst_l1 != SlotLRU::NIL && l1.pin[dst_l1] == epoch) dst_l1 = l1.next[dst_l1];
+        if (dst_l1 == SlotLRU::NIL) return false;
+        // L+2 may admit another disk read before CopyPool stages this source.
+        if (src.tier == Tier::L2Ram) l2_ram.pin[src.slot] = epoch;
         l1.pin[dst_l1] = epoch;
         uint32_t ev_key = l1.key[dst_l1];
         if (ev_key != SlotLRU::NIL) {
@@ -699,8 +736,9 @@ struct ZeroD2HTierPlanner {
     Loc admit_prefetch(uint32_t k) {
         if (l1_slot[k] != SlotLRU::NIL || l2_loc[k].tier != Tier::None) return Loc{};
         if (l2_ram.cap > 0) {
-            uint32_t s = l2_ram.try_pick_victim(epoch);
+            uint32_t s = ram_victim();
             if (s == SlotLRU::NIL) return Loc{};
+            ram_busy[s] = 1;
             uint32_t old = l2_ram.key[s];
             if (old != SlotLRU::NIL) l2_loc[old] = Loc{};
             l2_ram.key[s] = k;

@@ -23,7 +23,8 @@ struct SamplingParams {
     std::vector<uint32_t> stop_token_ids;
 
     template <class RNG>
-    uint32_t sample(std::span<const float> logits, std::span<const uint32_t> recent, RNG &rng) const {
+    uint32_t sample(std::span<const float> logits, std::span<const uint32_t> recent, RNG &rng,
+                    uint32_t draft = UINT32_MAX) const {
         if (logits.empty() || logits.size() > UINT32_MAX) throw std::invalid_argument("Invalid logits count");
         if (temperature <= 0)
             return uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
@@ -84,6 +85,17 @@ struct SamplingParams {
         for (auto &c : pool)
             if (c.score >= min_p) total += c.score;
         double draw = std::uniform_real_distribution<double>(0, total)(rng);
+        // Put the point mass first. On rejection the remaining draw is
+        // uniform on [0, total - draft_weight), so no second RNG call is needed.
+        if (draft != UINT32_MAX) {
+            for (auto &c : pool) {
+                if (c.id != draft || c.score < min_p) continue;
+                if (draw < c.score) return draft;
+                draw -= c.score;
+                c.score = 0;
+                break;
+            }
+        }
         uint32_t last = 0;
         for (auto &c : pool) {
             if (c.score < min_p || c.score == 0) continue;

@@ -23,6 +23,8 @@ struct ServerConfig {
     size_t think_loop_window = 2048;
     size_t think_loop_gram = 24;
     size_t think_loop_stride = 256;
+    uint32_t spec_max_k = 8;
+    bool stats = false;
 };
 
 class Server {

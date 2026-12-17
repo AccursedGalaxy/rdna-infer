@@ -1,7 +1,7 @@
 #include "server.hpp"
 
 #include "chat.hpp"
-#include "sampler.hpp"
+#include "spec_decode.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -716,7 +716,7 @@ void Server::handle(int fd) {
                 close_think.size() == 1 ? std::optional<uint32_t>(close_think.front()) : std::nullopt;
             ThinkLoopDetector loop_detector(config_.think_loop_window, config_.think_loop_gram,
                                             config_.think_loop_stride);
-            while (ids.size() - prompt < limit) {
+            auto force = [&]() -> std::optional<uint32_t> {
                 if (r.stream) conn.check();
                 if (stopping_) throw Disconnected{};
                 // Commit supplied text through the normal decoder, stop handling and usage counters.
@@ -724,25 +724,20 @@ void Server::handle(int fd) {
                 bool force_close =
                     thinking && close_think_id && step >= r.response_prefix.size() &&
                     loop_detector.check(std::span(ids).subspan(prompt));
-                auto id = force_close                       ? *close_think_id
-                          : step < r.response_prefix.size() ? r.response_prefix[step]
-                          : r.sampling.temperature == 0     ? engine_.greedy_token()
-                                                            : r.sampling.sample(logits, ids, rng);
                 if (force_close) {
                     loop_broken = true;
-                    thinking = false;
-                } else if (close_think_id && id == *close_think_id) {
-                    thinking = false;
+                    return close_think_id;
                 }
-                if (int64_t(id) == m.eos_token_id || std::ranges::find(m.stop_token_ids, id) != m.stop_token_ids.end())
-                    break;
-                ids.push_back(id);
+                if (step < r.response_prefix.size()) return r.response_prefix[step];
+                return std::nullopt;
+            };
+            auto emit = [&](uint32_t id) {
+                if (close_think_id && id == *close_think_id) thinking = false;
                 matched = output.push(id);
                 if (r.stream) conn.check();
-                // Commit even the last emitted token before checkpointing.
-                logits = engine_.decode(ids);
-                if (matched) break;
-            }
+                return matched;
+            };
+            decode_tokens(engine_, ids, logits, r.sampling, rng, limit, config_.spec_max_k, true, force, emit);
             matched = output.finish(matched);
             cache_.record_live(ids);
             if (ids.size() > prompt) cache_.save_checkpoint(engine_, ids);
@@ -778,7 +773,12 @@ void Server::handle(int fd) {
                   << " prefill_ms=" << after.prefill_ms - before.prefill_ms << " gen_tok=" << ids.size() - prompt
                   << " decode_tok_s=" << (ms > 0 ? 1000 * (after.decode_tokens - before.decode_tokens) / ms : 0)
                   << " finish_reason=" << reason
-                  << (loop_broken ? " think_loop_break=1" : "") << '\n';
+                  << (loop_broken ? " think_loop_break=1" : "");
+        if (config_.stats && after.spec_drafted > before.spec_drafted)
+            std::cerr << " spec_steps=" << after.spec_steps - before.spec_steps
+                      << " spec_drafted=" << after.spec_drafted - before.spec_drafted
+                      << " spec_accepted=" << after.spec_accepted - before.spec_accepted;
+        std::cerr << '\n';
     } catch (const BadRequest &e) {
         error_response(conn, e.status, e.message);
     } catch (const std::exception &e) {

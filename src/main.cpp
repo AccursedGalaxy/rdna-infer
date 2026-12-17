@@ -1,7 +1,7 @@
 #include "chat.hpp"
 #include "phase2_capture.hpp"
 #include "prefix_cache.hpp"
-#include "sampler.hpp"
+#include "spec_decode.hpp"
 #include "server.hpp"
 
 #include <bit>
@@ -71,6 +71,12 @@ Options parse(int argc, char **argv) {
             o.chat.enable_thinking = false;
         else if (arg == "--validate")
             o.config.validation = true;
+        else if (arg == "--spec-max-k")
+            o.config.spec_max_k = number<uint32_t>(next());
+        else if (arg == "--no-spec")
+            o.config.spec_max_k = 0;
+        else if (arg == "--stats")
+            o.stats = true;
         else if (serving) {
             if (arg == "--host")
                 o.server.host = next();
@@ -120,8 +126,6 @@ Options parse(int argc, char **argv) {
             s.seed = number<uint64_t>(next());
         else if (arg == "--raw")
             o.raw = true;
-        else if (arg == "--stats")
-            o.stats = true;
         else if (arg == "--parity-tokens")
             o.parity = next();
         else if (arg == "--compare-ckpt")
@@ -145,6 +149,8 @@ Options parse(int argc, char **argv) {
             throw std::invalid_argument("Invalid default sampling parameters");
         o.server.default_reasoning_effort = o.chat.reasoning_effort.value_or("high");
         o.server.default_enable_thinking = o.chat.enable_thinking;
+        o.server.spec_max_k = o.config.spec_max_k;
+        o.server.stats = o.stats;
         return o;
     }
     if (s.temperature < 0 || s.min_p < 0 || s.min_p > 1 || s.top_p < 0 || s.top_p > 1 ||
@@ -170,7 +176,12 @@ void report(const Engine &engine, const EngineStats &before) {
               << " cached_prefix_tokens=" << s.cached_prefix_tokens << " cache_slots=" << s.cache_slots
               << " lru_hits=" << s.lru_hits - before.lru_hits
               << " lru_misses=" << s.lru_misses - before.lru_misses
-              << " free_vram_mib=" << (s.free_vram_bytes >> 20) << '\n';
+              << " free_vram_mib=" << (s.free_vram_bytes >> 20);
+    if (s.spec_drafted > before.spec_drafted)
+        std::cerr << " spec_steps=" << s.spec_steps - before.spec_steps
+                  << " spec_drafted=" << s.spec_drafted - before.spec_drafted
+                  << " spec_accepted=" << s.spec_accepted - before.spec_accepted;
+    std::cerr << '\n';
 }
 
 template <class T> std::vector<T> binary(const fs::path &path, size_t count) {
@@ -357,16 +368,12 @@ void generate(Engine &engine, const Options &o) {
         auto before = engine.stats();
         auto logits = cache.prefill(engine, ids);
         StreamingDecoder decoder(tokenizer);
-        for (uint32_t i = 0; i < o.max_tokens && ids.size() < engine.max_context(); ++i) {
-            auto id = o.sampling.temperature == 0 ? engine.greedy_token() : o.sampling.sample(logits, ids, rng);
-            if (int64_t(id) == m.eos_token_id ||
-                std::ranges::find(m.stop_token_ids, id) != m.stop_token_ids.end())
-                break;
-            std::cout << decoder.push(id) << std::flush;
-            ids.push_back(id);
-            if (i + 1 == o.max_tokens || ids.size() == engine.max_context()) break;
-            logits = engine.decode(ids);
-        }
+        decode_tokens(engine, ids, logits, o.sampling, rng, o.max_tokens, o.config.spec_max_k, false,
+                      [] { return std::optional<uint32_t>{}; },
+                      [&](uint32_t id) {
+                          std::cout << decoder.push(id) << std::flush;
+                          return false;
+                      });
         std::cout << decoder.finish() << '\n' << std::flush;
         cache.record_live(std::span(ids).first(engine.current_pos()));
         if (o.stats) report(engine, before);
@@ -390,7 +397,8 @@ int main(int argc, char **argv) {
                          "       rdna-infer serve <model-dir> [--host HOST] [--port PORT] [--api-key KEY]\n"
                          "  [--cors-origin ORIGIN] [--ctx N] [--chunk N] [--vram-reserve-mb N]\n"
                          "  [--prefix-cache-mb N] [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
-                         "  [--validate] [--stable-prefill|--legacy-prefill]\n"
+                         "  [--stats] [--validate] [--stable-prefill|--legacy-prefill]\n"
+                         "  Both commands accept --spec-max-k N (default 8, 0 disables) or --no-spec.\n"
                          "  Stable prefill defaults to chunk 512. Legacy prefill uses chunk 256 for replay.\n";
             return argc > 1 && std::string_view(argv[argc - 1]) == "--help" ? 0 : 2;
         }

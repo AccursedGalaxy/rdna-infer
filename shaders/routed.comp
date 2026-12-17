@@ -1,5 +1,11 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
+#ifdef VERIFY
+#extension GL_EXT_control_flow_attributes : require
+#define ROUTE_LOOP [[unroll]]
+#else
+#define ROUTE_LOOP
+#endif
 #ifdef PREFILL
 #include "dot2.glsl"
 #endif
@@ -150,13 +156,18 @@ uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
 #endif
 
 uint sources[batch], outputs[batch];
+#ifdef VERIFY
+uint liveRoutes;
+bool used(uint t) { return t < liveRoutes; }
+#else
 bool used(uint t) { return batch==1 || outputs[t]!=0; }
+#endif
 
 // IQ3_S uses eight lanes per 256 weights. A down row occupies half a wave.
 void iq3s(uint base, uint lane) {
     uint g = lane%8;
     precise vec2 sums[batch];
-    for (uint t=0; t<batch; ++t) sums[t]=vec2(0);
+    ROUTE_LOOP for (uint t=0; t<batch; ++t) sums[t]=vec2(0);
     for (uint halfwave=0; halfwave<(mode==3 ? 1 : 2); ++halfwave) {
         uint b = lane/8+4*halfwave;
         uint q = base+110*b;
@@ -166,14 +177,14 @@ void iq3s(uint base, uint lane) {
         uint level = (read8(q+106+g/2) >> (4*(g%2))) & 15;
         float scale = scale16(q)*float(2*level+1);
         precise float acc[batch];
-        for (uint t=0; t<batch; ++t) acc[t]=0;
+        ROUTE_LOOP for (uint t=0; t<batch; ++t) acc[t]=0;
         for (int j=0; j<4; ++j) {
             uint word = low[j/2] >> (16*(j%2));
             uint idx = (word&255) | (((high>>(2*j))&1)<<8);
             uint idy = ((word>>8)&255) | (((high>>(2*j+1))&1)<<8);
             uint lo = signed_grid(w[p.z/4+idx],signs>>(8*j));
             uint hi = signed_grid(w[p.z/4+idy],signs>>(8*j+4));
-            for (uint t=0; t<batch; ++t) if (used(t)) {
+            ROUTE_LOOP for (uint t=0; t<batch; ++t) if (used(t)) {
                 precise float dot8 = 0;
                 uint x = sources[t]+256*b+expert_quad(32*g+8*j);
                 for (int k=7; k>=0; --k) {
@@ -186,9 +197,9 @@ void iq3s(uint base, uint lane) {
                 acc[t] = fma(factor,dot8*uintBitsToFloat(uint(127-j)<<23),acc[t]);
             }
         }
-        for (uint t=0; t<batch; ++t) sums[t][halfwave] = acc[t];
+        ROUTE_LOOP for (uint t=0; t<batch; ++t) sums[t][halfwave] = acc[t];
     }
-    for (uint t=0; t<batch; ++t) if (used(t)) {
+    ROUTE_LOOP for (uint t=0; t<batch; ++t) if (used(t)) {
         if (mode==3) {
             precise float value = sums[t].x;
             for (uint j=1; j<=8; j*=2) value += subgroupShuffleXor(value,j);
@@ -204,7 +215,7 @@ void iq3s(uint base, uint lane) {
 void resident(uint base, uint blocks, uint lane) {
     const uint groups = 16;
     precise vec2 acc[batch];
-    for (uint t=0; t<batch; ++t) acc[t]=vec2(0);
+    ROUTE_LOOP for (uint t=0; t<batch; ++t) acc[t]=vec2(0);
     for (uint b=lane/groups; b<blocks; b+=32/groups) {
         uint q = base+b*p.c;
         uint halfwave = (b*groups/32)&1;
@@ -212,9 +223,9 @@ void resident(uint base, uint blocks, uint lane) {
         ivec4 words = unpack16(q,lane%groups,level,neg);
         float scale = scale16(q)*float(2*level+1)*(op==18 ? 0.25 : 0.125);
         precise float pair[batch];
-        for (uint t=0; t<batch; ++t) pair[t]=0;
+        ROUTE_LOOP for (uint t=0; t<batch; ++t) pair[t]=0;
         for (uint j=0; j<32/groups; ++j) {
-            for (uint t=0; t<batch; ++t) if (used(t)) {
+            ROUTE_LOOP for (uint t=0; t<batch; ++t) if (used(t)) {
                 precise float dot8 = 0;
                 uint x = sources[t]+256*b+4*(lane%groups)+128*j;
                 for (int k=7; k>=0; --k) {
@@ -235,10 +246,36 @@ void resident(uint base, uint blocks, uint lane) {
             }
         }
     }
-    for (uint t=0; t<batch; ++t) if (used(t)) {
+    ROUTE_LOOP for (uint t=0; t<batch; ++t) if (used(t)) {
         vec2 sums = subgroupAdd(acc[t]);
         if (lane==0) v[outputs[t]] = sums.x+sums.y;
     }
+}
+
+#ifdef VERIFY
+#define BINS float
+// Reduce-scatter within each row. Bits 3:2 select the quad, bit 0
+// selects the original even/odd lane sum. Bit 1 holds a duplicate.
+int reduce_bins(ivec4 part) {
+    uint lane = gl_SubgroupInvocationID;
+    bool high = (lane & 8u) != 0u;
+    ivec2 pair = (high ? part.zw : part.xy) + subgroupShuffleXor(high ? part.xy : part.zw, 8);
+    bool odd = (lane & 4u) != 0u;
+    int bin = (odd ? pair.y : pair.x) + subgroupShuffleXor(odd ? pair.x : pair.y, 4);
+    return bin + subgroupShuffleXor(bin, 2);
+}
+
+float fold(float sum) {
+    precise float a = sum + subgroupShuffleXor(sum, 1);
+    precise float b = a + subgroupShuffleXor(a, 8);
+    return b + subgroupShuffleXor(b, 4);
+}
+#else
+#define BINS vec4
+ivec4 reduce_bins(ivec4 part) {
+    for (uint delta=8; delta>=2; delta>>=1)
+        part += subgroupShuffleXor(part,delta);
+    return part;
 }
 
 // Even and odd lanes carry bins 0..3 and 4..7. Keep the 4,2,1 FP32 fold.
@@ -247,6 +284,7 @@ float fold(vec4 sum) {
     precise vec2 b = a.xy + a.zw;
     return b.x + b.y;
 }
+#endif
 
 #ifdef PREFILL
 // Four rows per wave. Eight lanes unpack each row once for the whole expert.
@@ -318,6 +356,10 @@ void run_row(uint base, uint blocks, uint lane);
 void main() {
     uint row = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
     uint off = tokenIndex*tokenStride;
+#ifdef VERIFY
+    // Quantization and SwiGLU still run once per token.
+    off = gl_WorkGroupID.z * (256u << 10);
+#endif
     if (op == 0) {
         quantize(p.x+off+256*row,p.dst+off+65*row);
         return;
@@ -338,12 +380,13 @@ void main() {
     if (paired) row = 2*row+lane/16;
 #endif
     uint blocks = p.a != 0 ? p.a / 256u : ((mode&1)==0 ? 8u : 2u);
-#ifdef PREFILL
+#if defined(PREFILL) || defined(VERIFY)
     uint job = p.d+3*gl_WorkGroupID.y;
     uint slot = floatBitsToUint(v[job]);
     uint list = floatBitsToUint(v[job+1]);
     uint n = floatBitsToUint(v[job+2]);
     bank = slot%8;
+#ifdef PREFILL
     if (mode>=4) {
         row = 4*row+lane/8;
         prompt_expert((slot/8)*p.e+p.y+row*blocks*p.c,blocks,row,list,n);
@@ -364,11 +407,24 @@ void main() {
         }
         barrier();
     }
+    const uint stride = tokenStride;
+#else
+    // One wave streams a row pair for all routes of this expert.
+    uint base = (slot/8)*p.e+p.y+row*blocks*p.c;
+    const uint stride = 256u << 10;
+#endif
     for (uint first=0; first<n; first+=batch) {
-        for (uint t=0; t<batch; ++t) {
-            uint route = floatBitsToUint(v[list+min(first+t,n-1)]);
-            uint src = (route/8)*tokenStride;
-            outputs[t] = first+t<n ? p.dst+src+(route%8)*rows+row : 0;
+#ifdef VERIFY
+        liveRoutes = n-first;
+#endif
+        ROUTE_LOOP for (uint t=0; t<batch; ++t) {
+            if (first+t>=n) {
+                outputs[t] = 0;
+                continue;
+            }
+            uint route = floatBitsToUint(v[list+first+t]);
+            uint src = (route/8)*stride;
+            outputs[t] = p.dst+src+(route%8)*rows+row;
             sources[t] = p.x+src+((mode&1)==0 ? 0 : (route%8)*(mode==1 ? blocks*65u : (p.a!=0 ? p.a : 512u)));
         }
         run_row(base,blocks,lane);
@@ -394,8 +450,8 @@ void run_row(uint base, uint blocks, uint lane) {
         else resident(base,blocks,lane);
         return;
     }
-    precise vec4 sum[batch], adjust[batch];
-    for (uint t=0; t<batch; ++t) { sum[t]=vec4(0); adjust[t]=vec4(0); }
+    precise BINS sum[batch], adjust[batch];
+    ROUTE_LOOP for (uint t=0; t<batch; ++t) { sum[t]=BINS(0); adjust[t]=BINS(0); }
     for (uint b = 0; b < blocks; ++b) {
 #ifdef PREFILL
         float d = uintBitsToFloat(decoded[128*8+b]);
@@ -431,7 +487,7 @@ void run_row(uint base, uint blocks, uint lane) {
                  : op == 23 ? (int(level) - 32)
                  : op == 12 ? int(level)
                             : int(2*level+1);
-        for (uint t=0; t<batch; ++t) if (used(t)) {
+        ROUTE_LOOP for (uint t=0; t<batch; ++t) if (used(t)) {
             uint x = sources[t]+65*b;
             ivec4 part, bias;
             for (uint j=0; j<4; ++j) {
@@ -441,18 +497,14 @@ void run_row(uint base, uint blocks, uint lane) {
                                       ((neg & (8u<<(4*(j/2))))!=0 ? -1 : 1);
                 else if (op==12) bias[j] = dotPacked4x8EXT(0x01010101,act)*int(neg);
             }
-            for (uint delta=8; delta>=2; delta>>=1) {
-                part += subgroupShuffleXor(part,delta);
-                if (op==29 || op==12) bias += subgroupShuffleXor(bias,delta);
-            }
             precise float scale = d*v[x];
-            sum[t] = fma(vec4(scale),vec4(part),sum[t]);
-            if (op==29) adjust[t] = fma(vec4(scale),vec4(bias),adjust[t]);
-            else if (op==12) adjust[t] = fma(vec4(-dmin*v[x]),vec4(bias),adjust[t]);
+            sum[t] = fma(BINS(scale),BINS(reduce_bins(part)),sum[t]);
+            if (op==29) adjust[t] = fma(BINS(scale),BINS(reduce_bins(bias)),adjust[t]);
+            else if (op==12) adjust[t] = fma(BINS(-dmin*v[x]),BINS(reduce_bins(bias)),adjust[t]);
         }
 #endif
     }
-    for (uint t=0; t<batch; ++t) if (used(t)) {
+    ROUTE_LOOP for (uint t=0; t<batch; ++t) if (used(t)) {
 #ifdef PREFILL
         float result = subgroupAdd(sum[t].x);
         if (op == 29) result += subgroupAdd(adjust[t].x);

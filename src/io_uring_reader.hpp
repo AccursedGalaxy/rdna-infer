@@ -67,6 +67,13 @@ public:
     bool using_io_uring() const { return ring_ready_; }
     bool is_async() const { return ring_ready_ || !pool_.empty(); }
 
+    // One outstanding batch per prefetch reader. wait_batch still checks every result.
+    bool batch_ready(uint32_t count) {
+        if (ring_ready_) return io_uring_cq_ready(&ring_) >= count;
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        return pool_inflight_ == 0;
+    }
+
     // Submit a batch of reads asynchronously (non-blocking for both io_uring and thread-pool fallback).
     uint32_t submit_batch(const std::vector<ReadReq> &reqs) {
         if (reqs.empty()) return 0;

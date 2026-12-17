@@ -1,11 +1,13 @@
 #include "chat.hpp"
 #include "expert_cache.hpp"
+#include "io_uring_reader.hpp"
 #include "phase2_capture.hpp"
 #include "manifest.hpp"
 #include "prefix_cache.hpp"
 #include "route_prefetch.hpp"
 #include "sampler.hpp"
 #include "server.hpp"
+#include "spec_decode.hpp"
 #include "tiered_cache.hpp"
 
 #include <arpa/inet.h>
@@ -14,7 +16,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
+#include <fstream>
 #include <iostream>
 #include <semaphore>
 #include <sstream>
@@ -106,6 +111,9 @@ struct MockEngine final : Engine {
     Ids script;
     std::vector<float> logits;
     size_t step = 0;
+    bool speculative = false;
+    Ids pending, commits;
+    std::vector<float> rows;
     struct DecodePause {
         std::binary_semaphore started{0}, resume{0};
     };
@@ -153,6 +161,29 @@ struct MockEngine final : Engine {
         return out;
     }
     StateSnapshot snapshot() const override { return {current_pos(), live, kv}; }
+    bool supports_spec_verify() const override { return speculative; }
+    std::span<const float> verify_draft(std::span<const uint32_t> ids, uint32_t n) override {
+        if (!pending.empty() || !n || ids.size() != live.size() + n + 1 || ids.size() >= context ||
+            !std::equal(live.begin(), live.end(), ids.begin()))
+            throw std::logic_error("Invalid mock verification");
+        pending.assign(ids.begin(), ids.end());
+        rows.assign((n + 1) * model.vocab_size, -100);
+        for (size_t t = 0; t <= n; ++t)
+            rows.at(t * model.vocab_size + script.at(std::min(step + 1 + t, script.size() - 1))) = 100;
+        ++totals.spec_steps;
+        totals.spec_drafted += n;
+        return rows;
+    }
+    void commit_verified(uint32_t n) override {
+        if (pending.size() < live.size() + n + 1) throw std::logic_error("Invalid mock commit");
+        pending.resize(live.size() + n + 1);
+        step += n + 1;
+        advance(pending, current_pos());
+        pending.clear();
+        totals.spec_accepted += n;
+        totals.decode_tokens += n + 1;
+        commits.push_back(n);
+    }
     void restore(const StateSnapshot &s) override {
         ++restores;
         live = s.token_history;
@@ -164,6 +195,175 @@ struct MockEngine final : Engine {
         kv.clear();
     }
 };
+
+namespace shader {
+using std::fma;
+using vec4 = std::array<float, 4>;
+float dot(vec4 w, vec4 x) {
+    float result = 0;
+    for (int i = 0; i < 4; ++i) result = fma(w[i], x[i], result);
+    return result;
+}
+#define precise
+#include "../shaders/q5_accumulate.glsl"
+#include "../shaders/q8_accumulate.glsl"
+#undef precise
+} // namespace shader
+
+void test_verify_q8_rounding() {
+    // 122B layer 0 ssm_beta, row 0, columns 512..519, normalized fixture token 248045.
+    constexpr shader::vec4 a{-77, 14, 2, 4}, b{21, 127, -36, 18};
+    constexpr shader::vec4 x{-0x1.fb0942p-2f, 0x1.6fabb6p+1f, -0x1.c48a4ap-2f, -0x1.911d1p-4f};
+    constexpr shader::vec4 y{0x1.d2505p-3f, -0x1.826b64p-1f, 0x1.0e51fcp-2f, 0x1.b22934p-3f};
+    constexpr float scale = 0x1.b18p-13f;
+    // The width-three shader reduced two independent forward dots.
+    CHECK(scale * (shader::dot(a, x) + shader::dot(b, y)) == -0x1.0ac08ep-8f);
+    CHECK(shader::q8_accumulate(0, scale, a, b, x, y) == -0x1.0ac084p-8f);
+    CHECK(shader::q8_accumulate(0x1p-8f, scale, a, b, x, y) == -0x1.58107p-13f);
+}
+
+void test_verify_q5_rounding() {
+    // First 122B QKV block, Q8_1 codes [127, 1, ..., 1]. The first half dots to 211.
+    constexpr float d = 0x1.47cp-7f, s = 0x1.948p+0f;
+    constexpr float scale = 0x1.89a8p-10f, off = 0x1.4a2cp-6f;
+    float split = d * scale * 211 - off * (0.5f * s);
+    CHECK(std::bit_cast<uint32_t>(split) == 0xbc50ec98u);
+    float first = shader::q5_accumulate(0, d, s, scale, off, 211);
+    CHECK(std::bit_cast<uint32_t>(first) == 0xbc50ec96u);
+    // An 8192-column projection also accumulates a second block per lane.
+    float second = shader::q5_accumulate(first, d, s, scale, off, 5071);
+    CHECK(std::bit_cast<uint32_t>(second) == 0x3d4288d5u);
+}
+
+void test_ngram_draft() {
+    NgramDrafter d;
+    Ids ids{1, 2, 3, 4, 5, 6, 7, 8, 41, 42, 43, 44, 45, 46, 6, 7, 8, 99, 1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(EngineConfig{}.spec_max_k == 8 && ServerConfig{}.spec_max_k == 8);
+    CHECK(d.min_n() == 4 && d.k() == 4);
+    CHECK(std::ranges::equal(d.propose(ids, 10, 64), Ids{41, 42, 43, 44}));
+    CHECK(d.propose(ids, 2, 64).size() == 2);
+    CHECK(d.propose(ids, 10, ids.size() + 2).size() == 1);
+    CHECK(d.propose(ids, 10, ids.size() + 1).empty());
+    CHECK(d.propose(ids, 0, 64).empty());
+    CHECK(NgramDrafter(0).propose(ids, 10, 64).empty());
+    d.observe(0, 4);
+    CHECK(d.k() == 3 && d.min_n() == 4);
+    d.observe(0, 3);
+    CHECK(d.k() == 2 && d.min_n() == 5);
+    for (int i = 0; i < 4; ++i) CHECK(d.propose(ids, 10, 64).empty());
+    CHECK(d.propose(ids, 10, 64).size() == 2);
+    ids.insert(ids.end(), {87, 5, 6, 7, 8});
+    CHECK(d.propose(ids, 10, 64).empty());
+    ids.insert(ids.end(), {88, 4, 5, 6, 7, 8});
+    CHECK(d.propose(ids, 10, 64).size() == 2);
+    d.observe(2, 2);
+    CHECK(d.min_n() == 4);
+    ids.insert(ids.end(), {89, 6, 7, 8});
+    CHECK(d.propose(ids, 10, 64).empty());
+    d.observe(4, 4);
+    CHECK(d.min_n() == 3 && d.k() == 5);
+    CHECK(std::ranges::equal(d.propose(ids, 10, 64), Ids{89, 6, 7}));
+    for (int i = 0; i < 8; ++i) d.observe(d.k(), d.k());
+    CHECK(d.k() == 8 && d.propose(ids, 10, 64).size() == 3);
+    ids.insert(ids.end(), {1, 2, 3, 4, 5, 6, 7, 8});
+    CHECK(d.propose(ids, 10, 64).size() == 8);
+    ids.resize(12);
+    d.truncate(ids);
+    CHECK(d.k() == 4 && d.min_n() == 4);
+    ids.insert(ids.end(), {5, 6, 7, 8});
+    CHECK(std::ranges::equal(d.propose(ids, 10, 64), Ids{41, 42, 43, 44}));
+    d.reset();
+    CHECK(d.propose(Ids{1, 2, 3, 1, 2}, 10, 64).empty());
+    CHECK(d.propose(Ids{1, 2, 3, 1, 2, 3}, 10, 64).empty());
+
+    // At 128K, a scan of all prior tokens on each miss would be quadratic.
+    d.reset();
+    constexpr uint32_t size = 128 * 1024;
+    ids.resize(size);
+    for (uint32_t i = 0; i < size; ++i) ids[i] = i;
+    auto start = std::chrono::steady_clock::now();
+    for (uint32_t i = 1; i < size - 1; ++i)
+        if (!d.propose(std::span(ids).first(i), 6, size).empty()) throw std::logic_error("False match");
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+    ids.insert(ids.end(), {1, 2, 3, 4});
+    CHECK(std::ranges::equal(d.propose(ids, 6, 2 * size), Ids{5, 6, 7, 8}));
+}
+
+void test_spec_decode() {
+    const Ids prompt{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2};
+    for (float temp : {0.f, 0.8f}) {
+        auto run = [&](Ids reply, uint32_t first, size_t limit = 20, size_t stop_at = 0,
+                       size_t force_at = 0, uint32_t k = 6) {
+            MockEngine e;
+            e.speculative = true;
+            e.model.vocab_size = 32;
+            e.model.eos_token_id = 31;
+            e.script = reply;
+            e.script.push_back(31);
+            Ids ids = prompt, emitted;
+            auto logits = e.prefill(ids, 0);
+            std::mt19937_64 rng(77);
+            SamplingParams p;
+            p.temperature = temp;
+            p.top_k = 4;
+            p.min_p = 0.01f;
+            p.top_p = 0.95f;
+            p.repeat_penalty = 1.1f;
+            p.frequency_penalty = 0.3f;
+            p.presence_penalty = 0.1f;
+            decode_tokens(e, ids, logits, p, rng, limit, k, true,
+                          [&]() -> std::optional<uint32_t> {
+                              if (force_at && emitted.size() == force_at) return 22;
+                              return {};
+                          },
+                          [&](uint32_t id) {
+                              emitted.push_back(id);
+                              CHECK(ids.size() == prompt.size() + emitted.size());
+                              return emitted.size() == stop_at;
+                          });
+            if (force_at) reply.at(force_at) = 22;
+            reply.resize(std::min(reply.size(), stop_at ? stop_at : limit));
+            CHECK(emitted == reply && e.live == ids && e.pending.empty());
+            CHECK(e.totals.decode_tokens == emitted.size());
+            if (k) {
+                CHECK(!e.commits.empty() && e.commits.front() == first);
+                CHECK(e.totals.spec_steps == e.commits.size());
+                CHECK(e.totals.spec_accepted == first && e.totals.spec_drafted == std::min<size_t>(4, limit - 1));
+            } else CHECK(e.commits.empty());
+            MockEngine reference;
+            reference.prefill(ids, 0);
+            CHECK(e.snapshot().state == reference.snapshot().state);
+        };
+        run({3, 4, 5, 6, 7, 10}, 4);
+        run({3, 4, 5, 11}, 2);
+        run({3, 10}, 0);
+        run({3, 4, 5}, 2); // EOS on the third check
+        run({3, 4, 5, 6, 7}, 3, 4);
+        run({3, 4, 5, 6, 7}, 2, 20, 3);
+        run({3, 4, 5, 6, 7}, 1, 20, 0, 2);
+        run({3, 4, 5, 6, 7}, 0, 20, 0, 0, 0);
+    }
+
+    // Exercise both branches with nontrivial target mass and a filtered token.
+    SamplingParams p;
+    p.temperature = 0.75f;
+    p.repeat_penalty = 1.2f;
+    p.presence_penalty = 0.3f;
+    p.frequency_penalty = 0.15f;
+    p.top_k = 3;
+    p.top_p = 0.95f;
+    p.min_p = 0.1f;
+    const std::array<float, 4> logits{1.8f, 0.9f, 0.3f, -2};
+    const Ids recent{0, 0};
+    std::mt19937_64 rng(9);
+    std::array<int, 4> normal{}, spec{};
+    for (int i = 0; i < 20000; ++i) {
+        ++normal.at(p.sample(logits, recent, rng));
+        ++spec.at(p.sample(logits, recent, rng, 1));
+    }
+    CHECK(spec[0] && spec[1] && spec[2] && !spec[3]);
+    for (size_t i = 0; i < spec.size(); ++i) CHECK(std::abs(spec[i] - normal[i]) < 400);
+}
 
 void test_prefix_cache() {
     MockEngine e;
@@ -704,6 +904,35 @@ void script(MockEngine &e, const Tokenizer &t, const std::string &text) {
     e.script.push_back(stop);
 }
 
+void test_spec_stream(const Tokenizer &t) {
+    MockEngine e;
+    e.speculative = true;
+    script(e, t, "abcdSTOPmore");
+    ServerConfig config;
+    config.port = 0;
+    config.stats = true;
+    {
+        Loopback service(e, t, config);
+        auto sse = service.http(Loopback::post(R"({"messages":[{"role":"user","content":"abcdSTOPmore"}],
+            "temperature":0,"stream":true,"stream_options":{"include_usage":true},
+            "enable_thinking":false,"stop":"STOP"})"), 200, true);
+        CHECK(sse.ends_with("data: [DONE]\n\n"));
+        CHECK(sse.find(R"("finish_reason":"stop")") != sse.npos);
+        CHECK(sse.find(R"("completion_tokens":7)") != sse.npos);
+        std::string text;
+        std::istringstream wire(sse);
+        for (std::string line; std::getline(wire, line);) {
+            if (!line.starts_with("data: {")) continue;
+            auto frame = json::parse(line.substr(6));
+            if (frame.find("usage")) continue;
+            if (auto part = choice(frame).at("delta").find("content")) text += part->get<std::string>();
+        }
+        CHECK(text == "abcd");
+    }
+    CHECK(e.commits == Ids{3} && e.pending.empty());
+    CHECK(t.decode(e.live).ends_with("abcdSTOP"));
+}
+
 void test_server(const Tokenizer &t) {
     MockEngine e;
     script(e, t, "why</think>ready<tool_call>\n<function=run>\n<parameter=n>\n42\n</parameter>\n"
@@ -984,6 +1213,7 @@ void test_server_limits(const Tokenizer &t) {
     }
     // Verify think_loop_breaker forces </think> on sustained repetition and ignores varied reasoning.
     e.reset();
+    e.speculative = true;
     std::string loop_body;
     for (int i = 0; i < 20; ++i) loop_body += "ok ok go! ";
     script(e, t, loop_body + "DONE");
@@ -1000,6 +1230,7 @@ void test_server_limits(const Tokenizer &t) {
         CHECK(!msg.at("content").get<std::string>().empty());
     }
     e.reset();
+    CHECK(e.totals.spec_accepted > 0);
     std::string varied;
     for (int i = 0; i < 60; ++i) varied.push_back(char('a' + (i % 26)));
     varied += "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -1183,6 +1414,144 @@ void test_tiered_cache() {
     verify_zero_d2h();
 }
 
+void test_verify_prefetch() {
+    ExpertRoutes hints;
+    for (uint32_t t = 0; t < 9; ++t) {
+        hints.add(1, 200, 7);
+        for (uint32_t r = 0; r < 7; ++r) hints.add(1, (7 * t + r) % 47, r);
+    }
+    hints.prioritize();
+    CHECK(hints.keys.size() == 48 && hints.count[200] == 9 && hints.keys.front() == 456);
+    CHECK(hints.keys[1] == 256 && hints.count[0] == 2);
+    CHECK(hints.rank[5] == 3);
+    hints.clear();
+    CHECK(hints.keys.empty() && hints.count[200] == 0);
+
+    ZeroD2HTierPlanner p;
+    ZeroD2HTierPlanner::TransferPlan plan;
+    ZeroD2HTierPlanner::PrePromoteL1 upload;
+    p.init(3, 80, 128, 2);
+    Ids current, future;
+    for (uint32_t i = 0; i < 72; ++i) current.push_back(i);
+    for (uint32_t i = 0; i < 48; ++i) future.push_back(256 + i);
+    p.resolve_into(future, plan);
+    p.resolve_into(current, plan);
+    for (uint32_t i = 0; i < 8; ++i) {
+        CHECK(p.pre_promote_l1(future[i], upload));
+        CHECK(upload.src == ZeroD2HTierPlanner::H2DSrc::L2Gtt);
+        CHECK(!p.pre_promote_l1(future[i], upload));
+    }
+    CHECK(!p.pre_promote_l1(future[8], upload));
+    for (uint32_t i = 0; i < current.size(); ++i) CHECK(p.l1.key[plan.l1_slots[i]] == current[i]);
+
+    // Both NVMe destinations survive intervening demand and speculative pressure.
+    p.init(3, 4, 1, 2);
+    p.resolve_into({0}, plan);
+    auto a = p.admit_prefetch(512), b = p.admit_prefetch(513);
+    CHECK(a.slot != b.slot && a.slot < 2 && b.slot < 2);
+    p.resolve_into({256}, plan);
+    CHECK(plan.gtt_to_ram.empty() && p.admit_prefetch(514).tier == ZeroD2HTierPlanner::Tier::None);
+    CHECK(!p.pre_promote_l1(512, upload) && !p.pre_promote_l1(513, upload));
+    p.ram_busy[a.slot] = 0;
+    CHECK(p.pre_promote_l1(512, upload) && upload.src_slot == a.slot);
+    CHECK(!p.pre_promote_l1(513, upload));
+    p.ram_busy[b.slot] = 0;
+    p.resolve_into({512, 513}, plan);
+    CHECK(plan.l1_hits == 1 && plan.l2_ram_hits == 1 && plan.ram_to_stg.front().ram_slot == b.slot);
+
+    // A speculative upload cannot fall back to an idle protected victim.
+    p.init(2, 4, 8, 0);
+    p.resolve_into({256, 257, 0, 1}, plan);
+    p.resolve_into({0, 1}, plan);
+    p.resolve_into({2, 3}, plan);
+    CHECK(!p.pre_promote_l1(256, upload) && p.l1.prot_count == 2);
+
+    // Rank within each tier. A busy read must not consume a RAM upload.
+    p.init(4, 64, 80, 16);
+    Ids predicted;
+    for (uint32_t i = 0; i < 16; ++i) predicted.push_back(256 + i);
+    p.resolve_into(predicted, plan);
+    p.resolve_into(Ids(current.begin(), current.begin() + 64), plan);
+    for (uint32_t i = 16; i < 32; ++i) {
+        predicted.push_back(256 + i);
+        auto loc = p.admit_prefetch(predicted.back());
+        CHECK(loc.tier == ZeroD2HTierPlanner::Tier::L2Ram);
+        CHECK(!p.pre_promote_l1(predicted.back(), upload));
+        p.ram_busy[loc.slot] = 0;
+    }
+    p.resolve_into({0, 1, 2, 3}, plan);
+    for (uint32_t i = 0; i < 32; ++i) {
+        hints.add(1, i, 0);
+        if (i >= 15) hints.add(1, i, 1);
+        if (i == 31) hints.add(1, i, 2);
+    }
+    hints.prioritize();
+    std::vector<ZeroD2HTierPlanner::PrePromoteL1> uploads;
+    // A mixed submission starts the GTT prefix while staging the RAM suffix.
+    auto mixed = p;
+    auto subset = hints.keys;
+    subset.resize(subset.size() - 6);
+    mixed.plan_uploads(subset, false, uploads);
+    CHECK(uploads.size() == 14);
+    for (size_t i = 0; i < uploads.size(); ++i) {
+        const auto &u = uploads[i];
+        const auto &source = i < 10 ? mixed.l2_gtt : mixed.l2_ram;
+        CHECK(u.src == (i < 10 ? ZeroD2HTierPlanner::H2DSrc::L2Gtt : ZeroD2HTierPlanner::H2DSrc::L2Ram));
+        CHECK(source.key[u.src_slot] == mixed.l1.key[u.l1_slot]);
+    }
+
+    p.plan_uploads(hints.keys, false, uploads);
+    CHECK(uploads.size() == 14 && p.l1.key[uploads.front().l1_slot] == 271);
+    for (const auto &u : uploads) CHECK(u.src == ZeroD2HTierPlanner::H2DSrc::L2Gtt);
+    CHECK(p.l1_slot[269] == SlotLRU::NIL && p.l1_slot[270] == SlotLRU::NIL);
+
+    p.resolve_into({0, 1, 2, 3}, plan);
+    auto busy = p.l2_loc[272].slot;
+    p.ram_busy[busy] = 1;
+    p.plan_uploads(hints.keys, false, uploads);
+    CHECK(uploads.size() == 8);
+    CHECK(p.l1.key[uploads[0].l1_slot] == 269 && p.l1.key[uploads[1].l1_slot] == 270);
+    CHECK(p.l1.key[uploads[2].l1_slot] == 287 && p.l1.key[uploads[3].l1_slot] == 273);
+    CHECK(p.l1_slot[272] == SlotLRU::NIL);
+    for (size_t i = 2; i < uploads.size(); ++i) {
+        CHECK(uploads[i].src == ZeroD2HTierPlanner::H2DSrc::L2Ram);
+        CHECK(p.l2_ram.pin[uploads[i].src_slot] == p.epoch);
+    }
+    // The next disk batch may replace only the nine unpinned RAM entries.
+    for (uint32_t i = 0; i < 9; ++i) CHECK(p.admit_prefetch(512 + i).tier == ZeroD2HTierPlanner::Tier::L2Ram);
+    CHECK(p.admit_prefetch(521).tier == ZeroD2HTierPlanner::Tier::None);
+    p.ram_busy[busy] = 0;
+    p.resolve_into(predicted, plan);
+    CHECK(plan.l1_hits == 22 && plan.l2_ram_hits == 1 && plan.l3_misses == 9);
+}
+
+void test_prefetch_reader() {
+    TempDir tmp;
+    alignas(4096) std::array<char, 16 * 4096> bytes{};
+    std::vector<IoUringBankReader::ReadReq> reads;
+    {
+        std::ofstream bank(tmp.path / "bank0.slab", std::ios::binary);
+        for (uint32_t i = 0; i < 16; ++i) {
+            bank << std::string(4096, char(i + 1));
+            reads.push_back({0, 4096u * i, 4096, bytes.data() + 4096 * i});
+        }
+    }
+    IoUringBankReader reader;
+    reader.open_banks(tmp.path, 1, 16);
+    for (int batch = 0; batch < 2; ++batch) {
+        bytes.fill(0);
+        auto n = reader.submit_batch(reads);
+        CHECK(n == 16);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!reader.batch_ready(n) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(reader.batch_ready(n));
+        reader.wait_batch(n);
+        for (uint32_t i = 0; i < 16; ++i)
+            CHECK(std::string_view(bytes.data() + i * 4096, 4096) == std::string(4096, char(i + 1)));
+    }
+}
+
 void test_route_prefetch() {
     RoutePrefetcher rp;
     rp.init(4);
@@ -1211,6 +1580,8 @@ int main(int argc, char **argv) {
         test_json();
         test_expert_cache();
         test_tiered_cache();
+        test_verify_prefetch();
+        test_prefetch_reader();
         test_route_prefetch();
         test_prefix_cache();
         test_manifest(dir.path);
@@ -1219,6 +1590,11 @@ int main(int argc, char **argv) {
         Tokenizer t(path);
         test_tokenizer(path, t);
         test_sampler();
+        test_verify_q5_rounding();
+        test_verify_q8_rounding();
+        test_ngram_draft();
+        test_spec_decode();
+        test_spec_stream(t);
         test_chat(t);
         test_stream();
         test_server(t);

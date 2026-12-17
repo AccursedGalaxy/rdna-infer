@@ -12,6 +12,7 @@ struct EngineConfig {
     uint32_t max_context = 32768, prefill_chunk = 512, vram_reserve_mb = 2048;
     bool validation = false;
     bool stable_prefill = true;
+    uint32_t spec_max_k = 8;
 };
 
 struct EngineStats {
@@ -21,6 +22,7 @@ struct EngineStats {
     uint64_t free_vram_bytes = 0;
     uint32_t cache_slots = 0;
     uint64_t lru_hits = 0, lru_misses = 0;
+    uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
 };
 
 struct StateSnapshot {
@@ -44,6 +46,10 @@ public:
     // Logits remain valid until the next state-changing operation.
     virtual std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos) = 0;
     virtual std::span<const float> decode(std::span<const uint32_t> full_tokens) = 0;
+    virtual bool supports_spec_verify() const { return false; }
+    // Verify one pending token and its draft. Commit the pending token plus the accepted prefix.
+    virtual std::span<const float> verify_draft(std::span<const uint32_t>, uint32_t) { return {}; }
+    virtual void commit_verified(uint32_t) {}
     // Lowest vocabulary ID at the maximum of the current logits.
     virtual uint32_t greedy_token() const = 0;
     virtual StateSnapshot snapshot() const = 0;

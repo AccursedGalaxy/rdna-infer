@@ -222,7 +222,7 @@ struct VkEngine::Impl : Compute {
     const u32 embd, ffn_exp, ffn_shexp, n_head, ssm_dt_rank, ssm_inner, conv_dim, q_dim, tile_stride;
     const bool is_qwen35, has_ple, has_hc, has_sparse_attn;
     u32 output_type = 14;
-    const u32 limit, depth, width, dense_size, output_bytes;
+    const u32 limit, depth, chunk, spec_rows, width, dense_size, output_bytes;
     const uint64_t reserve;
     const bool stable_prefill;
     EngineStats counters;
@@ -242,16 +242,41 @@ struct VkEngine::Impl : Compute {
     float *data{}, *logits{};
     uint8_t *dense{}, *kv{};
     VkFence completed{};
-    VkCommandBuffer cmd{}, decode_cmd{};
+    VkCommandBuffer cmd{};
     using Pass = std::vector<VkCommandBuffer>;
+    struct DecodePass {
+        Pass pre, post;
+        std::vector<u32> ids_at, pred_ids_at, pred2_ids_at, grid;
+        VkCommandBuffer tail{};
+        u32 win_at = 0;
+        uint64_t calls = 0;
+        double wall_ms = 0;
+        double init_record_ms = 0, record_ms = 0, pre_ms = 0, moe_ms = 0, head_ms = 0;
+
+        void init_tiered(u32 layers) {
+            pre.resize(layers);
+            post.resize(layers);
+            ids_at.resize(layers);
+            pred_ids_at.resize(layers);
+            pred2_ids_at.resize(layers);
+            grid.resize(layers);
+        }
+    };
+    DecodePass single;
+    std::map<u32, DecodePass> verify_passes;
+    VkQueryPool verify_queries{};
+    std::vector<uint64_t> verify_ticks;
+    std::map<u32, VkCommandBuffer> rollback_passes;
+    bool verifying = false;
+    u32 pending_rows = 0, logits_row = 0, rec_ckpt = 0, ple_ckpt = 0;
+    std::vector<u32> conv_ckpt, replay;
     Pass suffix;
     static constexpr u32 wave_positions = 4 * 2048;
     u32 suffix_winner{};
     u32 layer = 0, cursor = 0, batch = 1, winner = 0;
     bool prompt = false, sparse = false, decoding = false, have_logits = false;
     u32 iq4_pairs, table, links, counts, position, group_at;
-    u32 ple_history, state_end, gather_at, tiles_at, initial, scratch, logits_at, winner_at, decode_winner,
-        prompt_depth;
+    u32 ple_history, state_end, gather_at, tiles_at, initial, scratch, logits_at, winner_at, prompt_depth;
     std::vector<u32> strides, layer_slots, layer_page;
     std::vector<u32> recurrent, history_at, pools, raw_keys;
     u32 kv_mirror = 0, mirror_depth = 0;
@@ -259,7 +284,8 @@ struct VkEngine::Impl : Compute {
     bool mirror_valid = false;
     bool tiered_mode = false;
     u32 tier_slot_stride = 0, tier_l1_slots = 0, tier_gtt_chunk_slots = 0;
-    static constexpr u32 tier_stage_slots = 32;
+    static constexpr u32 tier_stage_slots = 32, pf_nvme_slots = 16;
+    static constexpr u32 verify_tile = 9;
     ZeroD2HTierPlanner tier_planner;
     IoUringBankReader uring_reader;
     IoUringBankReader uring_pf[2];
@@ -271,21 +297,26 @@ struct VkEngine::Impl : Compute {
     uint8_t *nvme_bounce = nullptr;
     Buffer tier_stage_buf{}, tier_pf_stage_buf{};
     uint8_t *tier_stage_ptr = nullptr, *tier_pf_stage_ptr = nullptr;
-    VkCommandBuffer tier_copy_cmd{}, tier_pf_copy_cmd{};
-    VkSemaphore tier_pf_sem = VK_NULL_HANDLE;
+    VkCommandBuffer tier_copy_cmd{}, tier_pf_copy_cmd{}, tier_pf_gtt_cmd{};
+    VkSemaphore tier_pf_sem[2]{};
     VkFence tier_pf_fence = VK_NULL_HANDLE;
     ZeroD2HTierPlanner::TransferPlan tier_plan;
     std::vector<IoUringBankReader::ReadReq> tier_nvme_reqs;
-    std::vector<VkCommandBuffer> tier_pre, tier_post;
-    VkCommandBuffer tier_head{};
-    std::vector<u32> tier_ids_at, tier_pred_ids_at, tier_pred2_ids_at;
+    ExpertRoutes demand, pred1, pred2[2];
+    std::vector<uint8_t> route_ids;
+    std::vector<ZeroD2HTierPlanner::PrePromoteL1> uploads;
+    std::vector<u32> pending[2];
     uint64_t tier_l1_hits = 0, tier_l2_gtt_hits = 0, tier_l2_ram_hits = 0, tier_l3_misses = 0;
-    uint64_t dec_l1_hits = 0, dec_l2_gtt_hits = 0, dec_l2_ram_hits = 0, dec_l3_misses = 0;
+    struct TierStats {
+        uint64_t l1_hits = 0, l2_gtt_hits = 0, l2_ram_hits = 0, l3_misses = 0;
+        uint64_t pred_hits = 0, pred_total = 0, pred2_hits = 0, pred2_total = 0;
+        double cpu_ms = 0, gpu_ms = 0, pf_dma_wait_ms = 0, pf_nvme_wait_ms = 0;
+        double plan_ms = 0;
+        uint64_t ram_uploads = 0;
+    } dec, ver;
+    double ver_rollback_ms = 0;
     uint64_t tier_prefetches = 0, tier_l1_prefetches = 0, tier_gtt_to_ram_cnt = 0;
-    uint64_t tier_pred_hits = 0, tier_pred_total = 0;
-    uint64_t tier_pred2_hits = 0, tier_pred2_total = 0;
-    double tier_nvme_ms = 0, tier_cpu_ms = 0, tier_gpu_ms = 0;
-    double tier_pf_dma_wait_ms = 0, tier_pf_nvme_wait_ms = 0;
+    double tier_nvme_ms = 0;
     double dec_hit_gpu_ms = 0, dec_miss_gpu_ms = 0;
     uint64_t dec_hit_layers = 0, dec_miss_layers = 0;
     uint64_t tier_d2h_cnt = 0, tier_h2d_cnt = 0;
@@ -298,6 +329,7 @@ struct VkEngine::Impl : Compute {
     fs::path drm;
 
     u32 ring_size() const { return (width + 6) & ~3u; }
+    u32 replay_stride() const { return conv_dim + 2 * ssm_dt_rank; }
     u32 output_offset() const { return dense_size + width * (embd * 2 + (has_ple ? 2176 : 0)); }
     bool is_full_attn(u32 l) const { return (l + 1) % full_attn_interval == 0; }
 
@@ -371,9 +403,14 @@ struct VkEngine::Impl : Compute {
         if (free_vram() < reserve) throw std::runtime_error("VRAM reserve exhausted");
     }
 
+    uint64_t cache_reserve() const {
+        // Leave room for pre-recorded verification pipelines and command buffers.
+        return reserve + (spec_rows > 1 ? 128ull << 20 : 0);
+    }
+
     void init_cache(uint64_t max_range, const fs::path &root, u32 rate) {
         // Leave another 192 MiB for pipelines and changes in desktop use.
-        const uint64_t budget = std::min(max_range, remaining(free_vram(), reserve + (192ull << 20)) / 8);
+        const uint64_t budget = std::min(max_range, remaining(free_vram(), cache_reserve() + (192ull << 20)) / 8);
         const u32 max_stride = std::max(slot_size, *std::max_element(strides.begin(), strides.end()));
         uint64_t pinned_bytes = 0, unpinned_row = 0;
         u32 unpinned_count = 0;
@@ -450,7 +487,7 @@ struct VkEngine::Impl : Compute {
         u32 max_stride = 0;
         for (u32 s : strides) max_stride = std::max(max_stride, s);
         tier_slot_stride = max_stride;
-        const uint64_t vram_budget = remaining(free_vram(), reserve + (96ull << 20));
+        const uint64_t vram_budget = remaining(free_vram(), cache_reserve() + (96ull << 20));
         const u32 total_experts = layers * 256;
         const u32 l1_rows = u32(std::min<uint64_t>(vram_budget / (8ull * tier_slot_stride), (total_experts + 7) / 8));
         require(l1_rows >= 32, "Insufficient VRAM for 3-tier L1 expert cache (need >= 256 slots)");
@@ -463,9 +500,10 @@ struct VkEngine::Impl : Compute {
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-        // Allocate GTT staging buffer (32 slots), async L1-prefetch staging buffer (8 slots), and NVMe bounce buffer.
+        // Demand and speculative transfers have independent staging buffers.
         const size_t stage_bytes = size_t(tier_stage_slots) * tier_slot_stride;
-        const size_t pf_stage_bytes = size_t(8) * tier_slot_stride;
+        // GTT uploads bypass staging. Scalar decode can stage all eight routes.
+        const size_t pf_stage_bytes = size_t(std::max(8u, ZeroD2HTierPlanner::verify_ram_uploads)) * tier_slot_stride;
         tier_stage_buf =
             allocate(stage_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
         tier_stage_ptr = static_cast<uint8_t *>(map(tier_stage_buf));
@@ -505,16 +543,19 @@ struct VkEngine::Impl : Compute {
         const char *pf_env = std::getenv("RDNA_PREFETCH");
         tier_prefetch_enabled = !(pf_env && std::strcmp(pf_env, "0") == 0);
         uring_reader.open_banks(root, layers, 64);
-        uring_pf[0].open_banks(root, layers, 16);
-        uring_pf[1].open_banks(root, layers, 16);
+        for (auto &reader : uring_pf) reader.open_banks(root, layers, pf_nvme_slots);
         copy_pool.start();
         tier_copy_cmd = begin();
         VK_CHECK(vkEndCommandBuffer(tier_copy_cmd));
         tier_pf_copy_cmd = begin();
         VK_CHECK(vkEndCommandBuffer(tier_pf_copy_cmd));
+        if (spec_rows > 1) {
+            tier_pf_gtt_cmd = begin();
+            VK_CHECK(vkEndCommandBuffer(tier_pf_gtt_cmd));
+        }
         VkSemaphoreCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        VK_CHECK(vkCreateSemaphore(device, &sci, nullptr, &tier_pf_sem));
+        for (auto &sem : tier_pf_sem) VK_CHECK(vkCreateSemaphore(device, &sci, nullptr, &sem));
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VK_CHECK(vkCreateFence(device, &fci, nullptr, &tier_pf_fence));
@@ -549,77 +590,75 @@ struct VkEngine::Impl : Compute {
 
     // Execute a resolved Zero-D2H TransferPlan: CPU/NVMe transfers first, then record H2D ONLY into tier_copy_cmd.
     // Returns true if tier_copy_cmd has GPU H2D copies that must be submitted before compute.
-    bool execute_tier_plan(const ZeroD2HTierPlanner::TransferPlan &plan, bool is_decode = false) {
+    bool execute_tier_plan(const ZeroD2HTierPlanner::TransferPlan &plan, TierStats *stats = nullptr) {
         tier_l1_hits += plan.l1_hits;
         tier_l2_gtt_hits += plan.l2_gtt_hits;
         tier_l2_ram_hits += plan.l2_ram_hits;
         tier_l3_misses += plan.l3_misses;
-        if (is_decode) {
-            dec_l1_hits += plan.l1_hits;
-            dec_l2_gtt_hits += plan.l2_gtt_hits;
-            dec_l2_ram_hits += plan.l2_ram_hits;
-            dec_l3_misses += plan.l3_misses;
+        if (stats) {
+            stats->l1_hits += plan.l1_hits;
+            stats->l2_gtt_hits += plan.l2_gtt_hits;
+            stats->l2_ram_hits += plan.l2_ram_hits;
+            stats->l3_misses += plan.l3_misses;
         }
         counters.lru_hits += plan.l1_hits;
         counters.lru_misses += plan.l2_gtt_hits + plan.l2_ram_hits + plan.l3_misses;
 
-        // 1. CPU demotions: L2-GTT -> L2-RAM before NVMe reads overwrite those GTT slots.
-        if (!plan.gtt_to_ram.empty()) {
-            tier_copy_jobs.clear();
-            for (const auto &c : plan.gtt_to_ram) {
-                tier_copy_jobs.push_back(
-                    {l2_ram_buf + size_t(c.ram_slot) * tier_slot_stride, l2_gtt_ptr(c.gtt_slot), tier_slot_stride});
-            }
-            copy_pool.copy_many(tier_copy_jobs);
-        }
         tier_gtt_to_ram_cnt += plan.gtt_to_ram.size();
 
         if (plan.h2d.empty()) return false;
 
-        // 2. NVMe reads: bounce -> L2-GTT / stage in waves of tier_stage_slots.
-        const bool fast_ram = plan.ram_to_stg.size() <= tier_stage_slots;
-        bool ram_copied = false;
-        auto do_ram_to_stg = [&] {
+        // RAM hits and uncached NVMe reads share one contiguous staging index space.
+        using Src = ZeroD2HTierPlanner::H2DSrc;
+        u32 staged = 0;
+        for (auto &h : plan.h2d) staged += h.src == Src::Stage;
+        tier_h2d_cnt += plan.h2d.size();
+        for (u32 base = 0;; base += tier_stage_slots) {
+            auto in_wave = [&](u32 slot) {
+                return slot == SlotLRU::NIL ? base == 0 : slot >= base && slot < base + tier_stage_slots;
+            };
+            auto stage = [&](u32 slot) { return tier_stage_ptr + size_t(slot - base) * tier_slot_stride; };
             tier_copy_jobs.clear();
-            for (const auto &p : plan.ram_to_stg) {
-                tier_copy_jobs.push_back({tier_stage_ptr + size_t(p.stage_idx) * tier_slot_stride,
-                                          l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride, tier_slot_stride});
+            // Reads land in bounce memory. Save GTT victims while disk I/O runs,
+            // before the first bounce copy can overwrite their slots.
+            if (!base) {
+                for (const auto &c : plan.gtt_to_ram)
+                    tier_copy_jobs.push_back({l2_ram_buf + size_t(c.ram_slot) * tier_slot_stride,
+                                              l2_gtt_ptr(c.gtt_slot), tier_slot_stride});
+            }
+            for (const auto &p : plan.ram_to_stg)
+                if (in_wave(p.stage_idx))
+                    tier_copy_jobs.push_back({stage(p.stage_idx), l2_ram_buf + size_t(p.ram_slot) * tier_slot_stride,
+                                              tier_slot_stride});
+
+            // Overlap RAM staging with the first disk batch. Bounce slots are independent of stage slots.
+            for (size_t i = 0; i < plan.nvme_reads.size();) {
+                tier_nvme_reqs.clear();
+                std::array<uint8_t *, tier_stage_slots> destinations;
+                while (i < plan.nvme_reads.size() && tier_nvme_reqs.size() < tier_stage_slots) {
+                    const auto &r = plan.nvme_reads[i++];
+                    if (!in_wave(r.stage_idx)) continue;
+                    u32 l = r.key / 256, eid = r.key % 256;
+                    size_t j = tier_nvme_reqs.size();
+                    destinations[j] = r.gtt_slot == SlotLRU::NIL ? stage(r.stage_idx) : l2_gtt_ptr(r.gtt_slot);
+                    tier_nvme_reqs.push_back({l, uint64_t(eid) * strides[l], strides[l],
+                                              nvme_bounce + j * tier_slot_stride});
+                }
+                if (tier_nvme_reqs.empty()) break;
+                auto start = Clock::now();
+                u32 submitted = uring_reader.submit_batch(tier_nvme_reqs);
+                copy_pool.copy_many(tier_copy_jobs);
+                tier_copy_jobs.clear();
+                uring_reader.wait_batch(submitted);
+                tier_nvme_ms += elapsed(start);
+                for (u32 j = 0; j < submitted; ++j)
+                    tier_copy_jobs.push_back({destinations[j], nvme_bounce + size_t(j) * tier_slot_stride,
+                                              tier_nvme_reqs[j].bytes});
+                copy_pool.copy_many(tier_copy_jobs);
+                tier_copy_jobs.clear();
             }
             copy_pool.copy_many(tier_copy_jobs);
-            ram_copied = true;
-        };
-        for (size_t i = 0; i < plan.nvme_reads.size(); i += tier_stage_slots) {
-            size_t end = std::min(plan.nvme_reads.size(), i + tier_stage_slots);
-            tier_nvme_reqs.clear();
-            for (size_t j = i; j < end; ++j) {
-                const auto &r = plan.nvme_reads[j];
-                u32 l = r.key / 256, eid = r.key % 256;
-                tier_nvme_reqs.push_back({l, uint64_t(eid) * strides[l], strides[l],
-                                          nvme_bounce + (j - i) * tier_slot_stride});
-            }
-            auto t_nv = Clock::now();
-            uint32_t submitted = uring_reader.submit_batch(tier_nvme_reqs);
-            if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) do_ram_to_stg();
-            if (submitted) {
-                uring_reader.wait_batch(submitted);
-                tier_nvme_ms += elapsed(t_nv);
-                tier_copy_jobs.clear();
-                for (size_t j = i; j < end; ++j) {
-                    const auto &r = plan.nvme_reads[j];
-                    u32 l = r.key / 256;
-                    uint8_t *dst = (r.gtt_slot != SlotLRU::NIL)
-                                       ? l2_gtt_ptr(r.gtt_slot)
-                                       : (tier_stage_ptr + size_t(r.stage_idx) * tier_slot_stride);
-                    tier_copy_jobs.push_back({dst, nvme_bounce + (j - i) * tier_slot_stride, strides[l]});
-                }
-                copy_pool.copy_many(tier_copy_jobs);
-            }
-        }
-        if (!ram_copied && fast_ram && !plan.ram_to_stg.empty()) do_ram_to_stg();
 
-        // 3. Fast path (always in decode, and when L2-RAM promotes <= 32): ONE H2D command buffer!
-        if (fast_ram) {
-            tier_h2d_cnt += plan.h2d.size();
             VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
             VkCommandBufferBeginInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -627,67 +666,23 @@ struct VkEngine::Impl : Compute {
             VK_CHECK(vkBeginCommandBuffer(tier_copy_cmd, &bi));
             for (const auto &h : plan.h2d) {
                 VkBuffer src_buf = tier_stage_buf.handle;
-                uint64_t src_off = uint64_t(h.src_slot) * tier_slot_stride;
-                if (h.src == ZeroD2HTierPlanner::H2DSrc::L2Gtt) std::tie(src_buf, src_off) = l2_gtt_loc(h.src_slot);
-                VkBufferCopy reg{src_off, uint64_t(h.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
-                vkCmdCopyBuffer(tier_copy_cmd, src_buf, cache[h.l1_slot & 7u].handle, 1, &reg);
-            }
-            barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-            VK_CHECK(vkEndCommandBuffer(tier_copy_cmd));
-            return true;
-        }
-
-        // Prefill burst path (> 32 L2-RAM promotes when direct_ram_dma is off): flush L2-RAM in waves of 32, then GTT.
-        auto run_copy = [&](auto &&record) {
-            VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
-            VkCommandBufferBeginInfo bi{};
-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            VK_CHECK(vkBeginCommandBuffer(tier_copy_cmd, &bi));
-            record();
-            VK_CHECK(vkEndCommandBuffer(tier_copy_cmd));
-            submit(tier_copy_cmd);
-        };
-        for (size_t i = 0; i < plan.ram_to_stg.size(); i += tier_stage_slots) {
-            size_t end = std::min(plan.ram_to_stg.size(), i + tier_stage_slots);
-            for (size_t j = i; j < end; ++j) {
-                std::memcpy(tier_stage_ptr + (j - i) * tier_slot_stride,
-                            l2_ram_buf + size_t(plan.ram_to_stg[j].ram_slot) * tier_slot_stride, tier_slot_stride);
-            }
-            tier_h2d_cnt += (end - i);
-            run_copy([&] {
-                for (size_t j = i; j < end; ++j) {
-                    u32 l1s = plan.ram_to_stg[j].l1_slot;
-                    VkBufferCopy reg{uint64_t(j - i) * tier_slot_stride, uint64_t(l1s / 8) * tier_slot_stride,
-                                     tier_slot_stride};
-                    vkCmdCopyBuffer(tier_copy_cmd, tier_stage_buf.handle, cache[l1s & 7u].handle, 1, &reg);
+                uint64_t src_off;
+                if (h.src == Src::L2Gtt) {
+                    if (base) continue;
+                    std::tie(src_buf, src_off) = l2_gtt_loc(h.src_slot);
+                } else {
+                    if (!in_wave(h.src_slot)) continue;
+                    src_off = uint64_t(h.src_slot - base) * tier_slot_stride;
                 }
-                barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-            });
-        }
-        std::vector<ZeroD2HTierPlanner::GpuH2D> direct_h2d;
-        for (const auto &h : plan.h2d)
-            if (h.src != ZeroD2HTierPlanner::H2DSrc::Stage) direct_h2d.push_back(h);
-        if (!direct_h2d.empty()) {
-            tier_h2d_cnt += direct_h2d.size();
-            VK_CHECK(vkResetCommandBuffer(tier_copy_cmd, 0));
-            VkCommandBufferBeginInfo bi{};
-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            VK_CHECK(vkBeginCommandBuffer(tier_copy_cmd, &bi));
-            for (const auto &h : direct_h2d) {
-                auto [src_buf, src_off] = l2_gtt_loc(h.src_slot);
                 VkBufferCopy reg{src_off, uint64_t(h.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
                 vkCmdCopyBuffer(tier_copy_cmd, src_buf, cache[h.l1_slot & 7u].handle, 1, &reg);
             }
             barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
             VK_CHECK(vkEndCommandBuffer(tier_copy_cmd));
-            return true;
+            if (base + tier_stage_slots >= staged) return true;
+            submit(tier_copy_cmd);
         }
-        return false;
     }
 
     // Only the LRU metadata changes representation. Weights stay at their native
@@ -725,9 +720,10 @@ struct VkEngine::Impl : Compute {
           conv_dim(4096 + ssm_inner), q_dim(n_head * 256), tile_stride(q_dim + 2 * n_head),
           is_qwen35(m.arch == "qwen35moe"), has_ple(!is_qwen35),
           has_hc(!is_qwen35), has_sparse_attn(!is_qwen35), limit(cfg.max_context), depth((limit + 7) & ~7u),
-          width(cfg.prefill_chunk), dense_size(fs::file_size(cfg.model_dir / "dense.slab")),
+          chunk(cfg.prefill_chunk), spec_rows(cfg.spec_max_k + 1), width(std::max(chunk, spec_rows)),
+          dense_size(fs::file_size(cfg.model_dir / "dense.slab")),
           output_bytes(fs::file_size(cfg.model_dir / "output.slab")),
-          reserve(uint64_t(cfg.vram_reserve_mb) << 20), stable_prefill(cfg.stable_prefill),
+          reserve(uint64_t(std::max(2048u, cfg.vram_reserve_mb)) << 20), stable_prefill(cfg.stable_prefill),
           inputs(cfg.model_dir, width, has_ple, embd * 2), layer_pinned(layers, false), strides(layers, 0),
           layer_slots(layers, 0), layer_page(layers, 0), recurrent(layers, 0), history_at(layers, 0),
           pools(layers, 0), raw_keys(layers, 0) {}
@@ -745,7 +741,12 @@ struct VkEngine::Impl : Compute {
         const uint64_t state_bytes =
             uint64_t(layers - attn_layers) * (3ull * conv_dim + uint64_t(ssm_dt_rank) * 128 * 128) * 4 +
             (has_ple ? 9ull * 8192 * 4 : 0) + (24ull << 20);
-        const uint64_t vector_bytes = state_bytes + (has_sparse_attn ? (depth / 4) * attn_layers * 128 * 4 : 0) +
+        const uint64_t spec_bytes = spec_rows == 1 ? 0 :
+            4ull * (layers - attn_layers) * (ssm_dt_rank * 128 * 128 +
+                                             spec_rows * (3 * conv_dim + replay_stride())) +
+            (has_ple ? 4ull * spec_rows * 9 * 8192 : 0);
+        const uint64_t vector_bytes = state_bytes + spec_bytes +
+                                      (has_sparse_attn ? (depth / 4) * attn_layers * 128 * 4 : 0) +
                                       depth * gather_stride * 4 +
                                       std::max(64u << 20, ((width + 3) & ~3u) * prefill_stride * 4);
         require(weight_bytes <= max_range && kv_bytes <= max_range && vector_bytes <= max_range,
@@ -766,7 +767,7 @@ struct VkEngine::Impl : Compute {
         data = static_cast<float *>(map(vectors));
         history = allocate(kv_bytes, storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host);
         kv = static_cast<uint8_t *>(map(history));
-        readback = allocate(vocab * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
+        readback = allocate(4ull * vocab * spec_rows, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
         logits = static_cast<float *>(map(readback));
 
         std::ifstream manifest(root / model.slabs_index);
@@ -825,7 +826,7 @@ struct VkEngine::Impl : Compute {
         for (u32 l = 0; l < layers; ++l)
             if (layer_pinned[l]) pinned_needed += 256ull * strides[l];
         const bool force_tiered = std::getenv("RDNA_3TIER") != nullptr;
-        const uint64_t avail_vram_for_cache = remaining(free_vram(), reserve + (96ull << 20));
+        const uint64_t avail_vram_for_cache = remaining(free_vram(), cache_reserve() + (96ull << 20));
         if (force_tiered || (pinned_needed > 0 && pinned_needed + (512ull << 20) > avail_vram_for_cache)) {
             tiered_mode = true;
             std::fill(layer_pinned.begin(), layer_pinned.end(), false);
@@ -857,23 +858,40 @@ struct VkEngine::Impl : Compute {
         }
         gather_at = alloc(depth * gather_stride);
         tiles_at = alloc(65 * tile_stride);
+        if (spec_rows > 1) {
+            rec_ckpt = alloc((layers - attn_layers) * ssm_dt_rank * 128 * 128);
+            if (has_ple) ple_ckpt = alloc(spec_rows * 9 * 8192);
+            conv_ckpt.resize(layers);
+            replay.resize(layers);
+            for (u32 l = 0; l < layers; ++l) {
+                if (is_full_attn(l)) continue;
+                conv_ckpt[l] = alloc(spec_rows * 3 * conv_dim);
+                replay[l] = alloc(spec_rows * replay_stride());
+            }
+        }
         initial = alloc(has_hc ? 8192 : embd);
         scratch = cursor;
         require(initial + ((width + 3) & ~3u) * prefill_stride <= vectors.size / 4,
                 "Prefill scratch exceeds buffer");
-        // One tile for layer scratch, one for the full-vocabulary head.
-        kv_mirror = initial + 2 * prefill_stride;
+        // Drafts larger than the register tile retain the two-row fallback.
+        kv_mirror = initial + ((spec_rows + 1) & ~1u) * prefill_stride;
         mirror_depth = std::min<uint64_t>(depth, (vectors.size / 4 - kv_mirror) / (4 * attn_layers * 68)) & ~7u;
         VkFenceCreateInfo fi{};
         fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VK_CHECK(vkCreateFence(device, &fi, nullptr, &completed));
+        if (const char *profile = std::getenv("RDNA_VERIFY_PROFILE");
+            spec_rows > 1 && profile && std::strcmp(profile, "1") == 0) {
+            VkQueryPoolCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            info.queryCount = 4 * layers + 2;
+            verify_ticks.resize(info.queryCount);
+            VK_CHECK(vkCreateQueryPool(device, &info, nullptr, &verify_queries));
+        }
         if (tiered_mode) {
             init_tiered_cache(root, gtt_budget);
             dummy_bank = allocate(4096, storage, host);
             banks.assign(layers, dummy_bank);
-            bind_buffers(sizeof(Args), history, &cache, banks);
-            reset();
-            record_tiered_decode();
         } else {
             init_cache(max_range, root, rate);
             banks.resize(layers);
@@ -893,22 +911,42 @@ struct VkEngine::Impl : Compute {
             }
             for (u32 l = 0; l < layers; ++l)
                 if (layer_pinned[l]) banks[l] = first_unpinned;
-            bind_buffers(sizeof(Args), history, &cache, banks);
-            reset();
-            record_decode();
-            // A single prompt row has different arithmetic from decode. Its short
-            // attention dispatch only needs the live position at submission time.
-            if (stable_prefill) {
-                prompt_depth = std::min(depth, wave_positions);
-                suffix = record_prefill(1, prompt_depth > 2048, true);
-                suffix_winner = winner_at;
-            }
+        }
+        bind_buffers(sizeof(Args), history, &cache, banks);
+        reset();
+        record_decode(single, 1);
+        // Include short matches and drafts clamped by the token or context limit.
+        for (u32 rows = 2; rows <= std::min({spec_rows, verify_tile, limit}); ++rows) {
+            auto start = Clock::now();
+            auto &pass = verify_passes[rows];
+            record_decode(pass, rows);
+            rollback_passes[rows - 1] = record_rollback(rows - 1);
+            pass.init_record_ms = elapsed(start);
+        }
+        // A single prompt row has different arithmetic from decode.
+        if (!tiered_mode && stable_prefill) {
+            prompt_depth = std::min(depth, wave_positions);
+            suffix = record_prefill(1, prompt_depth > 2048, true);
+            suffix_winner = winner_at;
         }
         check_reserve();
     }
 
     ~Impl() {
         VK_CHECK(vkDeviceWaitIdle(device));
+        for (const auto &[rows, pass] : verify_passes) {
+            if (!pass.calls) continue;
+            std::cerr << "[rdna-infer] verify_rows=" << rows << " calls=" << pass.calls
+                      << " mean_ms=" << pass.wall_ms / pass.calls;
+            if (verify_queries)
+                std::cerr << " ver_pre_ms=" << pass.pre_ms / pass.calls
+                          << " ver_moe_ms=" << pass.moe_ms / pass.calls
+                          << " ver_head_ms=" << pass.head_ms / pass.calls
+                          << " ver_record_ms=" << pass.record_ms
+                          << " ver_init_record_ms=" << pass.init_record_ms;
+            std::cerr << '\n';
+        }
+        if (verify_queries) vkDestroyQueryPool(device, verify_queries, nullptr);
         for (auto &entry : kernels) vkDestroyPipeline(device, entry.second, nullptr);
         if (data) vkUnmapMemory(device, vectors.memory);
         if (dense) vkUnmapMemory(device, weights.memory);
@@ -925,26 +963,38 @@ struct VkEngine::Impl : Compute {
                           << " pf_l1=" << tier_l1_prefetches
                           << " d2h=" << tier_d2h_cnt << " h2d=" << tier_h2d_cnt
                           << " gtt2ram=" << tier_gtt_to_ram_cnt
-                          << " dec_cpu_ms=" << tier_cpu_ms << " dec_gpu_ms=" << tier_gpu_ms
-                          << " pf_dma_wait_ms=" << tier_pf_dma_wait_ms
-                          << " pf_nvme_wait_ms=" << tier_pf_nvme_wait_ms
+                          << " dec_cpu_ms=" << dec.cpu_ms << " dec_gpu_ms=" << dec.gpu_ms
+                          << " pf_dma_wait_ms=" << dec.pf_dma_wait_ms
+                          << " pf_nvme_wait_ms=" << dec.pf_nvme_wait_ms
                           << " nvme_ms=" << tier_nvme_ms << " uring=" << uring_reader.using_io_uring() << ")\n";
-                uint64_t dec_acc = dec_l1_hits + dec_l2_gtt_hits + dec_l2_ram_hits + dec_l3_misses;
+                auto pct = [](uint64_t n, uint64_t d) { return d ? 100.0 * double(n) / double(d) : 0.0; };
+                const auto acc = ver.l1_hits + ver.l2_gtt_hits + ver.l2_ram_hits + ver.l3_misses;
+                std::cerr << "[rdna-infer] 3-tier verify: ver_steps=" << counters.spec_steps
+                          << " ver_cpu_ms=" << ver.cpu_ms << " ver_gpu_ms=" << ver.gpu_ms
+                          << " ver_plan_ms=" << ver.plan_ms << " ver_pf_ram=" << ver.ram_uploads
+                          << " ver_pf_dma_wait_ms=" << ver.pf_dma_wait_ms
+                          << " ver_pf_nvme_wait_ms=" << ver.pf_nvme_wait_ms
+                          << " ver_rollback_ms=" << ver_rollback_ms
+                          << " ver_l1_hit_pct=" << pct(ver.l1_hits, acc)
+                          << " ver_l1l2_hit_pct=" << pct(acc - ver.l3_misses, acc)
+                          << " ver_pred1_recall=" << pct(ver.pred_hits, ver.pred_total)
+                          << " ver_pred2_recall=" << pct(ver.pred2_hits, ver.pred2_total) << '\n';
+                uint64_t dec_acc = dec.l1_hits + dec.l2_gtt_hits + dec.l2_ram_hits + dec.l3_misses;
                 if (dec_acc > 0) {
-                    double dl1 = 100.0 * double(dec_l1_hits) / double(dec_acc);
-                    double dl12 = 100.0 * double(dec_l1_hits + dec_l2_gtt_hits + dec_l2_ram_hits) / double(dec_acc);
+                    double dl1 = 100.0 * double(dec.l1_hits) / double(dec_acc);
+                    double dl12 = 100.0 * double(dec.l1_hits + dec.l2_gtt_hits + dec.l2_ram_hits) / double(dec_acc);
                     std::cerr << "[rdna-infer] 3-tier decode: acc=" << dec_acc << " L1=" << dl1 << "% L1+L2=" << dl12
-                              << "% (L2-GTT=" << dec_l2_gtt_hits << " L2-RAM=" << dec_l2_ram_hits
-                              << " L3-NVMe=" << dec_l3_misses
+                              << "% (L2-GTT=" << dec.l2_gtt_hits << " L2-RAM=" << dec.l2_ram_hits
+                              << " L3-NVMe=" << dec.l3_misses
                               << " hit_layers=" << dec_hit_layers << " (" << dec_hit_gpu_ms << "ms)"
                               << " miss_layers=" << dec_miss_layers << " (" << dec_miss_gpu_ms << "ms)";
-                    if (tier_pred_total > 0) {
+                    if (dec.pred_total > 0) {
                         std::cerr << " pred1_recall="
-                                  << (100.0 * double(tier_pred_hits) / double(tier_pred_total)) << "%";
+                                  << (100.0 * double(dec.pred_hits) / double(dec.pred_total)) << "%";
                     }
-                    if (tier_pred2_total > 0) {
+                    if (dec.pred2_total > 0) {
                         std::cerr << " pred2_recall="
-                                  << (100.0 * double(tier_pred2_hits) / double(tier_pred2_total)) << "%";
+                                  << (100.0 * double(dec.pred2_hits) / double(dec.pred2_total)) << "%";
                     }
                     std::cerr << ")\n";
                 }
@@ -953,18 +1003,19 @@ struct VkEngine::Impl : Compute {
             if (tier_stage_buf.handle) release(tier_stage_buf);
             if (tier_pf_stage_ptr) vkUnmapMemory(device, tier_pf_stage_buf.memory);
             if (tier_pf_stage_buf.handle) release(tier_pf_stage_buf);
-            if (tier_pf_sem != VK_NULL_HANDLE) vkDestroySemaphore(device, tier_pf_sem, nullptr);
+            for (auto sem : tier_pf_sem)
+                if (sem) vkDestroySemaphore(device, sem, nullptr);
             if (tier_pf_fence != VK_NULL_HANDLE) vkDestroyFence(device, tier_pf_fence, nullptr);
             for (size_t i = 0; i < l2_gtt_bufs.size(); ++i) {
                 if (l2_gtt_ptrs[i]) vkUnmapMemory(device, l2_gtt_bufs[i].memory);
                 release(l2_gtt_bufs[i]);
             }
             copy_pool.shutdown();
-            std::free(l2_ram_buf);
-            std::free(nvme_bounce);
             uring_pf[0].close_all();
             uring_pf[1].close_all();
             uring_reader.close_all();
+            std::free(l2_ram_buf);
+            std::free(nvme_bounce);
         } else {
             for (u32 l = 0; l < layers; ++l)
                 if (!layer_pinned[l] && l < banks.size()) release(banks[l]);
@@ -978,8 +1029,14 @@ struct VkEngine::Impl : Compute {
 
     void put(u32 at, u32 x) { data[at] = std::bit_cast<float>(x); }
 
+    static bool scalar_qsa(const std::string &name, u32 op) {
+        return name == "qsa" && (op == 4 || op == 5 || op == 10 || op == 11);
+    }
+
     VkPipeline kernel(const std::string &name, u32 op, u32 mode, u32 columns, u32 tile) {
-        auto shader = (prompt || (tiered_mode && name == "router") ? "prefill_" : "") + name;
+        auto shader = (prompt || (verifying && !scalar_qsa(name, op)) || (tiered_mode && name == "router")
+                           ? "prefill_" : "") + name;
+        if (verifying && name == "routed") shader = "verify_routed";
         if (shader == "prefill_block" || shader == "prefill_gdn_apply" || shader == "router" ||
             shader == "qsa")
             shader = "engine_" + shader;
@@ -994,8 +1051,7 @@ struct VkEngine::Impl : Compute {
         return pipeline;
     }
 
-    void dispatch(const std::string &name, u32 op, Args args, u32 rows, u32 mode = 0, bool sync = true,
-                  u32 indirect = 0) {
+    void begin_compute() {
         if (!cmd) {
             cmd = begin();
             barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1004,6 +1060,32 @@ struct VkEngine::Impl : Compute {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0,
                                     nullptr);
         }
+    }
+
+    void verify_stamp(u32 index) {
+        if (!verifying || !verify_queries) return;
+        begin_compute();
+        if (!index) vkCmdResetQueryPool(cmd, verify_queries, 0, verify_ticks.size());
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, verify_queries, index);
+    }
+
+    void collect_verify_times(DecodePass &pass) {
+        auto *ticks = verify_ticks.data();
+        VK_CHECK(vkGetQueryPoolResults(device, verify_queries, 0, verify_ticks.size(),
+                                       verify_ticks.size() * sizeof(uint64_t), ticks, sizeof(uint64_t),
+                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        auto ms = [&](u32 i) { return double(ticks[i + 1] - ticks[i]) * timestamp_ns * 1e-6; };
+        // Exclude the host routing gap and demand transfers between submissions.
+        for (u32 l = 0; l < layers; ++l) {
+            pass.pre_ms += ms(4 * l);
+            pass.moe_ms += ms(4 * l + 2);
+        }
+        pass.head_ms += ms(4 * layers);
+    }
+
+    void dispatch(const std::string &name, u32 op, Args args, u32 rows, u32 mode = 0, bool sync = true,
+                  u32 indirect = 0) {
+        begin_compute();
         bool matrix = name == "dense" || name == "projection" || name == "mmq" || name == "mmq64";
         u32 columns = matrix ? args[4] : 0;
         const u32 groups = rows > 262140 ? 32 : rows > 65535 ? 4 : 1;
@@ -1013,7 +1095,24 @@ struct VkEngine::Impl : Compute {
         // Elementwise kernels only specialize whether the Z offset is needed.
         u32 tile = 1;
         u32 z = tiled ? 1 : batch;
-        if (prompt) {
+        if (verifying) {
+            // Routed jobs skip unused routes. Dense tiles compute every row,
+            // so specialize tiered matrices for the live width, including K=1.
+            const u32 paired_width = std::min(batch | 1u, spec_rows);
+            if (matrix) {
+                tile = batch <= verify_tile ? (tiered_mode ? batch : paired_width) : 2;
+                z = (batch + tile - 1) / tile;
+                args[11] = batch;
+            } else if (name == "routed" && op > 1) {
+                tile = std::min(paired_width, verify_tile);
+                z = 1;
+            } else if (name == "block" && (op == 3 || op == 5))
+                args[11] = batch;
+            else if (name == "group" || scalar_qsa(name, op))
+                z = 1;
+            else
+                z = batch;
+        } else if (prompt) {
             if (name == "mmq64") {
                 tile = 64;
                 z = (batch + 63) / 64;
@@ -1070,8 +1169,10 @@ struct VkEngine::Impl : Compute {
         if (output) {
             barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            VkBufferCopy range{4ull * logits_at, 0, vocab * 4};
-            vkCmdCopyBuffer(cmd, vectors.handle, readback.handle, 1, &range);
+            std::vector<VkBufferCopy> rows(verifying ? batch : 1);
+            for (u32 i = 0; i < rows.size(); ++i)
+                rows[i] = {4ull * (logits_at + i * prefill_stride), 4ull * i * vocab, 4ull * vocab};
+            vkCmdCopyBuffer(cmd, vectors.handle, readback.handle, rows.size(), rows.data());
         }
         barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -1149,9 +1250,19 @@ struct VkEngine::Impl : Compute {
             return dest;
         }
         if ((type == 13 && (!has_hc || width >= 4096)) || (type == 23 && width >= 4096)) {
-            u32 packed = alloc(width / 32 * 9);
-            dispatch("block", 14, {packed, x}, width / 256);
-            x = packed;
+            // Decode layout stores the scale before each group of eight words.
+            if (verifying && packed_input == x && packed_width == width) {
+                x = packed_at;
+            } else {
+                u32 packed = alloc(width / 32 * 9);
+                dispatch("block", 14, {packed, x}, width / 256);
+                if (verifying) {
+                    packed_input = x;
+                    packed_width = width;
+                    packed_at = packed;
+                }
+                x = packed;
+            }
         }
         u32 dest = alloc(rows);
         u32 group = (width >= 4096 && rows <= 4096) || (type == 13 && !has_hc) ? 256 : 64;
@@ -1164,6 +1275,12 @@ struct VkEngine::Impl : Compute {
             type = 123;
             group = 256;
             rows /= 4;
+        }
+        // The small 8192-column mixer also applies SiLU in store_sum.
+        if (verifying && type == 13 && group == 256 && rows % 2 == 0 &&
+            (width != 8192 || rows > 260)) {
+            type = 213;
+            rows /= 2;
         }
         dispatch(type == 14 ? "projection" : "dense", type == 14 ? 0 : type,
                  {dest, x, t.offset, iq4_pairs, width}, rows, group, sync);
@@ -1180,6 +1297,10 @@ struct VkEngine::Impl : Compute {
     u32 element(u32 op, u32 n, u32 x, u32 y = 0, u32 z = 0, u32 mode = 0) {
         u32 out = alloc(n);
         Args args{out, x, y, z};
+        if (verifying && op == 3) {
+            args[4] = mode ? ple_ckpt : conv_ckpt[layer];
+            args[5] = n * (mode ? 9 : 3);
+        }
         dispatch("block", op, args, (n + 63) / 64, mode);
         return out;
     }
@@ -1244,7 +1365,7 @@ struct VkEngine::Impl : Compute {
         u32 conv, qk;
         u32 coeff = weight("ssm_conv1d.weight");
         const bool wy_transform = prompt && batch > 1 && !stable_prefill;
-        if (prompt) {
+        if (prompt || verifying) {
             conv = element(3, conv_dim, qkv, history_at[layer], coeff);
             if (!wy_transform) alloc((-cursor) & 31u);
             qk = norm(conv, 0, 128, 32, 128, 0, wy_transform ? 1 : 6);
@@ -1265,6 +1386,9 @@ struct VkEngine::Impl : Compute {
             dispatch("gdn_apply", 0, args, 8 * ssm_dt_rank);
             cursor = saved;
         } else {
+            if (verifying)
+                dispatch("block", 21, {replay[layer], qk, conv, decay, conv_dim, replay_stride()},
+                         replay_stride() / 64, 0, false);
             dispatch("block", 5, {attn, qk, conv + 4096, recurrent[layer], decay, ssm_dt_rank}, ssm_inner / 8);
         }
         u32 gated = norm(attn, weight("ssm_norm.weight"), 128, ssm_dt_rank, 128, 0, is_qwen35 ? 7 : 2, z_gate);
@@ -1273,7 +1397,7 @@ struct VkEngine::Impl : Compute {
     }
 
     void select_rows(u32 scores, u32 count, u32 selected) {
-        if (batch == 1 && count <= wave_positions / 4) {
+        if ((batch == 1 || verifying) && count <= wave_positions / 4) {
             dispatch("select", 6, {selected, scores, 0, 0, count, 0, position}, 1, 0, false);
             return;
         }
@@ -1293,8 +1417,9 @@ struct VkEngine::Impl : Compute {
     u32 qsa(u32 x, bool kv_only = false) {
         const u32 attn_idx = layer / full_attn_interval;
         const u32 base = attn_idx * depth * 1088;
-        auto launch = [&](u32 op, Args args, u32 groups, u32 back = 0, bool sync = true, u32 extra_mode = 0) {
-            args[9] = position;
+        auto launch = [&](u32 op, Args args, u32 groups, u32 back = 0, bool sync = true, u32 extra_mode = 0,
+                          u32 token = 0) {
+            args[9] = position + token;
             args[10] = back;
             args[7] = base;
             args[8] = depth;
@@ -1366,7 +1491,12 @@ struct VkEngine::Impl : Compute {
         q = apply(1, q_dim, q, 256, 0, false);
         k = apply(1, 512, k, 256, 0, false);
         val = apply(1, 512, val, 64);
-        launch(4, {0, k, val}, 1);
+        // Dense queries share one expansion. Sparse queries each own their selection.
+        const u32 queries = verifying ? batch : 1;
+        for (u32 t = 0; t < queries; ++t) {
+            u32 off = t * prefill_stride;
+            launch(4, {0, k + off, val + off}, 1, 0, true, 0, t);
+        }
         u32 gathered = gather_at;
         const u32 dense_flag = has_sparse_attn ? 0u : 16u;
         if (prompt) {
@@ -1380,8 +1510,8 @@ struct VkEngine::Impl : Compute {
                          (batch == 1 ? cells : rows) * 4, batch == 1);
             }
         } else if (!has_sparse_attn) {
-            launch(5, {gathered, 0}, 2048, 0, true, dense_flag);
-        } else {
+            launch(5, {gathered, 0}, 2048, 0, true, dense_flag, queries - 1);
+        } else if (!verifying) {
             launch(5, {gathered, selected}, cells * 4);
         }
         u32 out = alloc(q_dim);
@@ -1393,8 +1523,15 @@ struct VkEngine::Impl : Compute {
             launch(6, {out, q, gathered, 0, n_head, 0, selected}, n_head / 2, 0, true, dense_flag);
         } else {
             u32 tiles = has_sparse_attn ? (std::min(depth, 2048u) + 31) / 32 + 1 : 64u;
-            launch(10, {tiles_at, q, gathered, 0, n_head, 0, selected}, n_head * tiles, 0, true, dense_flag);
-            launch(11, {out, tiles_at, 0, 0, n_head}, q_dim / 8, 0, true, dense_flag);
+            // Preserve decode's split-K reduction order and reuse its tiles.
+            for (u32 t = 0; t < queries; ++t) {
+                u32 off = t * prefill_stride;
+                if (verifying && has_sparse_attn)
+                    launch(5, {gathered, selected + off}, cells * 4, 0, true, 0, t);
+                launch(10, {tiles_at, q + off, gathered, 0, n_head, 0, selected + off},
+                       n_head * tiles, 0, true, dense_flag, t);
+                launch(11, {out + off, tiles_at, 0, 0, n_head}, q_dim / 8, 0, true, dense_flag, t);
+            }
         }
         u32 pre = apply(1, q_dim, out, 64);
         u32 gated = apply(7, q_dim, pre, 0, full);
@@ -1402,8 +1539,7 @@ struct VkEngine::Impl : Compute {
         return result;
     }
 
-    void ffn(u32 x, u32 residual, u32 scatter, VkCommandBuffer *pre_out = nullptr, VkCommandBuffer *post_out = nullptr,
-             u32 *ids_out = nullptr, u32 *pred_ids_out = nullptr, u32 *pred2_ids_out = nullptr) {
+    void ffn(u32 x, u32 residual, u32 scatter, DecodePass *pass = nullptr) {
         auto adjacent = [&](const Entry &a, const Entry &b, u32 type, u32 size, u32 next_size) {
             return a.type == type && b.type == type && a.size == size && b.size == next_size &&
                    a.offset + size == b.offset;
@@ -1422,19 +1558,29 @@ struct VkEngine::Impl : Compute {
         dispatch("router", 0,
                  {ids, logits, table, links + layer * link_stride, layer, counts, layer_page[layer],
                   strides[layer] / 4096},
-                 1, 0, prompt);
+                 1, 0, prompt || verifying);
         bool resident = layer >= cpu_layers;
         constexpr u32 unit = 4096;
-        if (prompt && !tiered_mode) {
-            u32 tile_dims = ((embd / 128) << 16) | (ffn_exp / 32);
-            dispatch("group", 0,
-                     {group_at, ids, table + layer * 256, layer_page[layer], layer, counts, batch,
-                      layer_slots[layer], strides[layer] / 4096, tile_dims},
-                     1);
-            dispatch("group", 1, {group_at, layer, strides[layer] / 16, unit / 16}, 8 * 16, 0, false, group_at);
+        const auto &tg_check = index.at(blk("ffn_gate_exps.weight"));
+        const auto &td_check = index.at(blk("ffn_down_exps.weight"));
+        const bool q8_experts = (tg_check.type == 12 || tg_check.type == 14 || tg_check.type == 23 ||
+                                 td_check.type == 12 || td_check.type == 14 || td_check.type == 23);
+        const bool use_fp32_resident = resident && !q8_experts && has_hc;
+        if (prompt || verifying) {
+            u32 gu = verifying ? ffn_exp / (use_fp32_resident ? 1 : 2) : ffn_exp / 32;
+            u32 dn = verifying ? embd / (use_fp32_resident && td_check.type != 21 ? 1 : 2) : embd / 128;
+            u32 tile_dims = (dn << 16) | gu;
+            if (pass) pass->grid[layer] = tile_dims;
+            if (!tiered_mode) {
+                dispatch("group", 0,
+                         {group_at, ids, table + layer * 256, layer_page[layer], layer, counts, batch,
+                          layer_slots[layer], strides[layer] / 4096, tile_dims},
+                         1);
+                dispatch("group", 1, {group_at, layer, strides[layer] / 16, unit / 16}, 8 * 16, 0, false, group_at);
+            }
         }
         Args args{};
-        args[7] = prompt ? group_at + 9 + 512 : ids + 16;
+        args[7] = prompt || verifying ? group_at + 9 + 512 : ids + 16;
         args[8] = unit;
         if (!scale) scale = matrix("ffn_gate_inp_shexp", x, embd, 1, false);
         const auto &gate = index.at(blk("ffn_gate_shexp.weight"));
@@ -1451,7 +1597,7 @@ struct VkEngine::Impl : Compute {
         }
         // Decode overlaps routing with gate/up, then cache fills with the down
         // projection. Nonresident layers synchronize at activation quantization.
-        if (!prompt && !tiered_mode)
+        if (!prompt && !verifying && !tiered_mode)
             dispatch("router", 1, {ids, layer, strides[layer] / 16, unit / 16}, 8 * 16, 0, false);
         u32 shared = matrix("ffn_down_shexp", hidden, ffn_shexp, embd, !prompt && resident && !tiered_mode);
 
@@ -1483,11 +1629,6 @@ struct VkEngine::Impl : Compute {
                 throw std::invalid_argument("Unsupported expert type");
             }
         };
-        const auto &tg_check = index.at(blk("ffn_gate_exps.weight"));
-        const auto &td_check = index.at(blk("ffn_down_exps.weight"));
-        const bool q8_experts = (tg_check.type == 12 || tg_check.type == 14 || tg_check.type == 23 ||
-                                 td_check.type == 12 || td_check.type == 14 || td_check.type == 23);
-        const bool use_fp32_resident = resident && !q8_experts && has_hc;
         const u32 expert_blocks = (embd / 256) * ffn_exp;
         auto expert = [&](std::string plane, u32 src, bool down) {
             const auto &t = index.at(blk("ffn_" + plane + "_exps.weight"));
@@ -1505,7 +1646,7 @@ struct VkEngine::Impl : Compute {
                 dispatch("moe", t.type, args, 64, stable_prefill ? 3 : 1, true, group_at + 6);
             } else
                 dispatch("routed", t.type, args, rows * (paired ? 4 : 8), 2 * use_fp32_resident + down,
-                         plane != "gate");
+                         plane != "gate", verifying ? group_at + (down ? 6 : 3) : 0);
             return args[0];
         };
         // The mixer and SwiGLU also emit interleaved quads for resident weights.
@@ -1515,8 +1656,8 @@ struct VkEngine::Impl : Compute {
             return interleaved ? src + width : src;
         };
         u32 packed = prepare(x, embd);
-        if (pred_ids_out && !prompt && layer + 1 < layers && !has_hc) {
-            const bool do_l2 = (pred2_ids_out && layer + 2 < layers);
+        if (pass && !prompt && layer + 1 < layers && !has_hc) {
+            const bool do_l2 = layer + 2 < layers;
             const std::string pfx1 = "blk." + std::to_string(layer + 1) + ".";
             u32 px1 = norm(residual, index.at(pfx1 + "post_attention_norm.weight").offset, embd, 1, embd, 0);
             u32 px2 = 0;
@@ -1539,17 +1680,19 @@ struct VkEngine::Impl : Compute {
             }
             u32 pids1 = alloc(16);
             dispatch("router", 2, {pids1, pl1, 0, 0, layer + 1, 0, 0, 0}, 1, 0, true);
-            *pred_ids_out = pids1;
+            pass->pred_ids_at[layer] = pids1;
             if (do_l2) {
                 u32 pids2 = alloc(16);
                 dispatch("router", 2, {pids2, pl2, 0, 0, layer + 2, 0, 0, 0}, 1, 0, false);
-                *pred2_ids_out = pids2;
+                pass->pred2_ids_at[layer] = pids2;
             }
         }
-        if (pre_out) {
-            if (ids_out) *ids_out = ids;
-            *pre_out = finish(false);
+        verify_stamp(4 * layer + 1);
+        if (pass) {
+            pass->ids_at[layer] = ids;
+            pass->pre[layer] = finish(false);
         }
+        verify_stamp(4 * layer + 2);
         u32 g, u;
         if (prompt) {
             const auto &tg = index.at(blk("ffn_gate_exps.weight"));
@@ -1580,7 +1723,8 @@ struct VkEngine::Impl : Compute {
                  {0, down, ids + 8, 0, shared, 0, initial, residual, has_hc ? scatter : embd, scale, 0,
                   counts + layers},
                  embd / 64, has_hc ? 1 : 2);
-        if (post_out) *post_out = finish(false);
+        verify_stamp(4 * layer + 3);
+        if (pass) pass->post[layer] = finish(false);
     }
 
     std::pair<u32, u32> head(u32 residual) {
@@ -1590,7 +1734,11 @@ struct VkEngine::Impl : Compute {
             auto normalized = norm(residual, global_weight(prefix + "norm.weight"), 2048, 4, 2048, 2048);
             auto low = matrix(prefix + "down", normalized, 8192, 256, true, true);
             auto gate = matrix(prefix + "up", low, 256, 8192, true, true);
-            mixed = element(16, 2048, normalized, gate);
+            // The four-stream intermediates and vocabulary cannot coexist in
+            // a single token slice. The residual is dead after normalization.
+            mixed = initial;
+            dispatch("block", 16, {mixed, normalized, gate}, 2048 / 64);
+            cursor = scratch;
         } else {
             mixed = norm(residual, global_weight("output_norm.weight"), embd, 1, embd, 0);
         }
@@ -1604,59 +1752,90 @@ struct VkEngine::Impl : Compute {
         return {logits, winner};
     }
 
-    void record_tiered_decode() {
-        tier_pre.resize(layers);
-        tier_post.resize(layers);
-        tier_ids_at.resize(layers);
-        tier_pred_ids_at.assign(layers, 0);
-        tier_pred2_ids_at.assign(layers, 0);
-        for (layer = 0; layer < layers; ++layer) {
-            cursor = scratch;
-            if (has_hc) {
-                u32 residual = (has_ple && layer == 1) ? ple(initial) : initial;
-                auto [x, inject] = mixer(residual);
-                u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
-                auto [y, scatter] = mixer(residual, attn, inject);
-                ffn(y, residual, scatter, &tier_pre[layer], &tier_post[layer], &tier_ids_at[layer],
-                    &tier_pred_ids_at[layer], &tier_pred2_ids_at[layer]);
-            } else {
-                u32 x = norm(initial, weight("attn_norm.weight"), embd, 1, embd, 0);
-                u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
-                u32 residual = element(20, embd, initial, attn);
-                u32 y = norm(residual, weight("post_attention_norm.weight"), embd, 1, embd, 0);
-                ffn(y, residual, 0, &tier_pre[layer], &tier_post[layer], &tier_ids_at[layer],
-                    &tier_pred_ids_at[layer], &tier_pred2_ids_at[layer]);
-            }
-            require(cursor <= kv_mirror, "Decode scratch overlaps KV mirror");
+    // Each copy stays inside the device-local vector buffer. Only live
+    // recurrent matrices are copied on entry. Convolutions save each step.
+    void checkpoint(u32 keep = 0) {
+        std::vector<VkBufferCopy> regions;
+        auto copy = [&](u32 src, u32 dst, u32 words) {
+            regions.push_back({4ull * src, 4ull * dst, 4ull * words});
+        };
+        const u32 words = ssm_dt_rank * 128 * 128;
+        u32 at = rec_ckpt;
+        for (u32 l = 0; l < layers; ++l) {
+            if (is_full_attn(l)) continue;
+            if (keep) {
+                copy(at, recurrent[l], words);
+                copy(conv_ckpt[l] + (keep - 1) * 3 * conv_dim, history_at[l], 3 * conv_dim);
+            } else
+                copy(recurrent[l], at, words);
+            at += words;
         }
-        cursor = scratch;
-        std::tie(logits_at, decode_winner) = head(initial);
-        require(cursor <= kv_mirror, "Decode scratch overlaps KV mirror");
-        tier_head = finish(true);
+        if (keep && has_ple) copy(ple_ckpt + (keep - 1) * 9 * 8192, ple_history, 9 * 8192);
+        cmd = begin();
+        barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdCopyBuffer(cmd, vectors.handle, vectors.handle, regions.size(), regions.data());
+        barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
     }
 
-    void record_decode() {
+    VkCommandBuffer record_rollback(u32 keep) {
+        checkpoint(keep);
+        verifying = true;
+        batch = keep;
+        // Block 5 is decode's sequential GDN update. The WY prefill kernel
+        // changes the reduction order and cannot reproduce the live state.
+        for (u32 l = 0; l < layers; ++l) {
+            if (is_full_attn(l)) continue;
+            u32 src = replay[l];
+            dispatch("block", 5, {initial, src, src + 4096, recurrent[l], src + conv_dim,
+                                  ssm_dt_rank, replay_stride()}, ssm_inner / 8);
+        }
+        batch = 1;
+        verifying = false;
+        return finish(false);
+    }
+
+    void record_decode(DecodePass &pass, u32 count) {
+        batch = count;
+        verifying = count > 1;
+        if (verifying) {
+            checkpoint();
+            verify_stamp(0);
+            dispatch("block", 18, {initial, dense_size + (has_ple ? width * 2176 : 0), 0, 0, embd},
+                     has_hc ? 128 : embd / 64);
+        }
+        if (tiered_mode) pass.init_tiered(layers);
         for (layer = 0; layer < layers; ++layer) {
+            if (layer) verify_stamp(4 * layer);
             cursor = scratch;
+            packed_input = 0;
             if (has_hc) {
                 u32 residual = (has_ple && layer == 1) ? ple(initial) : initial;
                 auto [x, inject] = mixer(residual);
                 u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
                 auto [y, scatter] = mixer(residual, attn, inject);
-                ffn(y, residual, scatter);
+                ffn(y, residual, scatter, tiered_mode ? &pass : nullptr);
             } else {
                 u32 x = norm(initial, weight("attn_norm.weight"), embd, 1, embd, 0);
                 u32 attn = is_full_attn(layer) ? qsa(x) : gdn(x);
                 u32 residual = element(20, embd, initial, attn);
                 u32 y = norm(residual, weight("post_attention_norm.weight"), embd, 1, embd, 0);
-                ffn(y, residual, 0);
+                ffn(y, residual, 0, tiered_mode ? &pass : nullptr);
             }
-            require(cursor <= kv_mirror, "Decode scratch overlaps KV mirror");
+            require(cursor - initial <= prefill_stride, "Decode layer exceeds token stride");
         }
         cursor = scratch;
-        std::tie(logits_at, decode_winner) = head(initial);
-        require(cursor <= kv_mirror, "Decode scratch overlaps KV mirror");
-        decode_cmd = finish(true);
+        packed_input = 0;
+        verify_stamp(4 * layers);
+        std::tie(logits_at, pass.win_at) = head(initial);
+        verify_stamp(4 * layers + 1);
+        require(cursor - initial <= prefill_stride, "Decode head exceeds token stride");
+        pass.tail = finish(true);
+        batch = 1;
+        verifying = false;
     }
 
     Pass record_prefill(u32 count, bool select, bool last) {
@@ -1734,7 +1913,7 @@ struct VkEngine::Impl : Compute {
             counters.lru_misses += misses;
         }
         if (output) {
-            const u32 at = prefill ? winner_at : decode_winner;
+            const u32 at = prefill ? winner_at : single.win_at;
             winner = std::bit_cast<u32>(data[at + 1]);
             if (std::bit_cast<u32>(data[at + 2]) || winner >= vocab)
                 throw std::runtime_error("Non-finite logits");
@@ -1743,6 +1922,7 @@ struct VkEngine::Impl : Compute {
     }
 
     void validate(std::span<const u32> ids, u32 start) const {
+        if (pending_rows) throw std::logic_error("Uncommitted verification");
         if (ids.empty() || ids.size() > limit || start != tokens.size() || start > ids.size() ||
             !std::equal(tokens.begin(), tokens.end(), ids.begin()) ||
             std::any_of(ids.begin() + start, ids.end(), [&](u32 id) { return id >= vocab; }))
@@ -1767,10 +1947,295 @@ struct VkEngine::Impl : Compute {
         vkFreeCommandBuffers(device, pool, 1, &copy);
     }
 
+    void submit_uploads(std::span<const ZeroD2HTierPlanner::PrePromoteL1> jobs, u32 s, bool last) {
+        VkCommandBuffer copy = last ? tier_pf_copy_cmd : tier_pf_gtt_cmd;
+        VK_CHECK(vkResetCommandBuffer(copy, 0));
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(copy, &bi));
+        u32 next_stage = 0;
+        for (const auto &job : jobs) {
+            VkBuffer src_buf = tier_pf_stage_buf.handle;
+            uint64_t src_off;
+            if (job.src == ZeroD2HTierPlanner::H2DSrc::L2Gtt)
+                std::tie(src_buf, src_off) = l2_gtt_loc(job.src_slot);
+            else
+                src_off = uint64_t(next_stage++) * tier_slot_stride;
+            VkBufferCopy reg{src_off, uint64_t(job.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
+            vkCmdCopyBuffer(copy, src_buf, cache[job.l1_slot & 7u].handle, 1, &reg);
+        }
+        VK_CHECK(vkEndCommandBuffer(copy));
+        VkSubmitInfo pf_si{};
+        pf_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        pf_si.commandBufferCount = 1;
+        pf_si.pCommandBuffers = &copy;
+        // The last signal and fence cover both submissions on this queue.
+        pf_si.signalSemaphoreCount = last;
+        pf_si.pSignalSemaphores = &tier_pf_sem[s];
+        VK_CHECK(vkQueueSubmit(transfer, 1, &pf_si, last ? tier_pf_fence : VK_NULL_HANDLE));
+    }
+
+    void submit_prefetch(u32 s, TierStats &stats, bool scalar) {
+        tier_copy_jobs.clear();
+        for (const auto &job : uploads) {
+            if (job.src != ZeroD2HTierPlanner::H2DSrc::L2Ram) continue;
+            tier_copy_jobs.push_back({tier_pf_stage_ptr + tier_copy_jobs.size() * tier_slot_stride,
+                                      l2_ram_buf + size_t(job.src_slot) * tier_slot_stride, tier_slot_stride});
+        }
+        // Verification orders GTT first. Start that DMA while the CPU stages RAM.
+        auto jobs = std::span(uploads);
+        const auto direct = jobs.size() - tier_copy_jobs.size();
+        if (!scalar && direct && !tier_copy_jobs.empty()) {
+            submit_uploads(jobs.first(direct), s, false);
+            jobs = jobs.subspan(direct);
+        }
+        copy_pool.copy_many(tier_copy_jobs);
+        submit_uploads(jobs, s, true);
+        tier_l1_prefetches += uploads.size();
+        stats.ram_uploads += tier_copy_jobs.size();
+    }
+
+    // Same indirect layout as group.comp. Keep the token and original rank in every route.
+    void write_expert_jobs(const ExpertRoutes &routes, std::span<const uint8_t> ids, u32 grid) {
+        const u32 jobs = routes.keys.size(), headers = group_at + 9 + 512;
+        put(group_at + 3, grid & 0xffffu);
+        put(group_at + 4, jobs);
+        put(group_at + 5, 1);
+        put(group_at + 6, grid >> 16);
+        put(group_at + 7, jobs);
+        put(group_at + 8, 1);
+        std::array<u32, 256> next;
+        u32 list = headers + 3 * 256;
+        for (u32 j = 0; j < jobs; ++j) {
+            u32 id = routes.keys[j] % 256;
+            next[id] = list;
+            put(headers + 3 * j, tier_slot_address(tier_plan.l1_slots[j]));
+            put(headers + 3 * j + 1, list);
+            put(headers + 3 * j + 2, routes.count[id]);
+            list += routes.count[id];
+        }
+        for (u32 i = 0; i < ids.size(); ++i) put(next[ids[i]]++, i);
+    }
+
+    // Decode is the single-row case. Predictions live in scratch reused by the next pre pass.
+    void verify_tiered(const DecodePass &pass, u32 rows) {
+        const bool scalar = rows == 1;
+        TierStats &stats = scalar ? dec : ver;
+        pred1.clear();
+        for (auto &p : pred2) p.clear();
+        route_ids.resize(rows * 8);
+        auto &ids = route_ids;
+        auto read_ids = [&](u32 at, u32 token) {
+            std::array<u32, 8> top;
+            std::memcpy(top.data(), data + at + token * prefill_stride, sizeof(top));
+            return top;
+        };
+        auto finish_reads = [&](u32 s) {
+            if (pending[s].empty()) return;
+            auto start = Clock::now();
+            uring_pf[s].wait_batch(pending[s].size());
+            stats.pf_nvme_wait_ms += elapsed(start);
+            for (auto slot : pending[s]) tier_planner.ram_busy[slot] = 0;
+            pending[s].clear();
+        };
+        bool wait_dma = false;
+        auto gpu_start = Clock::now();
+        submit(pass.pre.front());
+        stats.gpu_ms += elapsed(gpu_start);
+        for (u32 l = 0; l < layers; ++l) {
+            const u32 s = l & 1u;
+            demand.clear();
+            for (u32 t = 0; t < rows; ++t) {
+                auto top = read_ids(pass.ids_at[l], t);
+                for (u32 r = 0; r < 8; ++r) {
+                    require(top[r] < 256, "Invalid expert route");
+                    ids[8 * t + r] = uint8_t(top[r]);
+                    demand.add(l, top[r], r);
+                }
+            }
+            if (scalar) {
+                std::array<uint8_t, 8> eids;
+                std::copy_n(ids.begin(), 8, eids.begin());
+                route_prefetcher.record_token_layer(tokens.back(), tokens.size() - 1, l, eids);
+                if (route_dump.is_open()) {
+                    route_dump << "0," << route_step << "," << l;
+                    for (auto id : ids) route_dump << "," << u32(id);
+                    route_dump << "\n";
+                }
+            }
+
+            // Measure recall on the unique demand set before applying either transfer budget.
+            auto predict = [&](ExpertRoutes &pred, u32 at, u32 target, uint64_t &hits, uint64_t &total) {
+                if (!pred.keys.empty()) {
+                    total += demand.keys.size();
+                    for (u32 key : demand.keys) hits += pred.count[key % 256] != 0;
+                }
+                pred.clear();
+                if (!at) return;
+                for (u32 t = 0; t < rows; ++t) {
+                    auto top = read_ids(at, t);
+                    for (u32 r = 0; r < 8; ++r)
+                        if (top[r] < 256) pred.add(target, top[r], r);
+                }
+            };
+            predict(pred1, pass.pred_ids_at[l], l + 1, stats.pred_hits, stats.pred_total);
+            predict(pred2[s], pass.pred2_ids_at[l], l + 2, stats.pred2_hits, stats.pred2_total);
+
+            finish_reads(s);
+            auto plan_start = scalar ? Clock::time_point{} : Clock::now();
+            tier_planner.resolve_into(demand.keys, tier_plan);
+            bool copy = execute_tier_plan(tier_plan, &stats);
+            if (!scalar) stats.plan_ms += elapsed(plan_start);
+            if (scalar) {
+                for (u32 r = 0; r < 8; ++r)
+                    put(pass.ids_at[l] + 16 + r, tier_slot_address(tier_plan.l1_slots[r]));
+            } else write_expert_jobs(demand, ids, pass.grid[l]);
+
+            VkCommandBuffer cmds[]{tier_copy_cmd, pass.post[l], l + 1 < layers ? pass.pre[l + 1] : pass.tail};
+            VkPipelineStageFlags stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            VkSubmitInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            info.waitSemaphoreCount = wait_dma;
+            // The previous wait must retire before its binary semaphore is signaled again.
+            info.pWaitSemaphores = &tier_pf_sem[s ^ 1u];
+            info.pWaitDstStageMask = &stages;
+            info.commandBufferCount = 2 + copy;
+            info.pCommandBuffers = cmds + !copy;
+            gpu_start = Clock::now();
+            VK_CHECK(vkQueueSubmit(compute, 1, &info, completed));
+
+            uploads.clear();
+            if (tier_prefetch_enabled) {
+                if (!scalar) pred1.prioritize();
+                // Last layer's L+2 reads now target L+1. Promote completed
+                // batches immediately, leaving slow reads pinned until demand.
+                u32 prev = s ^ 1u;
+                if (!scalar && !pending[prev].empty() && uring_pf[prev].batch_ready(pending[prev].size()))
+                    finish_reads(prev);
+                tier_planner.plan_uploads(pred1.keys, scalar, uploads);
+                if (l2_ram_buf && uring_pf[s].is_async()) {
+                    auto &future = pred2[s];
+                    if (!scalar) future.prioritize();
+                    auto &reads = tier_nvme_reqs;
+                    reads.clear();
+                    for (auto key : future.keys) {
+                        u32 id = key % 256;
+                        auto loc = tier_planner.admit_prefetch(key);
+                        if (loc.tier != ZeroD2HTierPlanner::Tier::L2Ram) continue;
+                        pending[s].push_back(loc.slot);
+                        reads.push_back({l + 2, uint64_t(id) * strides[l + 2], strides[l + 2],
+                                         l2_ram_buf + size_t(loc.slot) * tier_slot_stride});
+                        if (reads.size() == (scalar ? 4u : pf_nvme_slots)) break;
+                    }
+                    if (!reads.empty()) tier_prefetches += uring_pf[s].submit_batch(reads);
+                }
+                if (!uploads.empty()) submit_prefetch(s, stats, scalar);
+            }
+
+            VK_CHECK(vkWaitForFences(device, 1, &completed, VK_TRUE, UINT64_MAX));
+            VK_CHECK(vkResetFences(device, 1, &completed));
+            wait_dma = !uploads.empty();
+            if (wait_dma) {
+                auto start = Clock::now();
+                VK_CHECK(vkWaitForFences(device, 1, &tier_pf_fence, VK_TRUE, UINT64_MAX));
+                VK_CHECK(vkResetFences(device, 1, &tier_pf_fence));
+                stats.pf_dma_wait_ms += elapsed(start);
+            }
+            double dt = elapsed(gpu_start);
+            stats.gpu_ms += dt;
+            if (scalar) {
+                ++(copy ? dec_miss_layers : dec_hit_layers);
+                (copy ? dec_miss_gpu_ms : dec_hit_gpu_ms) += dt;
+            }
+        }
+    }
+
+    std::span<const float> verify_draft(std::span<const u32> ids, u32 drafted) {
+        auto start = Clock::now();
+        if (!drafted || drafted >= spec_rows || ids.size() != tokens.size() + drafted + 1)
+            throw std::invalid_argument("Invalid draft size");
+        const u32 first = tokens.size(), rows = drafted + 1;
+        validate(ids, first);
+        check_reserve();
+        switch_cache(false);
+        if (!mirror_valid) {
+            mirror_history();
+            mirror_valid = true;
+        }
+        // Only explicitly configured drafts larger than the register tile are cold.
+        auto &pass = rows <= verify_tile ? verify_passes.at(rows) : verify_passes[rows];
+        if (rows > verify_tile && !pass.tail) {
+            auto record_start = Clock::now();
+            record_decode(pass, rows);
+            pass.record_ms = elapsed(record_start);
+            check_reserve();
+        }
+        tokens.insert(tokens.end(), ids.begin() + first, ids.end());
+        inputs.gather(heads, tokens, first, tokens.size(), 0);
+        const auto *src = inputs.staging[0].data();
+        if (has_ple) {
+            std::memcpy(dense + dense_size, src, rows * 2176);
+            src += rows * 2176;
+        }
+        std::memcpy(dense + dense_size + (has_ple ? width * 2176 : 0), src, rows * embd * 2);
+        put(counts + layers, 0);
+        for (u32 t = 0; t < rows; ++t) put(position + t, first + t + 1);
+        const double before = ver.gpu_ms;
+        if (tiered_mode)
+            verify_tiered(pass, rows);
+        else {
+            submit(pass.tail);
+            account(true, false);
+        }
+        if (std::bit_cast<u32>(data[counts + layers])) throw std::runtime_error("Non-finite activation");
+        for (u32 t = 0; t < rows; ++t) {
+            u32 at = pass.win_at + t * prefill_stride;
+            if (std::bit_cast<u32>(data[at + 2]) || std::bit_cast<u32>(data[at + 1]) >= vocab)
+                throw std::runtime_error("Non-finite verification logits");
+        }
+        pending_rows = rows;
+        have_logits = false;
+        ++counters.spec_steps;
+        counters.spec_drafted += drafted;
+        const double dt = elapsed(start);
+        ++pass.calls;
+        pass.wall_ms += dt;
+        // Submission through fence completion includes overlapped prefetch. Wait counters are subsets.
+        if (tiered_mode) ver.cpu_ms += dt - (ver.gpu_ms - before);
+        if (verify_queries) collect_verify_times(pass);
+        counters.decode_ms += dt;
+        return {logits, size_t(rows) * vocab};
+    }
+
+    void commit_verified(u32 accepted) {
+        auto start = Clock::now();
+        if (accepted >= pending_rows) throw std::invalid_argument("Invalid verification commit");
+        const u32 keep = accepted + 1;
+        winner = std::bit_cast<u32>(data[verify_passes.at(pending_rows).win_at + accepted * prefill_stride + 1]);
+        if (keep < pending_rows) {
+            auto &rollback = keep < verify_tile ? rollback_passes.at(keep) : rollback_passes[keep];
+            if (!rollback) rollback = record_rollback(keep);
+            submit(rollback);
+            ver_rollback_ms += elapsed(start);
+        }
+        // KV and pooled keys are position-addressed. The raw ring holds at
+        // least a whole batch plus the preceding unfinished four-key group.
+        tokens.resize(tokens.size() - pending_rows + keep);
+        put(position, tokens.size());
+        pending_rows = 0;
+        logits_row = accepted;
+        have_logits = true;
+        counters.spec_accepted += accepted;
+        counters.decode_tokens += keep;
+        counters.decode_ms += elapsed(start);
+    }
+
     std::span<const float> decode(std::span<const u32> ids) {
         auto start = Clock::now();
         if (ids.size() != tokens.size() + 1) throw std::invalid_argument("Decode requires one new token");
         validate(ids, tokens.size());
+        logits_row = 0;
         check_reserve();
         switch_cache(true);
         if (!mirror_valid) {
@@ -1797,236 +2262,28 @@ struct VkEngine::Impl : Compute {
                 std::memcpy(dense + dense_size + 136 * h, inputs.lookup->data + offsets[h], 136);
         }
         if (tiered_mode) {
-            submit(tier_pre[0]);
-            std::vector<u32> keys(8);
-            std::vector<IoUringBankReader::ReadReq> pf_reqs;
-            std::vector<ZeroD2HTierPlanner::PrePromoteL1> pf_l1;
-            std::array<uint8_t, 8> prev_pred{};
-            std::array<std::array<uint8_t, 8>, 2> prev_pred2{};
-            std::array<bool, 2> has_prev_pred2{false, false};
-            std::array<uint32_t, 2> pf_nvme_pending{0, 0};
-            bool has_prev_pred = false;
-            bool pf_sem_pending = false;
-            const u32 cur_tok = tokens.back();
-            const u32 step_idx = u32(tokens.size() - 1);
-            for (u32 l = 0; l < layers; ++l) {
-                // Drain the L-2 -> L ping-pong NVMe prefetch batch right before layer L resolves!
-                // By now it has overlapped with 2 full layers (~0.85-1.0 ms) of GPU compute.
-                const u32 pf_slot = l & 1u;
-                if (pf_nvme_pending[pf_slot]) {
-                    auto t_pfn = Clock::now();
-                    uring_pf[pf_slot].wait_batch(pf_nvme_pending[pf_slot]);
-                    tier_pf_nvme_wait_ms += elapsed(t_pfn);
-                    pf_nvme_pending[pf_slot] = 0;
-                }
-                const u32 ids_off = tier_ids_at[l];
-                std::array<uint8_t, 8> eids{};
-                for (u32 r = 0; r < 8; ++r) {
-                    u32 eid = std::bit_cast<u32>(data[ids_off + r]);
-                    if (eid >= 256)
-                        throw std::runtime_error("Invalid expert routing at layer " + std::to_string(l) +
-                                                 " rank " + std::to_string(r) + " eid=" + std::to_string(eid) +
-                                                 " tok=" + std::to_string(tokens.size()));
-                    keys[r] = l * 256 + eid;
-                    eids[r] = uint8_t(eid);
-                }
-                if (has_prev_pred) {
-                    for (u32 r = 0; r < 8; ++r) {
-                        for (u32 p = 0; p < 8; ++p) {
-                            if (eids[r] == prev_pred[p]) {
-                                ++tier_pred_hits;
-                                break;
-                            }
-                        }
-                    }
-                    tier_pred_total += 8;
-                }
-                if (has_prev_pred2[pf_slot]) {
-                    for (u32 r = 0; r < 8; ++r) {
-                        for (u32 p = 0; p < 8; ++p) {
-                            if (eids[r] == prev_pred2[pf_slot][p]) {
-                                ++tier_pred2_hits;
-                                break;
-                            }
-                        }
-                    }
-                    tier_pred2_total += 8;
-                    has_prev_pred2[pf_slot] = false;
-                }
-                if (route_dump.is_open()) {
-                    route_dump << "0," << route_step << "," << l;
-                    for (u32 r = 0; r < 8; ++r) route_dump << "," << u32(eids[r]);
-                    route_dump << "\n";
-                }
-                auto t_cpu = Clock::now();
-                route_prefetcher.record_token_layer(cur_tok, step_idx, l, eids);
-                tier_planner.resolve_into(keys, tier_plan);
-                bool has_copy = execute_tier_plan(tier_plan, /*is_decode=*/true);
-                for (u32 r = 0; r < 8; ++r) put(ids_off + 16 + r, tier_slot_address(tier_plan.l1_slots[r]));
-                tier_cpu_ms += elapsed(t_cpu);
-                VkCommandBuffer batch_cmds[3];
-                u32 n_cmds = 0;
-                if (has_copy) batch_cmds[n_cmds++] = tier_copy_cmd;
-                batch_cmds[n_cmds++] = tier_post[l];
-                batch_cmds[n_cmds++] = (l + 1 < layers) ? tier_pre[l + 1] : tier_head;
-
-                auto t_gpu = Clock::now();
-                VkPipelineStageFlags pf_wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-                VkSubmitInfo sinfo{};
-                sinfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                if (pf_sem_pending) {
-                    sinfo.waitSemaphoreCount = 1;
-                    sinfo.pWaitSemaphores = &tier_pf_sem;
-                    sinfo.pWaitDstStageMask = &pf_wait_stage;
-                    pf_sem_pending = false;
-                }
-                sinfo.commandBufferCount = n_cmds;
-                sinfo.pCommandBuffers = batch_cmds;
-                VK_CHECK(vkQueueSubmit(compute, 1, &sinfo, completed));
-
-                // Dual-Horizon Residual-Guided Speculative Prefetch:
-                //   Horizon L+2 -> ping-pong async NVMe L3->L2-RAM (overlaps 2 full layers = ~0.9ms!)
-                //   Horizon L+1 -> async transfer-queue L2->L1 PCIe pre-DMA (overlaps 1 layer = ~0.4ms!)
-                bool pf_copy_submitted = false;
-                if (l + 2 < layers && tier_pred2_ids_at[l] != 0) {
-                    const u32 p2_off = tier_pred2_ids_at[l];
-                    pf_reqs.clear();
-                    for (u32 r = 0; r < 8; ++r) {
-                        u32 peid = std::bit_cast<u32>(data[p2_off + r]);
-                        if (peid < 256) {
-                            prev_pred2[pf_slot][r] = uint8_t(peid);
-                            has_prev_pred2[pf_slot] = true;
-                            if (tier_prefetch_enabled && l2_ram_buf && uring_pf[pf_slot].is_async() &&
-                                pf_reqs.size() < 4) {
-                                u32 hk = (l + 2) * 256 + peid;
-                                auto loc = tier_planner.admit_prefetch(hk);
-                                if (loc.tier == ExclusiveTierPlanner::Tier::L2Ram) {
-                                    // Pin slot against immediate eviction until layer l+2 consumes it.
-                                    pf_reqs.push_back({l + 2, uint64_t(peid) * strides[l + 2], strides[l + 2],
-                                                       l2_ram_buf + size_t(loc.slot) * tier_slot_stride});
-                                }
-                            }
-                        }
-                    }
-                    if (!pf_reqs.empty()) {
-                        pf_nvme_pending[pf_slot] = uring_pf[pf_slot].submit_batch(pf_reqs);
-                        tier_prefetches += pf_nvme_pending[pf_slot];
-                    }
-                }
-                has_prev_pred = false;
-                if (l + 1 < layers && tier_pred_ids_at[l] != 0) {
-                    const u32 pids_off = tier_pred_ids_at[l];
-                    pf_l1.clear();
-                    for (u32 r = 0; r < 8; ++r) {
-                        u32 peid = std::bit_cast<u32>(data[pids_off + r]);
-                        if (peid < 256) {
-                            prev_pred[r] = uint8_t(peid);
-                            has_prev_pred = true;
-                            if (!tier_prefetch_enabled) continue;
-                            u32 hk = (l + 1) * 256 + peid;
-                            // Skip pre-DMA from L2-RAM if layer l+1's NVMe prefetch (on slot (l+1)&1) is still in flight!
-                            if (pf_nvme_pending[(l + 1) & 1u] != 0 &&
-                                tier_planner.l2_loc[hk].tier == ZeroD2HTierPlanner::Tier::L2Ram)
-                                continue;
-                            ZeroD2HTierPlanner::PrePromoteL1 pp{};
-                            if (tier_planner.pre_promote_l1(hk, pp)) pf_l1.push_back(pp);
-                        }
-                    }
-                    if (!pf_l1.empty()) {
-                        tier_copy_jobs.clear();
-                        u32 stg_idx = 0;
-                        std::array<u32, 8> ram_stg_map{};
-                        for (size_t i = 0; i < pf_l1.size(); ++i) {
-                            if (pf_l1[i].src == ZeroD2HTierPlanner::H2DSrc::L2Ram) {
-                                ram_stg_map[i] = stg_idx;
-                                tier_copy_jobs.push_back({tier_pf_stage_ptr + size_t(stg_idx) * tier_slot_stride,
-                                                          l2_ram_buf + size_t(pf_l1[i].src_slot) * tier_slot_stride,
-                                                          tier_slot_stride});
-                                ++stg_idx;
-                            }
-                        }
-                        if (!tier_copy_jobs.empty()) copy_pool.copy_many(tier_copy_jobs);
-                        VK_CHECK(vkResetCommandBuffer(tier_pf_copy_cmd, 0));
-                        VkCommandBufferBeginInfo bi{};
-                        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                        VK_CHECK(vkBeginCommandBuffer(tier_pf_copy_cmd, &bi));
-                        for (size_t i = 0; i < pf_l1.size(); ++i) {
-                            VkBuffer src_buf = tier_pf_stage_buf.handle;
-                            uint64_t src_off = uint64_t(ram_stg_map[i]) * tier_slot_stride;
-                            if (pf_l1[i].src == ZeroD2HTierPlanner::H2DSrc::L2Gtt)
-                                std::tie(src_buf, src_off) = l2_gtt_loc(pf_l1[i].src_slot);
-                            VkBufferCopy reg{src_off, uint64_t(pf_l1[i].l1_slot / 8) * tier_slot_stride,
-                                             tier_slot_stride};
-                            vkCmdCopyBuffer(tier_pf_copy_cmd, src_buf, cache[pf_l1[i].l1_slot & 7u].handle, 1, &reg);
-                        }
-                        VK_CHECK(vkEndCommandBuffer(tier_pf_copy_cmd));
-                        VkSubmitInfo pf_si{};
-                        pf_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                        pf_si.commandBufferCount = 1;
-                        pf_si.pCommandBuffers = &tier_pf_copy_cmd;
-                        pf_si.signalSemaphoreCount = 1;
-                        pf_si.pSignalSemaphores = &tier_pf_sem;
-                        VK_CHECK(vkQueueSubmit(transfer, 1, &pf_si, tier_pf_fence));
-                        pf_copy_submitted = true;
-                        pf_sem_pending = true;
-                        tier_l1_prefetches += pf_l1.size();
-                    }
-                }
-                VK_CHECK(vkWaitForFences(device, 1, &completed, VK_TRUE, UINT64_MAX));
-                VK_CHECK(vkResetFences(device, 1, &completed));
-                if (pf_copy_submitted) {
-                    auto t_pfd = Clock::now();
-                    VK_CHECK(vkWaitForFences(device, 1, &tier_pf_fence, VK_TRUE, UINT64_MAX));
-                    VK_CHECK(vkResetFences(device, 1, &tier_pf_fence));
-                    tier_pf_dma_wait_ms += elapsed(t_pfd);
-                }
-                double gpu_dt = elapsed(t_gpu);
-                tier_gpu_ms += gpu_dt;
-                if (has_copy) {
-                    ++dec_miss_layers;
-                    dec_miss_gpu_ms += gpu_dt;
-                } else {
-                    ++dec_hit_layers;
-                    dec_hit_gpu_ms += gpu_dt;
-                }
-            }
-            for (u32 s = 0; s < 2; ++s) {
-                if (pf_nvme_pending[s]) {
-                    uring_pf[s].wait_batch(pf_nvme_pending[s]);
-                    pf_nvme_pending[s] = 0;
-                }
-            }
+            const double before = dec.gpu_ms;
+            verify_tiered(single, 1);
+            dec.cpu_ms += elapsed(start) - (dec.gpu_ms - before);
             if (route_dump.is_open()) ++route_step;
-            winner = std::bit_cast<u32>(data[decode_winner + 1]);
-            if (std::bit_cast<u32>(data[decode_winner + 2]) || winner >= vocab)
+            winner = std::bit_cast<u32>(data[single.win_at + 1]);
+            if (std::bit_cast<u32>(data[single.win_at + 2]) || winner >= vocab)
                 throw std::runtime_error("Non-finite logits");
             have_logits = true;
             ++counters.decode_tokens;
             counters.decode_ms += elapsed(start);
             return {logits, vocab};
         }
-        submit(decode_cmd);
+        submit(single.tail);
         account(false, true);
         ++counters.decode_tokens;
         counters.decode_ms += elapsed(start);
         return {logits, vocab};
     }
 
-    struct TieredPrefillPass {
-        std::vector<VkCommandBuffer> pre, post;
-        std::vector<u32> ids_at;
-        VkCommandBuffer tail = VK_NULL_HANDLE; // last-layer kv_only or head
-        u32 win_at = 0;
-        bool has_last_ffn = false;
-    };
-
-    TieredPrefillPass record_tiered_prefill(u32 count, bool select, bool last) {
-        TieredPrefillPass tp;
-        tp.pre.assign(layers, VK_NULL_HANDLE);
-        tp.post.assign(layers, VK_NULL_HANDLE);
-        tp.ids_at.assign(layers, 0);
-        tp.has_last_ffn = last;
+    DecodePass record_tiered_prefill(u32 count, bool select, bool last) {
+        DecodePass tp;
+        tp.init_tiered(layers);
         prompt = true;
         batch = count;
         sparse = select;
@@ -2053,7 +2310,7 @@ struct VkEngine::Impl : Compute {
                     batch = 1;
                 }
                 auto [y, scatter] = mixer(residual, attn, inject);
-                ffn(y, residual, scatter, &tp.pre[layer], &tp.post[layer], &tp.ids_at[layer]);
+                ffn(y, residual, scatter, &tp);
             } else {
                 u32 x = norm(initial, weight("attn_norm.weight"), embd, 1, embd, 0);
                 if (layer == layers - 1 && !last) {
@@ -2072,7 +2329,7 @@ struct VkEngine::Impl : Compute {
                 }
                 u32 residual = element(20, embd, res_in, attn);
                 u32 y = norm(residual, weight("post_attention_norm.weight"), embd, 1, embd, 0);
-                ffn(y, residual, 0, &tp.pre[layer], &tp.post[layer], &tp.ids_at[layer]);
+                ffn(y, residual, 0, &tp);
             }
             require(cursor - initial <= prefill_stride, "Layer exceeds prefill stride");
         }
@@ -2091,11 +2348,10 @@ struct VkEngine::Impl : Compute {
         tokens.assign(ids.begin(), ids.end());
         prompt_depth = (total + 7) & ~7u;
         const u32 embd_bytes = embd * 2;
-        std::array<std::vector<u32>, 256> buckets;
-        std::vector<u32> unique_keys;
-        unique_keys.reserve(256);
+        ExpertRoutes routes;
+        std::vector<uint8_t> route_ids;
 
-        const u32 step_chunk = width;
+        const u32 step_chunk = chunk;
         for (u32 first = prefix; first < total;) {
             u32 end = std::min(first + step_chunk, total);
             u32 count = end - first;
@@ -2118,8 +2374,8 @@ struct VkEngine::Impl : Compute {
                 if (!tp.pre[l]) break;
                 const u32 n_tok = (l == layers - 1) ? 1u : count;
                 const u32 base_ids = tp.ids_at[l];
-                for (auto &b : buckets) b.clear();
-                unique_keys.clear();
+                routes.clear();
+                route_ids.resize(8 * n_tok);
                 for (u32 t = 0; t < n_tok; ++t) {
                     u32 tok_off = base_ids + t * prefill_stride;
                     for (u32 r = 0; r < 8; ++r) {
@@ -2128,7 +2384,8 @@ struct VkEngine::Impl : Compute {
                             throw std::runtime_error("Invalid expert routing in prefill at layer " +
                                                      std::to_string(l) + " tok " + std::to_string(t) + " rank " +
                                                      std::to_string(r) + " eid=" + std::to_string(eid));
-                        buckets[eid].push_back(t * 8 + r);
+                        routes.add(l, eid, r);
+                        route_ids[t * 8 + r] = uint8_t(eid);
                     }
                     if (route_dump.is_open() && l < layers - 1) {
                         route_dump << "0," << (route_step + t) << "," << l;
@@ -2137,33 +2394,10 @@ struct VkEngine::Impl : Compute {
                         route_dump << "\n";
                     }
                 }
-                for (u32 e = 0; e < 256; ++e)
-                    if (!buckets[e].empty()) unique_keys.push_back(l * 256 + e);
-                tier_planner.resolve_into(unique_keys, tier_plan);
-                bool has_copy = execute_tier_plan(tier_plan, /*is_decode=*/false);
-                // Populate indirect dispatch commands, job headers, and route list in group_at.
-                const u32 jobs = u32(unique_keys.size());
-                const u32 fills = group_at + 9;
-                const u32 headers = fills + 512;
-                const u32 list = headers + 3 * 256;
-                put(group_at + 0, 0);
-                put(group_at + 1, 0);
-                put(group_at + 2, 1);
-                put(group_at + 3, ffn_exp / 32);
-                put(group_at + 4, jobs);
-                put(group_at + 5, 1);
-                put(group_at + 6, embd / 128);
-                put(group_at + 7, jobs);
-                put(group_at + 8, 1);
-                u32 list_cur = 0;
-                for (u32 j = 0; j < jobs; ++j) {
-                    u32 eid = unique_keys[j] % 256;
-                    u32 h = headers + 3 * j;
-                    put(h + 0, tier_slot_address(tier_plan.l1_slots[j]));
-                    put(h + 1, list + list_cur);
-                    put(h + 2, u32(buckets[eid].size()));
-                    for (u32 route_idx : buckets[eid]) put(list + list_cur++, route_idx);
-                }
+                std::sort(routes.keys.begin(), routes.keys.end());
+                tier_planner.resolve_into(routes.keys, tier_plan);
+                bool has_copy = execute_tier_plan(tier_plan);
+                write_expert_jobs(routes, route_ids, tp.grid[l]);
                 VkCommandBuffer batch_cmds[3];
                 u32 n_cmds = 0;
                 if (has_copy) batch_cmds[n_cmds++] = tier_copy_cmd;
@@ -2201,8 +2435,9 @@ struct VkEngine::Impl : Compute {
         counters.cached_prefix_tokens = prefix;
         if (ids.size() == prefix) {
             if (!have_logits) throw std::invalid_argument("Restored prefix requires a suffix");
-            return {logits, vocab};
+            return {logits + size_t(logits_row) * vocab, vocab};
         }
+        logits_row = 0;
         if (tiered_mode) return prefill_tiered(ids, prefix, start);
         switch_cache(false);
         mirror_valid = false;
@@ -2219,7 +2454,7 @@ struct VkEngine::Impl : Compute {
         };
         // Keep selection and expanded-KV dispatches proportional to the prompt.
         prompt_depth = (total + 7) & ~7u;
-        const u32 step_chunk = width;
+        const u32 step_chunk = chunk;
         for (u32 first = prefix; first < total;) {
             u32 end = std::min(first + step_chunk, total);
             if (plan.size() < 2) queue_read(plan.size(), first, end);
@@ -2262,6 +2497,7 @@ struct VkEngine::Impl : Compute {
     }
 
     void reset() {
+        pending_rows = 0;
         tokens.clear();
         mirror_valid = false;
         have_logits = false;
@@ -2289,6 +2525,7 @@ struct VkEngine::Impl : Compute {
     }
 
     StateSnapshot snapshot() {
+        if (pending_rows) throw std::logic_error("Uncommitted verification");
         StateSnapshot snap{u32(tokens.size()), tokens, {}};
         auto ranges = state_ranges(snap.pos);
         const size_t bytes = ranges.empty() ? 0 : ranges.back().dstOffset + ranges.back().size;
@@ -2334,6 +2571,7 @@ struct VkEngine::Impl : Compute {
         for (auto r : ranges) std::memcpy(data + r.srcOffset / 4, snap.state.data() + r.dstOffset, r.size);
         history_copy.get();
         tokens = snap.token_history;
+        pending_rows = 0;
         mirror_valid = false;
         have_logits = false;
         counters.cached_prefix_tokens = snap.pos;
@@ -2349,8 +2587,8 @@ VkEngine::VkEngine(const ModelManifest &m, const EngineConfig &cfg) {
         param_u32(m.arch_params, "expert_used_count", 8) != 8)
         throw std::invalid_argument("Unsupported model dimensions");
     if (!cfg.max_context || cfg.max_context > std::min(m.context_length, 262144u) || !cfg.prefill_chunk ||
-        cfg.prefill_chunk > 1024)
-        throw std::invalid_argument("Invalid context length or prefill chunk");
+        cfg.prefill_chunk > 1024 || cfg.spec_max_k >= 1024)
+        throw std::invalid_argument("Invalid context length, prefill chunk or draft size");
     impl_ = std::make_unique<Impl>(m, cfg);
     impl_->init(cfg.model_dir);
 }
@@ -2358,7 +2596,12 @@ VkEngine::VkEngine(const ModelManifest &m, const EngineConfig &cfg) {
 VkEngine::~VkEngine() = default;
 const ModelManifest &VkEngine::manifest() const { return impl_->model; }
 u32 VkEngine::max_context() const { return impl_->limit; }
-u32 VkEngine::current_pos() const { return impl_->tokens.size(); }
+u32 VkEngine::current_pos() const { return impl_->tokens.size() - impl_->pending_rows; }
+bool VkEngine::supports_spec_verify() const { return impl_->spec_rows > 1; }
+std::span<const float> VkEngine::verify_draft(std::span<const u32> ids, u32 count) {
+    return impl_->verify_draft(ids, count);
+}
+void VkEngine::commit_verified(u32 accepted) { impl_->commit_verified(accepted); }
 std::span<const float> VkEngine::prefill(std::span<const u32> ids, u32 start) {
     return impl_->prefill(ids, start);
 }
