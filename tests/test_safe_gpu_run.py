@@ -1,6 +1,7 @@
 """Exercise the guard with temporary sensor files and CPU-only children."""
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -182,8 +183,15 @@ class Guard(unittest.TestCase):
         child = ("import os, signal, subprocess, time; "
                  "subprocess.Popen(['sleep', '7']); "
                  "os.kill(os.getppid(), signal.SIGHUP); time.sleep(7)")
-        # Either survivor would hold the output pipe beyond invoke's timeout.
-        result = self.invoke(sys.executable, "-c", child)
+        # Either survivor would hold the output pipe beyond timeout; reset SIGHUP
+        # in case the test runner inherited SIG_IGN (POSIX shells cannot trap ignored signals).
+        result = subprocess.run([self.guard, "--timeout", "2", "--max-junction", "95",
+                                 "--cooldown", "0", "--", sys.executable, "-c", child],
+                                cwd=self.guard.parent,
+                                env=dict(os.environ, SAFE_GPU_RUN_MARGIN_C="0",
+                                         SAFE_GPU_RUN_PROFILE="", SAFE_GPU_RUN_COMPUTE=""),
+                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+                                capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 129, result.stderr)
 
     def test_abort(self):
