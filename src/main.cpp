@@ -43,7 +43,7 @@ Options parse(int argc, char **argv) {
     bool serving = std::string_view(argv[1]) == "serve";
     o.config.model_dir = argv[2];
     auto &s = o.sampling;
-    s.temperature = 0.6f;
+    s.temperature = 1.0f;
     s.top_p = 0.95f;
     s.top_k = 20;
     s.seed = std::random_device{}();
@@ -78,6 +78,14 @@ Options parse(int argc, char **argv) {
                 o.server.port = number<uint16_t>(next());
             else if (arg == "--prefix-cache-mb")
                 o.prefix_cache_mb = number<uint32_t>(next());
+            else if (arg == "--temp")
+                o.server.default_temperature = number<float>(next());
+            else if (arg == "--presence-penalty")
+                o.server.default_presence_penalty = number<float>(next());
+            else if (arg == "--frequency-penalty")
+                o.server.default_frequency_penalty = number<float>(next());
+            else if (arg == "--no-think-loop-breaker")
+                o.server.think_loop_breaker = false;
             else
                 throw std::invalid_argument("Unknown serve option " + arg);
         } else if (arg == "-p" || arg == "--prompt")
@@ -98,6 +106,12 @@ Options parse(int argc, char **argv) {
             s.min_p = number<float>(next());
         else if (arg == "--repeat-penalty")
             s.repeat_penalty = number<float>(next());
+        else if (arg == "--presence-penalty")
+            s.presence_penalty = number<float>(next());
+        else if (arg == "--frequency-penalty")
+            s.frequency_penalty = number<float>(next());
+        else if (arg == "--repeat-last-n")
+            s.repeat_last_n = number<uint32_t>(next());
         else if (arg == "--seed")
             s.seed = number<uint64_t>(next());
         else if (arg == "--raw")
@@ -121,12 +135,17 @@ Options parse(int argc, char **argv) {
     if (!chunk && !o.config.stable_prefill) o.config.prefill_chunk = 256;
     o.chat.effort();
     if (serving) {
+        if (o.server.default_temperature < 0 || o.server.default_presence_penalty < -2 ||
+            o.server.default_presence_penalty > 2 || o.server.default_frequency_penalty < -2 ||
+            o.server.default_frequency_penalty > 2)
+            throw std::invalid_argument("Invalid default sampling parameters");
         o.server.default_reasoning_effort = o.chat.reasoning_effort.value_or("high");
         o.server.default_enable_thinking = o.chat.enable_thinking;
         return o;
     }
     if (s.temperature < 0 || s.min_p < 0 || s.min_p > 1 || s.top_p < 0 || s.top_p > 1 ||
-        s.repeat_penalty <= 0)
+        s.repeat_penalty <= 0 || s.presence_penalty < -2 || s.presence_penalty > 2 ||
+        s.frequency_penalty < -2 || s.frequency_penalty > 2)
         throw std::invalid_argument("Invalid sampling parameters");
     if (o.parity.empty() && (steps || !o.compare.empty() || !o.prefill_reference.empty()))
         throw std::invalid_argument("Parity options require --parity-tokens");

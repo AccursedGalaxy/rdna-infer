@@ -453,6 +453,17 @@ void test_sampler() {
     p.repeat_last_n = 2;
     p.repeat_penalty = 1.2f;
     CHECK(p.sample(logits, Ids{0, 0}, rng) == 0);
+    p.repeat_penalty = 1;
+    p.repeat_last_n = 4;
+    p.presence_penalty = 1.5f;
+    CHECK(p.sample(logits, Ids{0}, rng) == 1);
+    p.presence_penalty = 0;
+    p.frequency_penalty = 0.6f;
+    CHECK(p.sample(logits, Ids{0}, rng) == 0);
+    CHECK(p.sample(logits, Ids{0, 0}, rng) == 1);
+    p.repeat_last_n = 0;
+    CHECK(p.sample(logits, Ids{0, 0, 0}, rng) == 0);
+    p.frequency_penalty = 0;
     p.repeat_penalty = 0;
     rejects([&] { p.sample(logits, {}, rng); });
 }
@@ -868,10 +879,14 @@ void test_server_limits(const Tokenizer &t) {
         CHECK(service.chat(base + R"(,"response_prefix":"[","enable_thinking":true})", 400).find("error"));
         CHECK(service.chat(base + R"(,"response_prefix":"[","tools":[{"name":"f"}]})", 400).find("error"));
         auto thinking = service.chat(base + R"(,"enable_thinking":true,"reasoning_effort":"low",
-            "max_tokens":2,"top_k":1,"top_p":0.9,"min_p":0.1,"repetition_penalty":1.1})");
+            "max_tokens":2,"top_k":1,"top_p":0.9,"min_p":0.1,"repetition_penalty":1.1,
+            "presence_penalty":0.5,"frequency_penalty":0.2,"repeat_last_n":32})");
         CHECK(choice(thinking).at("message").at("reasoning_content") == "ok");
         CHECK(choice(thinking).at("message").at("content") == "");
         CHECK(service.chat(base + R"(,"repeat_penalty":0})", 400).find("error"));
+        CHECK(service.chat(base + R"(,"presence_penalty":2.5})", 400).find("error"));
+        CHECK(service.chat(base + R"(,"frequency_penalty":-2.5})", 400).find("error"));
+        CHECK(service.chat(base + R"(,"repeat_last_n":-1})", 400).find("error"));
         CHECK(service.chat("{", 400).find("error"));
         CHECK(service.chat(base + R"(,"temperature":-1})", 400).find("error"));
         CHECK(service.chat(base + R"(,"stream":"yes"})", 400).find("error"));
@@ -895,6 +910,35 @@ void test_server_limits(const Tokenizer &t) {
         auto reply = service.chat(base + R"(,"max_tokens":9999999999})");
         CHECK(choice(reply).at("finish_reason") == "length" && reply.at("usage").at("total_tokens") == e.context);
         CHECK(service.chat(R"({"messages":[{"role":"user","content":"testxx"}],"enable_thinking":false})", 400).find("error"));
+    }
+    // Verify think_loop_breaker forces </think> on sustained repetition and ignores varied reasoning.
+    e.reset();
+    std::string loop_body;
+    for (int i = 0; i < 20; ++i) loop_body += "ok ok go! ";
+    script(e, t, loop_body + "DONE");
+    ServerConfig loop_cfg;
+    loop_cfg.port = 0;
+    loop_cfg.think_loop_window = 32;
+    loop_cfg.think_loop_gram = 6;
+    loop_cfg.think_loop_stride = 8;
+    {
+        Loopback service(e, t, loop_cfg);
+        auto reply = service.chat(R"({"messages":[{"role":"user","content":"go"}],"temperature":0,"max_tokens":80})");
+        auto &msg = choice(reply).at("message");
+        CHECK(!msg.at("reasoning_content").get<std::string>().empty());
+        CHECK(!msg.at("content").get<std::string>().empty());
+    }
+    e.reset();
+    std::string varied;
+    for (int i = 0; i < 60; ++i) varied.push_back(char('a' + (i % 26)));
+    varied += "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    script(e, t, varied);
+    {
+        Loopback service(e, t, loop_cfg);
+        auto reply = service.chat(R"({"messages":[{"role":"user","content":"go"}],"temperature":0,"max_tokens":80})");
+        auto &msg = choice(reply).at("message");
+        CHECK(msg.at("content").get<std::string>().empty());
+        CHECK(msg.at("reasoning_content").get<std::string>().size() >= 60);
     }
 }
 

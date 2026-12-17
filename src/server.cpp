@@ -16,6 +16,7 @@
 #include <iostream>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 
 namespace rdna {
 namespace {
@@ -298,16 +299,23 @@ Completion parse_completion(std::string_view body, const ServerConfig &config, c
             return float(n);
         };
         auto &s = r.sampling;
-        s.temperature = number("temperature", 0.6f);
+        s.temperature = number("temperature", config.default_temperature);
         s.top_p = number("top_p", 0.95f);
         s.min_p = number("min_p", 0);
         s.repeat_penalty = number(field(v, "repeat_penalty") ? "repeat_penalty" : "repetition_penalty", 1);
+        s.presence_penalty = number("presence_penalty", config.default_presence_penalty);
+        s.frequency_penalty = number("frequency_penalty", config.default_frequency_penalty);
         auto k = field(v, "top_k");
         auto top_k = k ? k->get<int64_t>() : 20;
+        auto last_n = field(v, "repeat_last_n");
+        auto repeat_last_n = last_n ? last_n->get<int64_t>() : 64;
         if (s.temperature < 0 || s.min_p < 0 || s.min_p > 1 || s.top_p < 0 || s.top_p > 1 ||
-            s.repeat_penalty <= 0 || !std::in_range<uint32_t>(top_k))
+            s.repeat_penalty <= 0 || s.presence_penalty < -2 || s.presence_penalty > 2 ||
+            s.frequency_penalty < -2 || s.frequency_penalty > 2 || repeat_last_n < 0 ||
+            !std::in_range<uint32_t>(top_k))
             throw BadRequest{"Invalid sampling parameters"};
         s.top_k = uint32_t(top_k);
+        s.repeat_last_n = size_t(repeat_last_n);
         auto seed = field(v, "seed");
         s.seed = seed ? uint64_t(seed->get<int64_t>()) : std::random_device{}();
         if (auto stop = field(v, "stop")) {
@@ -474,6 +482,37 @@ public:
     }
 };
 
+class ThinkLoopDetector {
+    size_t window_, gram_, stride_, next_check_, streak_ = 0;
+
+    static uint64_t mix(uint64_t h, uint32_t id) {
+        h ^= uint64_t(id) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+
+public:
+    ThinkLoopDetector(size_t window, size_t gram, size_t stride)
+        : window_(window), gram_(gram), stride_(std::max<size_t>(1, stride)), next_check_(window) {}
+
+    bool check(std::span<const uint32_t> generated) {
+        if (window_ <= gram_ || generated.size() < next_check_) return false;
+        next_check_ += stride_;
+        auto span = generated.last(window_);
+        size_t total = window_ - gram_ + 1;
+        std::unordered_set<uint64_t> seen;
+        seen.reserve(total);
+        size_t dups = 0;
+        for (size_t i = 0; i < total; ++i) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (size_t j = 0; j < gram_; ++j) h = mix(h, span[i + j]);
+            if (!seen.insert(h).second) ++dups;
+        }
+        if (dups * 100 >= total * 45) return ++streak_ >= 2;
+        streak_ = 0;
+        return false;
+    }
+};
+
 void error_response(const Connection &conn, const char *status, const std::string &message) {
     auto type = status[0] == '5' ? "server_error" : "invalid_request_error";
     Value error = Object{{"error", Object{{"message", message}, {"type", type}}}};
@@ -616,19 +655,36 @@ void Server::handle(int fd) {
         auto before = engine_.stats();
         size_t cached = 0;
         const char *reason = "stop";
+        bool loop_broken = false;
         try {
             auto logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride);
             auto count = engine_.stats().prefill_tokens - before.prefill_tokens;
             cached = prompt - count;
             bool matched = false;
+            bool thinking = r.chat.effort() != "off";
+            auto close_think = thinking && config_.think_loop_breaker ? tokenizer_.encode("</think>", true) : Tokens{};
+            const std::optional<uint32_t> close_think_id =
+                close_think.size() == 1 ? std::optional<uint32_t>(close_think.front()) : std::nullopt;
+            ThinkLoopDetector loop_detector(config_.think_loop_window, config_.think_loop_gram,
+                                            config_.think_loop_stride);
             while (ids.size() - prompt < limit) {
                 if (r.stream) conn.check();
                 if (stopping_) throw Disconnected{};
                 // Commit supplied text through the normal decoder, stop handling and usage counters.
                 size_t step = ids.size() - prompt;
-                auto id = step < r.response_prefix.size() ? r.response_prefix[step]
-                          : r.sampling.temperature == 0   ? engine_.greedy_token()
-                                                          : r.sampling.sample(logits, ids, rng);
+                bool force_close =
+                    thinking && close_think_id && step >= r.response_prefix.size() &&
+                    loop_detector.check(std::span(ids).subspan(prompt));
+                auto id = force_close                       ? *close_think_id
+                          : step < r.response_prefix.size() ? r.response_prefix[step]
+                          : r.sampling.temperature == 0     ? engine_.greedy_token()
+                                                            : r.sampling.sample(logits, ids, rng);
+                if (force_close) {
+                    loop_broken = true;
+                    thinking = false;
+                } else if (close_think_id && id == *close_think_id) {
+                    thinking = false;
+                }
                 if (int64_t(id) == m.eos_token_id || std::ranges::find(m.stop_token_ids, id) != m.stop_token_ids.end())
                     break;
                 ids.push_back(id);
@@ -672,7 +728,8 @@ void Server::handle(int fd) {
         std::cerr << "prompt_tok=" << prompt << " cached_tok=" << cached
                   << " prefill_ms=" << after.prefill_ms - before.prefill_ms << " gen_tok=" << ids.size() - prompt
                   << " decode_tok_s=" << (ms > 0 ? 1000 * (after.decode_tokens - before.decode_tokens) / ms : 0)
-                  << " finish_reason=" << reason << '\n';
+                  << " finish_reason=" << reason
+                  << (loop_broken ? " think_loop_break=1" : "") << '\n';
     } catch (const BadRequest &e) {
         error_response(conn, e.status, e.message);
     } catch (const std::exception &e) {

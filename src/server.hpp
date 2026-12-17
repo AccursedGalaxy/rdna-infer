@@ -14,6 +14,13 @@ struct ServerConfig {
     std::string default_reasoning_effort = "high";
     std::optional<bool> default_enable_thinking;
     uint32_t prefix_checkpoint_stride = 4096;
+    float default_temperature = 1.0f;
+    float default_presence_penalty = 0.0f;
+    float default_frequency_penalty = 0.0f;
+    bool think_loop_breaker = true;
+    size_t think_loop_window = 2048;
+    size_t think_loop_gram = 24;
+    size_t think_loop_stride = 256;
 };
 
 class Server {

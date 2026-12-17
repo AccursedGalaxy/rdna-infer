@@ -7,7 +7,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace rdna {
@@ -16,6 +16,7 @@ struct SamplingParams {
     float temperature = 1;
     uint32_t top_k = 0;
     float top_p = 1, min_p = 0, repeat_penalty = 1;
+    float presence_penalty = 0, frequency_penalty = 0;
     size_t repeat_last_n = 64;
     uint64_t seed = 0;
     std::vector<std::string> stop_strings;
@@ -27,6 +28,7 @@ struct SamplingParams {
         if (temperature <= 0)
             return uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
         if (!std::isfinite(temperature) || !(repeat_penalty > 0) || !std::isfinite(repeat_penalty) ||
+            !std::isfinite(presence_penalty) || !std::isfinite(frequency_penalty) ||
             !(top_p >= 0 && top_p <= 1 && min_p >= 0 && min_p <= 1))
             throw std::invalid_argument("Invalid sampling parameters");
 
@@ -37,12 +39,16 @@ struct SamplingParams {
         std::vector<Candidate> pool;
         pool.reserve(logits.size());
         for (size_t i = 0; i < logits.size(); ++i) pool.push_back({uint32_t(i), logits[i]});
-        if (repeat_penalty != 1) {
-            std::unordered_set<uint32_t> seen;
+        if ((repeat_penalty != 1 || presence_penalty != 0 || frequency_penalty != 0) && repeat_last_n > 0) {
+            std::unordered_map<uint32_t, uint32_t> counts;
             for (auto id : recent.last(std::min(repeat_last_n, recent.size()))) {
-                if (id >= pool.size() || !seen.insert(id).second) continue;
+                if (id < pool.size()) ++counts[id];
+            }
+            for (auto [id, count] : counts) {
                 auto &s = pool[id].score;
-                s = s < 0 ? s * repeat_penalty : s / repeat_penalty;
+                if (repeat_penalty != 1) s = s < 0 ? s * repeat_penalty : s / repeat_penalty;
+                if (frequency_penalty != 0) s -= double(count) * frequency_penalty;
+                if (presence_penalty != 0) s -= presence_penalty;
             }
         }
         auto higher = [](Candidate a, Candidate b) {
