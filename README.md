@@ -73,37 +73,69 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
 
 ### 3. Serve any OpenAI-compatible harness
 
-`rdna-infer serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming JSON), `/v1/models`, and `/health`, with native Qwen4 tool calling, `<think>` reasoning separation, automatic VRAM LRU sizing (keeping at least 2,048 MiB free by default), and automatic host-RAM prefix caching across turns.
+`rdna-infer serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming JSON), `/v1/models`, and `/health`, with native Qwen4 tool calling, `<think>` reasoning separation, OpenAI sampling controls (`temperature=1.0` default matching Swift's GGUF, `top_p=0.95`, `top_k=20`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`), a repetition-only `<think>` loop-breaker (`--no-think-loop-breaker` to disable), automatic VRAM LRU sizing (keeping at least 2,048 MiB free), and automatic host-RAM prefix caching across turns.
 
 ```sh
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
-  ./scripts/safe_gpu_run.sh --timeout 3600 --max-junction 95 --cooldown 3 -- \
-  ./build/rdna-infer serve <model-dir> --host 127.0.0.1 --port 8080 --ctx 32768 --chunk 256
+  SAFE_GPU_RUN_PROFILE=terminal-bench SAFE_GPU_RUN_MARGIN_C=5 SAFE_GPU_RUN_COMPUTE=1 \
+  ./scripts/safe_gpu_run.sh --timeout 14400 --max-junction 105 --cooldown 6 -- \
+  ./build/rdna-infer serve runs/phase1b --host 127.0.0.1 --port 8080 \
+    --ctx 262144 --vram-reserve-mb 2500 --chunk 512 --reasoning-effort low
 ```
 
-Point OpenCode, Aider, Cline, or any OpenAI-compatible client at `http://127.0.0.1:8080/v1` with model `Swift`. For OpenCode (`opencode.json`):
+Or launch OpenCode directly with the bundled wrapper (defaults to `--deep`: 262,144 context, 65,536 max output, `low` effort, `temp=1.0`, automatic compaction):
+
+```sh
+# Daily coding (262K context, 64K output, low effort)
+python3 scripts/opencode_rdna.py
+
+# Hard math/algorithmic tasks (262K context, high effort)
+python3 scripts/opencode_rdna.py --effort high
+
+# Fast preset (128K context, 16K output)
+python3 scripts/opencode_rdna.py --fast
+```
+
+For manual OpenCode configuration (`opencode.json`), set the full 262K context window, 64K output budget, and `reasoning_content` interleaving:
 
 ```json
 {
+  "enabled_providers": ["local"],
   "provider": {
-    "rdna": {
+    "local": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "rdna-infer",
+      "name": "Local (rdna-infer)",
       "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
       "models": {
         "Swift": {
-          "name": "Swift-Qwen4-35B-A3B",
+          "name": "Swift 35B IQ3",
           "tool_call": true,
-          "reasoning": true,
-          "limit": { "context": 32768, "output": 4096 }
+          "limit": { "context": 262144, "output": 65536 },
+          "interleaved": { "field": "reasoning_content" },
+          "options": { "reasoningEffort": "low" }
         }
       }
     }
-  }
+  },
+  "model": "local/Swift",
+  "small_model": "local/Swift",
+  "compaction": { "auto": true, "background": false, "buffer": "15%", "keep": { "tokens": 8192 } }
 }
 ```
 
-Verified live with OpenCode (`opencode v2.5.1`) on RX 6800 XT: 11,847-token cold system+tools prompt prefilled in 8.43 s (1,406 tok/s), emitted a valid `read` tool call at 87.4 tok/s, and reused 11,886/11,938 prefix tokens (99.56% hit) on turn 2 in 81.9 ms prefill at 85.7 tok/s decode (`2,236 MiB` free VRAM, `77 C` peak junction).
+### Live OpenCode & Terminal-Bench 2.1 checks (RX 6800 XT)
+
+Measured with `build/rdna-infer` (`temp=1.0`, `--chunk 512`, `ctx=262144`, `vram-reserve-mb=2500`, `COMPUTE` power profile, no Vulkan validation layer during timed runs):
+
+| Task (Terminal-Bench 2.1) | Effort | Outcome | Agent time | Turns | Loop breaks | Peak GPU / CPU |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `fix-git` | `low` | Pass (1.0) | 33.0 s | 13 | 0 | 69 C / 40 C |
+| `fix-git` | `high` | Pass (1.0) | 62.8 s | 14 | 0 | 72 C / 37 C |
+| `multi-source-data-merger` | `low` | Pass (1.0) | 38.0 s | 7 | 0 | 69 C / 40 C |
+| `multi-source-data-merger` | `high` | Pass (1.0) | 54.5 s | 6 | 0 | 70 C / 40 C |
+| `largest-eigenval` | `low` | Timeout (16/27) | 900.2 s | 71 | 0 | 89 C / 38 C |
+
+Server startup took 5.8-6.0 s, decode ran at 92-103 tok/s up to 104K context with >= 2,623 MiB free VRAM, and zero repetition loops occurred across 127 total turns (fixing the earlier `temp=0.6` thinking-close loops). `low` effort ran 1.4-1.9x faster than `high` on standard coding tasks; use `--effort high` for hard algorithmic tasks.
 
 The Phase 3 probe benchmarks still use `vk_slice`.
 
