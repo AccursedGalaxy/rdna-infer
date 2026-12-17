@@ -1567,6 +1567,38 @@ void test_tiered_cache() {
     verify_zero_d2h();
 }
 
+void test_prefill_scan() {
+    ZeroD2HTierPlanner p;
+    ZeroD2HTierPlanner::TransferPlan plan;
+    p.init(8, 896, 384, 256);
+    // Replay the transfers with expert IDs as payloads, including staged misses.
+    Ids vram(p.l1.cap, SlotLRU::NIL), gtt(p.l2_gtt.cap, SlotLRU::NIL), ram(p.l2_ram.cap, SlotLRU::NIL);
+    auto scan = [&] {
+        uint32_t reads = 0;
+        for (uint32_t layer = 0; layer < 8; ++layer) {
+            Ids keys;
+            for (uint32_t i = 0; i < 192; ++i) keys.push_back(256 * layer + i);
+            p.resolve_into(keys, plan, true);
+            reads += plan.nvme_reads.size();
+            Ids stage(keys.size(), SlotLRU::NIL);
+            for (auto c : plan.gtt_to_ram) ram.at(c.ram_slot) = gtt.at(c.gtt_slot);
+            for (auto c : plan.ram_to_stg) stage.at(c.stage_idx) = ram.at(c.ram_slot);
+            for (auto r : plan.nvme_reads) {
+                if (r.gtt_slot == SlotLRU::NIL) stage.at(r.stage_idx) = r.key;
+                else gtt.at(r.gtt_slot) = r.key;
+            }
+            for (auto c : plan.h2d)
+                vram.at(c.l1_slot) = (c.src == ZeroD2HTierPlanner::H2DSrc::Stage ? stage : gtt).at(c.src_slot);
+            for (size_t j = 0; j < keys.size(); ++j)
+                CHECK(vram.at(plan.l1_slots.at(j)) == keys[j]);
+        }
+        return reads;
+    };
+    CHECK(scan() == 8 * 192);
+    const uint32_t protected_per_layer = p.l1.prot_cap / 8;
+    CHECK(scan() <= 8 * (192 - protected_per_layer) - p.l2_gtt.cap - p.l2_ram.cap);
+}
+
 void test_verify_prefetch() {
     ExpertRoutes hints;
     for (uint32_t t = 0; t < 9; ++t) {
@@ -1797,6 +1829,7 @@ int main(int argc, char **argv) {
         test_json();
         test_expert_cache();
         test_tiered_cache();
+        test_prefill_scan();
         test_verify_prefetch();
         test_prefetch_reader();
         test_failed_expert_transfer();

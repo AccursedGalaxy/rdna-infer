@@ -584,7 +584,7 @@ struct ZeroD2HTierPlanner {
         return ram_slot;
     }
 
-    void resolve_into(const std::vector<uint32_t> &keys, TransferPlan &plan) {
+    void resolve_into(const std::vector<uint32_t> &keys, TransferPlan &plan, bool prefill_scan = false) {
         plan.l1_slots.assign(keys.size(), SlotLRU::NIL);
         plan.gtt_to_ram.clear();
         plan.nvme_reads.clear();
@@ -616,12 +616,17 @@ struct ZeroD2HTierPlanner {
             }
         }
 
+        // A wide prefill scans more experts than fit in cache. Keep a share of
+        // each layer in VRAM, leaving room for one full layer of streaming jobs.
+        const uint32_t keep = prefill_scan && l1.cap > 256
+            ? std::min(l1.prot_cap, l1.cap - 256) / (total_keys / 256) : 0;
         // Pass 2: Promote L2 hits and load L3 misses into L1 victims (ZERO D2H!).
         uint32_t next_stage = 0;
         for (size_t i = 0; i < keys.size(); ++i) {
             if (plan.l1_slots[i] != SlotLRU::NIL) continue;
             uint32_t k = keys[i];
             Loc src = l2_loc[k];
+            const bool protect = i < keep && l1.prot_count < l1.prot_cap && src.tier == Tier::None;
 
             uint32_t dst_l1 = l1.pick_victim(epoch);
             l1.pin[dst_l1] = epoch;
@@ -663,7 +668,11 @@ struct ZeroD2HTierPlanner {
                         plan.h2d.push_back({H2DSrc::Stage, stg, dst_l1});
                     }
                 } else {
-                    uint32_t gtt_slot = allocate_gtt_slot(k, plan);
+                    // Bypass a full host cache during a scan. Replacing the oldest
+                    // entries here evicts the next layer before it can reuse them.
+                    const bool ram_space = l2_ram.cap && l2_ram.key[l2_ram.head] == SlotLRU::NIL;
+                    const bool bypass = protect || (prefill_scan && !has_empty_gtt && !ram_space);
+                    uint32_t gtt_slot = bypass ? SlotLRU::NIL : allocate_gtt_slot(k, plan);
                     if (gtt_slot != SlotLRU::NIL) {
                         plan.nvme_reads.push_back({k, gtt_slot, dst_l1, SlotLRU::NIL, SlotLRU::NIL});
                         plan.h2d.push_back({H2DSrc::L2Gtt, gtt_slot, dst_l1});
@@ -687,6 +696,7 @@ struct ZeroD2HTierPlanner {
 
             l1.key[dst_l1] = k;
             l1.insert_prob(dst_l1);
+            if (protect) l1.touch_hit(dst_l1, epoch);
             l1_slot[k] = dst_l1;
             plan.l1_slots[i] = dst_l1;
         }

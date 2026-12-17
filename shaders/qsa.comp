@@ -100,7 +100,11 @@ void attention(uint pair, uint lane) {
     uint tile = op==10 ? pair/n_pairs : 0;
     if (tile >= (dense_gqa ? min(parts, 64u) : parts)) return;
     pair %= n_pairs;
-    uint block = lane%8, stripe = lane/8;
+    // Dense prefill groups four row stripes in a quad so they can share
+    // probabilities while accumulating disjoint output columns.
+    bool quads = dense_gqa && op==6;
+    uint block = quads ? (lane/4)%8 : lane%8;
+    uint stripe = quads ? (lane/32)*4+lane%4 : lane/8;
     uint base = p.y + (pair/(n_pairs/2u))*headStride;
     int packed[2][8];
     float qscale[2];
@@ -125,6 +129,20 @@ void attention(uint pair, uint lane) {
     uint p_start = tile;
     uint p_end = op==10 ? (dense_gqa ? parts : tile+1) : parts;
     uint p_step = (op==10 && dense_gqa) ? 64u : 1u;
+    uint head_at = p.dst+256*(2*pair+uint(second));
+    uint stats_at = p.dst+q_dim+4*pair+2*uint(second);
+    if (quads) {
+        p_start = p.b;
+        if (p.h!=0) p_end = min(p_end,p.h);
+        if (p_start!=0) {
+            vec2 stats = vec2(0);
+            if (lane%32==0) stats = vec2(v[stats_at],v[stats_at+1]);
+            stats = subgroupShuffle(stats,lane&32u);
+            high = vec2(stats.x);
+            denom = stats.y;
+            for (uint j=0; j<2; ++j) result[j] = load4(head_at+8*(lane%32)+4*j);
+        }
+    }
     for (uint part=p_start; part<p_end; part+=p_step) {
         uint first = dense_gqa ? 32*part : (tail && part==1 ? completed : 32*(part-uint(tail && part>1)));
         uint end = dense_gqa ? min(first+32,completed) : (first<completed ? min(first+32,completed) : live);
@@ -144,7 +162,7 @@ void attention(uint pair, uint lane) {
                     acc += dotPacked4x8EXT(packed[h][j+4],hi[j]);
                 }
                 precise float score = float(acc)*qscale[h]*kscale;
-                for (uint t=4; t>0; t>>=1) score += subgroupShuffleXor(score,t);
+                for (uint t=4; t>0; t>>=1) score += subgroupShuffleXor(score,quads ? 4*t : t);
                 logits[h][c] = r < end ? score : -1e30;
             }
         }
@@ -161,7 +179,7 @@ void attention(uint pair, uint lane) {
             prob[h] = f16vec4(wgt);
             scale[h] = exp(local-top[h]);
             precise float l = (wgt.x+wgt.y+wgt.z+wgt.w)*scale[h];
-            for (uint t=8; t<64; t*=2) l += subgroupShuffleXor(l,t);
+            for (uint t=8; t<64; t*=2) l += subgroupShuffleXor(l,quads && t<32 ? t/8 : t);
             mass[h] = l;
         }
         vec2 m = max(high,top);
@@ -170,6 +188,43 @@ void attention(uint pair, uint lane) {
         precise float prev = denom*old;
         denom = fma(second ? mass.y : mass.x,add,prev);
         high = m;
+        if (quads) {
+            // Preserve the original four products and pairwise stripe reduction.
+            f16vec4 sums[2][2], pair_sum[2][2];
+            [[unroll]] for (uint r=0; r<4; ++r) {
+                uint row = first + (lane/32)*4 + r;
+                f16vec4 weights[2];
+                [[unroll]] for (uint h=0; h<2; ++h)
+                    weights[h] = unpack4(subgroupQuadBroadcast(pack4(prob[h]),r));
+                f16vec2 factor = unpackFloat2x16(subgroupQuadBroadcast(packFloat2x16(f16vec2(scale)),r));
+                [[unroll]] for (uint j=0; j<2; ++j) {
+                    uint at = base+96+4*(lane%32)+2*j;
+                    f16vec4 x = load_value(at+min(row,end-1)*cellStride);
+                    f16vec4 y = load_value(at+min(row+8,end-1)*cellStride);
+                    f16vec4 u = load_value(at+min(row+16,end-1)*cellStride);
+                    f16vec4 w = load_value(at+min(row+24,end-1)*cellStride);
+                    [[unroll]] for (uint h=0; h<2; ++h) {
+                        f16vec4 a = weights[h];
+                        precise f16vec4 z = fma(f16vec4(a.y),y,a.x*x);
+                        z = fma(f16vec4(a.z),u,z);
+                        z = fma(f16vec4(a.w),w,z)*factor[h];
+                        if ((r&1)==0) pair_sum[h][j] = z;
+                        else {
+                            z = pair_sum[h][j]+z;
+                            if (r==3) z = sums[h][j]+z;
+                            sums[h][j] = z;
+                        }
+                    }
+                }
+            }
+            [[unroll]] for (uint j=0; j<2; ++j) {
+                uvec2 other = subgroupShuffleXor(pack4(second ? sums[0][j] : sums[1][j]),32);
+                precise f16vec4 z = (second ? sums[1][j] : sums[0][j])+unpack4(other);
+                precise vec4 before = result[j]*old;
+                result[j] = fma(vec4(z),vec4(add),before);
+            }
+            continue;
+        }
         [[unroll]] for (uint j=0; j<8; ++j) {
             uint at = 96+2*(8*j+block);
             f16vec4 x = load_value(rows[0]+at), y = load_value(rows[1]+at);
@@ -189,7 +244,16 @@ void attention(uint pair, uint lane) {
             result[j] = fma(vec4(z),vec4(add),before);
         }
     }
-    if (stripe%4==0) {
+    if (quads) {
+        uint dst = head_at+8*(lane%32);
+        if (p.h!=0 && lane%32==0) {
+            v[stats_at] = second ? high.y : high.x;
+            v[stats_at+1] = denom;
+        }
+        for (uint j=0; j<2; ++j)
+            for (uint k=0; k<4; ++k)
+                v[dst+4*j+k] = p.h!=0 ? result[j][k] : result[j][k]*(1.0/denom);
+    } else if (stripe%4==0) {
         uint head = 2*pair+uint(second);
         uint dst = p.dst+tile*tile_stride+256*head;
         if (op==10 && block==0) {

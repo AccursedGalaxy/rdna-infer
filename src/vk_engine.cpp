@@ -251,6 +251,9 @@ struct VkEngine::Impl : Compute {
     std::map<u32, DecodePass> verify_passes;
     VkQueryPool verify_queries{};
     std::vector<uint64_t> verify_ticks;
+    VkQueryPool prefill_queries{};
+    std::vector<uint64_t> prefill_ticks;
+    u32 prefill_stamps = 0;
     std::map<u32, VkCommandBuffer> rollback_passes;
     bool verifying = false;
     u32 pending_rows = 0, logits_row = 0, rec_ckpt = 0, ple_ckpt = 0;
@@ -874,6 +877,15 @@ struct VkEngine::Impl : Compute {
             VK_CHECK(vkCreateQueryPool(device, &info, nullptr, &verify_queries));
         }
         if (tiered_mode) {
+            if (const char *profile = std::getenv("RDNA_PREFILL_PROFILE");
+                !has_sparse_attn && profile && std::strcmp(profile, "1") == 0) {
+                VkQueryPoolCreateInfo info{};
+                info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = 3 * attn_layers + 2 * layers;
+                prefill_ticks.resize(info.queryCount);
+                VK_CHECK(vkCreateQueryPool(device, &info, nullptr, &prefill_queries));
+            }
             init_tiered_cache(root, gtt_budget);
             dummy_bank = allocate(4096, storage, host);
             banks.assign(layers, dummy_bank);
@@ -932,6 +944,7 @@ struct VkEngine::Impl : Compute {
             std::cerr << '\n';
         }
         if (verify_queries) vkDestroyQueryPool(device, verify_queries, nullptr);
+        if (prefill_queries) vkDestroyQueryPool(device, prefill_queries, nullptr);
         for (auto &entry : kernels) vkDestroyPipeline(device, entry.second, nullptr);
         if (data) vkUnmapMemory(device, vectors.memory);
         if (dense) vkUnmapMemory(device, weights.memory);
@@ -1045,6 +1058,35 @@ struct VkEngine::Impl : Compute {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0,
                                     nullptr);
         }
+    }
+
+    void prefill_stamp() {
+        if (!prompt || !prefill_queries) return;
+        begin_compute();
+        if (!prefill_stamps) vkCmdResetQueryPool(cmd, prefill_queries, 0, prefill_ticks.size());
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prefill_queries, prefill_stamps++);
+    }
+
+    void report_prefill(u32 end, u32 count, bool last, double wall_ms, double io_ms) {
+        VK_CHECK(vkGetQueryPoolResults(device, prefill_queries, 0, prefill_stamps,
+                                       prefill_ticks.size() * sizeof(uint64_t), prefill_ticks.data(),
+                                       sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        auto ms = [&](u32 i) { return double(prefill_ticks[i + 1] - prefill_ticks[i]) * timestamp_ns * 1e-6; };
+        double expand = 0, attention = 0, experts = 0;
+        u32 i = 0;
+        for (u32 l = 0; l < layers - !last; ++l) {
+            if (is_full_attn(l)) {
+                expand += ms(i);
+                attention += ms(i + 1);
+                i += 3;
+            }
+            // The gap spans host routing, disk and RAM staging, and all upload waves.
+            experts += ms(i);
+            i += 2;
+        }
+        std::cerr << "[rdna-infer] prefill_end=" << end << " count=" << count << " wall_ms=" << wall_ms
+                  << " expand_ms=" << expand << " attention_ms=" << attention
+                  << " expert_gap_ms=" << experts << " io_stage_ms=" << io_ms << '\n';
     }
 
     void verify_stamp(u32 index) {
@@ -1484,6 +1526,7 @@ struct VkEngine::Impl : Compute {
         }
         u32 gathered = gather_at;
         const u32 dense_flag = has_sparse_attn ? 0u : 16u;
+        prefill_stamp();
         if (prompt) {
             if (!has_sparse_attn) {
                 dispatch("qsa", 5, {gathered, 0, 0, 0, 0, 0, 0, base, depth, position + batch - 1}, rows * 4,
@@ -1499,11 +1542,22 @@ struct VkEngine::Impl : Compute {
         } else if (!verifying) {
             launch(5, {gathered, selected}, cells * 4);
         }
-        u32 out = alloc(q_dim);
+        prefill_stamp();
+        const bool blocked = prompt && !has_sparse_attn && batch > 1 && tiered_mode;
+        u32 out = alloc(blocked ? tile_stride : q_dim);
         if (prompt && batch == 1) {
             u32 tiles = has_sparse_attn ? (std::min(rows, 2048u) + 31) / 32 + 1 : 64u;
             launch(10, {tiles_at, q, gathered, 0, n_head, 0, selected}, (n_head / 2) * tiles, 0, true, dense_flag);
             launch(11, {out, tiles_at, 0, 0, n_head}, q_dim / 64, 0, true, dense_flag);
+        } else if (blocked) {
+            // Reuse a 7 MiB KV window across all queries. Keep the 32-row
+            // reduction order and normalize only after the final window.
+            constexpr u32 window = 4096;
+            for (u32 first = 0; first < rows; first += window) {
+                Args args{out, q, gathered, 0, n_head, first / 32};
+                if (first + window < rows) args[11] = (first + window) / 32;
+                launch(6, args, n_head / 2, 0, true, dense_flag);
+            }
         } else if (prompt) {
             launch(6, {out, q, gathered, 0, n_head, 0, selected}, n_head / 2, 0, true, dense_flag);
         } else {
@@ -1518,6 +1572,7 @@ struct VkEngine::Impl : Compute {
                 launch(11, {out + off, tiles_at, 0, 0, n_head}, q_dim / 8, 0, true, dense_flag, t);
             }
         }
+        prefill_stamp();
         u32 pre = apply(1, q_dim, out, 64);
         u32 gated = apply(7, q_dim, pre, 0, full);
         u32 result = matrix("attn_output", gated, q_dim, embd);
@@ -1673,11 +1728,13 @@ struct VkEngine::Impl : Compute {
             }
         }
         verify_stamp(4 * layer + 1);
+        prefill_stamp();
         if (pass) {
             pass->ids_at[layer] = ids;
             pass->pre[layer] = finish(false);
         }
         verify_stamp(4 * layer + 2);
+        prefill_stamp();
         u32 g, u;
         if (prompt) {
             const auto &tg = index.at(blk("ffn_gate_exps.weight"));
@@ -2290,6 +2347,7 @@ struct VkEngine::Impl : Compute {
     }
 
     DecodePass record_tiered_prefill(u32 count, bool select, bool last) {
+        prefill_stamps = 0;
         DecodePass tp;
         tp.init_tiered(layers);
         prompt = true;
@@ -2355,7 +2413,6 @@ struct VkEngine::Impl : Compute {
         mirror_valid = false;
         const u32 total = ids.size();
         tokens.assign(ids.begin(), ids.end());
-        prompt_depth = (total + 7) & ~7u;
         const u32 embd_bytes = embd * 2;
         ExpertRoutes routes;
         std::vector<uint8_t> route_ids;
@@ -2386,8 +2443,10 @@ struct VkEngine::Impl : Compute {
                         route_dump << "\n";
                     }
                 }
-                std::sort(routes.keys.begin(), routes.keys.end());
-                tier_planner.resolve_into(routes.keys, tier_plan);
+                const bool scan = routes.keys.size() >= 128;
+                if (scan) routes.prioritize();
+                else std::sort(routes.keys.begin(), routes.keys.end());
+                tier_planner.resolve_into(routes.keys, tier_plan, scan);
                 bool has_copy = execute_tier_plan(tier_plan);
                 write_expert_jobs(routes, route_ids, tp.grid[l]);
                 VkCommandBuffer batch_cmds[3];
@@ -2422,6 +2481,8 @@ struct VkEngine::Impl : Compute {
             u32 end = std::min(first + chunk, total);
             u32 count = end - first;
             bool is_last = (end == total);
+            const auto chunk_start = Clock::now();
+            const double io_start = tier_nvme_ms;
             check_reserve();
             inputs.gather(heads, tokens, first, end, 0);
             put(counts + layers - 1, 0);
@@ -2434,6 +2495,7 @@ struct VkEngine::Impl : Compute {
             } else {
                 std::memcpy(dense + dense_size, src, count * embd_bytes);
             }
+            prompt_depth = (end + 7) & ~7u;
             auto tp = record_tiered_prefill(count, has_sparse_attn && end > 2048, is_last);
             try {
                 tier_planner.run_batch([&] { execute(tp, count, is_last); }, [&] { drain_transfers(); });
@@ -2442,6 +2504,8 @@ struct VkEngine::Impl : Compute {
                 throw;
             }
             release_pass(tp);
+            if (prefill_queries)
+                report_prefill(end, count, is_last, elapsed(chunk_start), tier_nvme_ms - io_start);
             first = end;
         }
         counters.prefill_tokens += total - prefix;
