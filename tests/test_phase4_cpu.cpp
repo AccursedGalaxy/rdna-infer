@@ -1726,6 +1726,29 @@ void test_verify_prefetch() {
     p.ram_busy[busy] = 0;
     p.resolve_into(predicted, plan);
     CHECK(plan.l1_hits == 22 && plan.l2_ram_hits == 1 && plan.l3_misses == 9);
+
+    // Deferred DMA & NVMe overlap helpers: gtt_busy protects in-flight GTT prefetch sources
+    // from next-layer eviction, and needs_ram_busy distinguishes demand hits on pending reads.
+    ZeroD2HTierPlanner ov;
+    ov.init(2, 4, 2, 4);
+    ov.resolve_into({0, 1}, plan);
+    ov.resize_l1(0);
+    ov.resize_l1(4); // drop 0,1 from L1 while both remain in the 2 L2-GTT slots
+    uploads.clear();
+    ov.plan_uploads({0, 1}, true, uploads);
+    CHECK(uploads.size() == 2 && uploads[0].src == ZeroD2HTierPlanner::H2DSrc::L2Gtt &&
+          uploads[1].src == ZeroD2HTierPlanner::H2DSrc::L2Gtt);
+    CHECK(ov.gtt_busy[uploads[0].src_slot] == 1 && ov.gtt_busy[uploads[1].src_slot] == 1);
+    ++ov.epoch; // simulate next layer's resolve epoch: gtt_busy must still protect both slots
+    CHECK(ov.gtt_victim() == SlotLRU::NIL);
+    for (const auto &u : uploads) ov.gtt_busy[u.src_slot] = 0;
+    CHECK(ov.gtt_victim() != SlotLRU::NIL);
+    auto rloc = ov.admit_prefetch(256);
+    CHECK(rloc.tier == ZeroD2HTierPlanner::Tier::L2Ram);
+    CHECK(!ov.needs_ram_busy({0, 1, 257}));
+    CHECK(ov.needs_ram_busy({0, 256}));
+    ov.ram_busy[rloc.slot] = 0;
+    CHECK(!ov.needs_ram_busy({0, 256}));
 }
 
 void test_failed_expert_transfer() {

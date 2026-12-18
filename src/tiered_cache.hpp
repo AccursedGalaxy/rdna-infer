@@ -496,7 +496,7 @@ struct ZeroD2HTierPlanner {
     std::vector<Loc> l2_loc;
     SegmentedSlotLRU l1;
     SlotLRU l2_gtt, l2_ram;
-    std::vector<uint8_t> ram_busy;
+    std::vector<uint8_t> gtt_busy, ram_busy;
     bool failed = false;
 
     // Plans reserve destinations eagerly. A failed batch invalidates both tiers.
@@ -523,6 +523,7 @@ struct ZeroD2HTierPlanner {
         l1.init(l1_cap, 70);
         l2_gtt.init(l2_gtt_cap);
         l2_ram.init(l2_ram_cap);
+        gtt_busy.assign(l2_gtt_cap, 0);
         ram_busy.assign(l2_ram_cap, 0);
     }
 
@@ -532,6 +533,7 @@ struct ZeroD2HTierPlanner {
         l1.init(l1.cap, 70);
         l2_gtt.init(l2_gtt.cap);
         l2_ram.init(l2_ram.cap);
+        std::fill(gtt_busy.begin(), gtt_busy.end(), 0);
         std::fill(ram_busy.begin(), ram_busy.end(), 0);
         epoch = 1;
     }
@@ -554,16 +556,31 @@ struct ZeroD2HTierPlanner {
         while (l1.prot_count > l1.prot_cap) l1.insert_prob(l1.prot_head);
     }
 
-    // NVMe writes span two resolve epochs. Neither demand nor hints may reuse the destination.
+    // NVMe writes and async GTT prefetch DMAs span across resolve epochs.
+    uint32_t gtt_victim() const {
+        for (auto s = l2_gtt.head; s != SlotLRU::NIL; s = l2_gtt.next[s])
+            if (!gtt_busy[s] && l2_gtt.pin[s] != epoch) return s;
+        return SlotLRU::NIL;
+    }
+
     uint32_t ram_victim() const {
         for (auto s = l2_ram.head; s != SlotLRU::NIL; s = l2_ram.next[s])
             if (!ram_busy[s] && l2_ram.pin[s] != epoch) return s;
         return SlotLRU::NIL;
     }
 
+    bool needs_ram_busy(const std::vector<uint32_t> &keys) const {
+        for (auto k : keys) {
+            if (l1_slot[k] != SlotLRU::NIL) continue;
+            Loc loc = l2_loc[k];
+            if (loc.tier == Tier::L2Ram && ram_busy[loc.slot]) return true;
+        }
+        return false;
+    }
+
     uint32_t allocate_gtt_slot(uint32_t k, TransferPlan &plan) {
         if (l2_gtt.cap == 0) return SlotLRU::NIL;
-        uint32_t gtt_slot = l2_gtt.try_pick_victim(epoch);
+        uint32_t gtt_slot = gtt_victim();
         if (gtt_slot == SlotLRU::NIL) return SlotLRU::NIL;
         l2_gtt.pin[gtt_slot] = epoch;
         uint32_t old_gtt_key = l2_gtt.key[gtt_slot];
@@ -737,7 +754,7 @@ struct ZeroD2HTierPlanner {
         auto promote = [&](Tier source, uint32_t budget) {
             for (auto k : keys) {
                 if (!budget) break;
-                if (!scalar && l2_loc[k].tier != source) continue;
+                if (l2_loc[k].tier != source) continue;
                 PrePromoteL1 upload;
                 if (pre_promote_l1(k, upload)) {
                     out.push_back(upload);
@@ -745,7 +762,11 @@ struct ZeroD2HTierPlanner {
                 }
             }
         };
-        if (scalar) return promote(Tier::None, 8);
+        if (scalar) {
+            promote(Tier::L2Gtt, 8);
+            promote(Tier::L2Ram, 8 - out.size());
+            return;
+        }
         promote(Tier::L2Gtt, verify_uploads);
         promote(Tier::L2Ram, std::min<uint32_t>(verify_ram_uploads, verify_uploads - out.size()));
     }
@@ -759,8 +780,10 @@ struct ZeroD2HTierPlanner {
         uint32_t dst_l1 = l1.prob_head;
         while (dst_l1 != SlotLRU::NIL && l1.pin[dst_l1] == epoch) dst_l1 = l1.next[dst_l1];
         if (dst_l1 == SlotLRU::NIL) return false;
-        // L+2 may admit another disk read before CopyPool stages this source.
+        // L+2 may admit another disk read before CopyPool stages this source;
+        // next layer's demand plan may also run while GTT DMA is still in flight.
         if (src.tier == Tier::L2Ram) l2_ram.pin[src.slot] = epoch;
+        else gtt_busy[src.slot] = 1;
         l1.pin[dst_l1] = epoch;
         uint32_t ev_key = l1.key[dst_l1];
         if (ev_key != SlotLRU::NIL) {

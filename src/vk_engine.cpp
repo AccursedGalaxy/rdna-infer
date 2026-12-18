@@ -2111,17 +2111,17 @@ struct VkEngine::Impl : Compute {
         VK_CHECK(vkQueueSubmit(transfer, 1, &pf_si, last ? tier_pf_fence : VK_NULL_HANDLE));
     }
 
-    void submit_prefetch(u32 s, TierStats &stats, bool scalar) {
+    void submit_prefetch(u32 s, TierStats &stats) {
         tier_copy_jobs.clear();
         for (const auto &job : uploads) {
             if (job.src != ZeroD2HTierPlanner::H2DSrc::L2Ram) continue;
             tier_copy_jobs.push_back({tier_pf_stage_ptr + tier_copy_jobs.size() * tier_slot_stride,
                                       l2_ram_buf + size_t(job.src_slot) * tier_slot_stride, tier_slot_stride});
         }
-        // Verification orders GTT first. Start that DMA while the CPU stages RAM.
+        // GTT uploads are ordered first. Start that DMA while the CPU stages RAM.
         auto jobs = std::span(uploads);
         const auto direct = jobs.size() - tier_copy_jobs.size();
-        if (!scalar && direct && !tier_copy_jobs.empty()) {
+        if (direct && !tier_copy_jobs.empty()) {
             submit_uploads(jobs.first(direct), s, false);
             jobs = jobs.subspan(direct);
         }
@@ -2198,6 +2198,18 @@ struct VkEngine::Impl : Compute {
             pending[s].clear();
         };
         bool wait_dma = false;
+        bool pf_fence_pending = false;
+        std::vector<u32> pending_gtt;
+        auto finish_dma = [&]() {
+            if (!pf_fence_pending) return;
+            auto start = Clock::now();
+            VK_CHECK(vkWaitForFences(device, 1, &tier_pf_fence, VK_TRUE, UINT64_MAX));
+            VK_CHECK(vkResetFences(device, 1, &tier_pf_fence));
+            stats.pf_dma_wait_ms += elapsed(start);
+            for (auto slot : pending_gtt) tier_planner.gtt_busy[slot] = 0;
+            pending_gtt.clear();
+            pf_fence_pending = false;
+        };
         auto gpu_start = Clock::now();
         submit(pass.pre.front());
         stats.gpu_ms += elapsed(gpu_start);
@@ -2240,7 +2252,9 @@ struct VkEngine::Impl : Compute {
             predict(pred1, pass.pred_ids_at[l], l + 1, stats.pred_hits, stats.pred_total);
             predict(pred2[s], pass.pred2_ids_at[l], l + 2, stats.pred2_hits, stats.pred2_total);
 
-            finish_reads(s);
+            if (!pending[s].empty() &&
+                (uring_pf[s].batch_ready(pending[s].size()) || tier_planner.needs_ram_busy(demand.keys)))
+                finish_reads(s);
             auto plan_start = scalar ? Clock::time_point{} : Clock::now();
             tier_planner.resolve_into(demand.keys, tier_plan);
             bool copy = execute_tier_plan(tier_plan, &stats);
@@ -2262,6 +2276,10 @@ struct VkEngine::Impl : Compute {
             info.pCommandBuffers = cmds + !copy;
             gpu_start = Clock::now();
             VK_CHECK(vkQueueSubmit(compute, 1, &info, completed));
+
+            // Overlap previous prefetch DMA fence and unreferenced L+2 NVMe reads with GPU compute.
+            finish_dma();
+            finish_reads(s);
 
             uploads.clear();
             if (tier_prefetch_enabled) {
@@ -2288,18 +2306,17 @@ struct VkEngine::Impl : Compute {
                     }
                     if (!reads.empty()) tier_prefetches += uring_pf[s].submit_batch(reads);
                 }
-                if (!uploads.empty()) submit_prefetch(s, stats, scalar);
+                if (!uploads.empty()) {
+                    submit_prefetch(s, stats);
+                    for (const auto &u : uploads)
+                        if (u.src == ZeroD2HTierPlanner::H2DSrc::L2Gtt) pending_gtt.push_back(u.src_slot);
+                    pf_fence_pending = true;
+                }
             }
 
             VK_CHECK(vkWaitForFences(device, 1, &completed, VK_TRUE, UINT64_MAX));
             VK_CHECK(vkResetFences(device, 1, &completed));
             wait_dma = !uploads.empty();
-            if (wait_dma) {
-                auto start = Clock::now();
-                VK_CHECK(vkWaitForFences(device, 1, &tier_pf_fence, VK_TRUE, UINT64_MAX));
-                VK_CHECK(vkResetFences(device, 1, &tier_pf_fence));
-                stats.pf_dma_wait_ms += elapsed(start);
-            }
             double dt = elapsed(gpu_start);
             stats.gpu_ms += dt;
             if (scalar) {
@@ -2307,6 +2324,7 @@ struct VkEngine::Impl : Compute {
                 (copy ? dec_miss_gpu_ms : dec_hit_gpu_ms) += dt;
             }
         }
+        finish_dma();
     }
 
     std::span<const float> verify_draft(std::span<const u32> ids, u32 drafted) {
