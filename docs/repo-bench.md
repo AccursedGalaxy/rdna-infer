@@ -18,7 +18,7 @@ python3 -B scripts/repo_bench.py prepare
 python3 -B -m unittest tests.test_repo_bench tests.test_phase5
 ```
 
-The runner uses the local cooling checks in `runs/thermal/resume.sh` and `runs/thermal/kraken-pump.sh`, the systemd user manager, a Vulkan validation layer and the Phase 5 model paths. It starts one fresh process per task, with no prefix reuse. All engines share a CPU allowance of 6 ms per 10 ms across all threads. The guard runs outside that allowance. It stops at 85°C CPU, 90°C GPU junction or less than 2,048 MiB free device memory.
+The runner uses optional host thermal checks under `runs/thermal/`, the systemd user manager, a Vulkan validation layer, and the Phase 5 model paths. It starts one fresh process per task, with no prefix reuse. All engines share a CPU allowance of 6 ms per 10 ms across all threads. The guard runs outside that allowance. It stops at 85°C CPU, 90°C GPU junction or less than 2,048 MiB free device memory.
 
 ## Search and replace
 

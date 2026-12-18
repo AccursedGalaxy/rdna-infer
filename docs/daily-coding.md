@@ -1,8 +1,8 @@
 # Daily coding on a 16 GB Radeon
 
-Evidence through 2026-12-18, commit `9ebc26a`. The local measurements use one RX 6800 XT, a Ryzen 7 5800X, 32 GiB DDR4 and NVMe storage.
+Evidence through 2026-12-18 (`5d13c5b`). All local measurements use one RX 6800 XT, a Ryzen 7 5800X, 32 GiB DDR4, and NVMe storage.
 
-Use Swift 35B for quick edits. Try Qwen3.5-122B for supervised review and questions that need a large working set. Keep a session warm when possible. We still need a matched coding trial to establish whether the larger model solves more tasks.
+Use 4-bit `Swift-35B (IQ4_XS)` as the default for interactive coding (4/5 tasks solved in 3.4 min avg on uncapped Terminal-Bench 2.1). Try `Qwen3.5-122B (IQ2_XXS)` for supervised review or harder debugging where a 4-5x longer wait is acceptable (3/5 tasks solved, highest check score at 17/21). Keep a session warm when possible. See [BENCHMARKS.md](BENCHMARKS.md) for the full 35B vs 122B tables.
 
 ## What the 122B run established
 
@@ -44,7 +44,7 @@ The proposed launcher change would restrict GPU device access for the client and
 
 ## Competitors and limits of the evidence
 
-The strongest local comparison is a [Swift 35B IQ3 OpenCode bug fix](../README.md#uncapped-opencode-comparison-vs-llamacpp). Both engines passed 14 public and two hidden checks. In one uncapped run, rdna-infer took 112.48 seconds and llama.cpp took 157.52. A separate ten-task Swift pilot capped each server at 60% of one CPU core and allowed 256 output tokens. rdna-infer and llama.cpp each solved three tasks, Strata solved two. That cap penalizes CPU-heavy engines. Neither trial establishes a 122B coding advantage.
+The strongest local comparison is the [Swift 35B IQ3 OpenCode bug fix](BENCHMARKS.md#4-uncapped-opencode-bug-fix-comparison-35b-swift-vs-llamacpp). Both engines passed 14 public and two hidden checks. In one uncapped run, `rdna-infer` took 112.48 seconds (`IQ4_XS` took 83.16 seconds) and `llama.cpp` took 157.52. A separate ten-task Swift pilot capped each server at 60% of one CPU core and allowed 256 output tokens: `rdna-infer` and `llama.cpp` each solved three tasks, Strata solved two. That cap penalizes CPU-heavy engines.
 
 The older local 122B llama.cpp Vulkan run reached 4.64 tok/s with `-c 4096 -ncmoe 37 -ngl 99 -fa on -t 8`. On a matched 3-turn 4.4K coding prompt (`ctx=16384`, `temp=0`, `max_tokens=256`, thinking off, `COMPUTE`, Mesa 26.2.5), current [upstream llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md) (`9a0a0c9`) with `-cmoe --moe-cache-mib 6144` (or `-np 1 --moe-cache-mib 7168`) reached **11.39–12.66 tok/s** decode and **122–125 tok/s** cold prefill (`110.23–111.56 s` total, `2,861–3,440 MiB` min free VRAM; `--moe-cache-cpu-share 0.5` was slower at `7.31–10.24 tok/s`). On the same prompt, `rdna-infer --no-spec` reached **22.63–25.08 tok/s** decode and **169 tok/s** cold prefill (`60.53 s` total, **1.82×** faster end-to-end, `2,359 MiB` min free VRAM); default self-spec took `62.53 s` (`21.94–24.51 tok/s`). Local logs are in `runs/bench-122b-vs-llama/`.
 
@@ -78,9 +78,9 @@ For a direct comparison, match the weights, prompts, sampling and resource limit
 
 ## What to measure next
 
-1. Verify client isolation, CPU-only tools and exclusive GPU ownership before allowing unattended builds.
-2. Compare current llama.cpp Vulkan and the moe-cache plugin on the same host. Match weights, prompt bytes, thinking mode, context, output budget and cache state. Record actual placement, memory use, versions and commands. Separate cold prefill, warm edits and generation. Include a run without speculative decoding.
-3. Give Swift and the 122B model the same ten real repository tasks in disposable checkouts. Grade independent tests, regressions, tool failures, first-pass success, repairs and elapsed time to a correct patch.
-4. Investigate long prompt throughput, then compare draft caps of four and eight on identical replies. Measure energy per solved task. An older CPU-capped Swift replay averaged 202 W GPU power for rdna-infer, 103 W for Strata and 60 W for llama.cpp. All timed out and followed different tool paths. Those readings exclude system power and short transients.
+1. Verify client isolation, CPU-only tools, and exclusive GPU ownership before allowing unattended builds.
+2. Expand the uncapped Terminal-Bench 2.1 comparison beyond the 5-task suite to separate model quality from single-run variance.
+3. Measure energy per solved task. An older CPU-capped Swift replay averaged 202 W GPU power for `rdna-infer`, 103 W for Strata, and 60 W for `llama.cpp`, though all timed out on different tool paths and excluded system power.
+4. Benchmark additional MoE architectures and community-tested GPUs (RDNA3/4, NVIDIA/Intel Vulkan) as support lands.
 
 Local evidence is under `runs/` and stays outside Git. See `kv-loan/commands.txt`, `kv-loan/validated.sha256`, `long-decode/check{1,2}.cpp`, `phase6/RESULTS.md` and `phase6/opencode/{UNCAPPED,COMPUTE}.md`. Preserve `long-decode/prefix.bin` for generation replay. Use the full CLI to measure cold prompt processing.

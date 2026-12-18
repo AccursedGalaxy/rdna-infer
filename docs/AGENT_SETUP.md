@@ -6,9 +6,7 @@ Point your coding agent at this file with:
 
 This runbook checks hardware compatibility, installs build dependencies, compiles `rdna-infer`, runs the offline test suite, and prepares a working CLI or OpenAI-compatible server command sized for the host's VRAM and RAM.
 
----
-
-## Step 1: Verify Hardware and Driver Requirements
+## Step 1: Verify hardware and driver requirements
 
 `rdna-infer` currently targets **Linux** with an **AMD GPU running Mesa RADV** (RDNA2, RDNA3, RDNA4, or AMD APUs with Vulkan 1.3+). NVIDIA, Intel, Windows, and macOS are not supported yet.
 
@@ -22,19 +20,17 @@ free -h
 
 Confirm all of the following before building:
 1. **AMD RADV device present:** `vendorID = 0x1002` and `driverID = DRIVER_ID_MESA_RADV` with `apiVersion >= 1.3`.
-   - If the host has both an AMD iGPU and a discrete AMD GPU, `rdna-infer` picks the first RADV device enumerated. Set `MESA_VK_DEVICE_SELECT=<vendor>:<device>!` (from `vulkaninfo --summary`) or `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json` so the discrete GPU is selected.
+   - If the host has both an AMD iGPU and a discrete AMD GPU, `rdna-infer` picks the first RADV device enumerated. Set `MESA_VK_DEVICE_SELECT=<vendor>:<device>!` (from `vulkaninfo --summary`) or `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json` to select the discrete GPU.
 2. **Required Vulkan capabilities:**
    - Wave32 and Wave64 compute subgroup support (`subgroupSizeControl`)
    - `VK_EXT_external_memory_host` (4 KiB host pointer alignment)
-   - `VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME` (present on Mesa RADV for RDNA2/3/4)
+   - `VK_VALVE_shader_mixed_float_dot_product` (present on Mesa RADV for RDNA2/3/4)
    - Queue family 1 with at least 2 compute queues and 64-bit timestamps
-3. **Storage:** Packing a GGUF creates aligned weight slabs alongside the original file (roughly the same disk size as the GGUF). Make sure the target filesystem has room.
+3. **Storage:** Packing a GGUF writes aligned weight slabs alongside the original file (roughly the same disk size as the GGUF). Confirm the target filesystem has enough free space.
 
-If `vulkaninfo` shows no AMD RADV device, stop and tell the user before installing packages or building.
+If `vulkaninfo` shows no AMD RADV device, stop and report that to the user before installing packages or building.
 
----
-
-## Step 2: Install Build and Packing Dependencies
+## Step 2: Install build and packing dependencies
 
 Required tools and libraries:
 - `cmake` >= 3.20 and a C++20 compiler (`g++` or `clang++`)
@@ -64,11 +60,9 @@ For `tools/pack_slab.py`, either install `gguf` and `numpy` in a local venv or r
 uv run --with gguf --with numpy python3 tools/pack_slab.py --help
 ```
 
----
+## Step 3: Build and run offline tests
 
-## Step 3: Build and Run Offline Tests
-
-Build only the main binary and CPU test suite first:
+Build the main binary and CPU test suite first:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -84,12 +78,10 @@ python3 -m unittest discover -s tests -p "test_*.py"
 
 All C++ and Python tests must pass.
 
----
-
-## Step 4: Pack a Supported GGUF Model
+## Step 4: Pack a supported GGUF model
 
 Supported architectures:
-- `qwen35moe` (for example `Qwen3.5-122B-A10B`, `Ornith-1.5-35B`, Qwen3.5 MoE variants)
+- `qwen35moe` (for example `Qwen3.5-122B-A10B`, `Ornith-1.5-35B`, and other Qwen3.5 MoE variants)
 - `qwen4exp` (for example `Swift-Qwen4-35B-A3B` with its external n-gram lookup GGUF)
 
 Supported routed expert quantizations: `IQ2_XXS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`, `Q6_K`.
@@ -106,11 +98,9 @@ python3 tools/pack_slab.py /path/to/model.gguf /path/to/bundle-dir --full-lookup
 
 Confirm that `/path/to/bundle-dir` contains `manifest.json`, `tokenizer.bin`, `full.tsv`, and `bank*.slab`.
 
----
+## Step 5: Smoke-test on GPU
 
-## Step 5: Smoke-Test on GPU
-
-Run a short validated prompt first (requires the Vulkan validation layer if `--validate` is passed; omit `--validate` if `VK_LAYER_KHRONOS_validation` is not installed):
+Run a short prompt first (omit `--validate` if `VK_LAYER_KHRONOS_validation` is not installed):
 
 ```sh
 ./build/rdna-infer run /path/to/bundle-dir \
@@ -122,11 +112,9 @@ Confirm:
 - The engine prints the expected AMD GPU name and loads without error.
 - Output text is coherent C code and `non_finite` / validation errors are zero.
 
----
+## Step 6: Recommend a serve command for this host
 
-## Step 6: Recommend a Serve Command for This Host
-
-Size `--ctx` and `--vram-reserve-mb` based on the host's VRAM (from `vulkaninfo` or `/sys/class/drm/card*/device/mem_info_vram_total`) and system RAM:
+Size `--ctx` and `--vram-reserve-mb` from the host's VRAM (`vulkaninfo` or `/sys/class/drm/card*/device/mem_info_vram_total`) and system RAM:
 
 | GPU VRAM | System RAM | Suggested `--vram-reserve-mb` | Suggested `--ctx` (35B) | Suggested `--ctx` (122B) |
 | --- | --- | ---: | ---: | ---: |
@@ -146,4 +134,4 @@ Notes to pass on to the user:
 - Leave `--validate` off for normal speed; it enables Vulkan validation layers and slows inference down.
 - Models larger than Linux's default GTT cap switch automatically to the 3-tier `VRAM -> RAM -> NVMe` cache (`io_uring`) with no kernel boot parameters required.
 - Binding to a non-loopback `--host` requires `--api-key <secret>`.
-- Optional: if the user wants hardware thermal and VRAM floor supervision, point them at `scripts/safe_gpu_run.sh`.
+- Optional: for thermal and free-VRAM floor supervision, wrap commands with `scripts/safe_gpu_run.sh`.

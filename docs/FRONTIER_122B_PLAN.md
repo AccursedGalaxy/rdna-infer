@@ -1,5 +1,7 @@
 # Plan: Frontier 122B MoE on 16 GB VRAM + 32 GB RAM (`Qwen3.5-122B-A10B`)
 
+> **Status:** Phases A–E are implemented and verified on `main`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the shipped design and [BENCHMARKS.md](BENCHMARKS.md) for measured 4K, 16K, 122K, and Terminal-Bench 2.1 results.
+
 ## 1. Objective & Headline Targets
 
 Run **`Qwen3.5-122B-A10B`** (`qwen35moe`, 122B total / 10B active) at **30–40 tok/s** (`IQ2` / mixed `IQ2+IQ1_M`) and **20–30 tok/s** (`IQ3`) on a single 16 GB AMD Radeon RX 6800 XT + 32 GB DDR4 + PCIe 4.0 NVMe host — with zero kernel boot tweaks, `>= 2,048 MiB` free VRAM, `val_errors=0`, `0` ACO spills/scratch, and exact verification against the quantized reference.
