@@ -237,6 +237,7 @@ struct VkEngine::Impl : Compute {
         uint64_t calls = 0;
         double wall_ms = 0;
         double init_record_ms = 0, record_ms = 0, pre_ms = 0, moe_ms = 0, head_ms = 0;
+        double expand_ms = 0, attention_ms = 0;
 
         void init_tiered(u32 layers) {
             pre.resize(layers);
@@ -269,11 +270,12 @@ struct VkEngine::Impl : Compute {
     std::vector<u32> recurrent, history_at, pools, raw_keys;
     u32 kv_mirror = 0, mirror_depth = 0;
     u32 packed_input = 0, packed_width = 0, packed_at = 0;
-    bool mirror_valid = false;
+    bool mirror_valid = false, expanded_kv = false;
     bool tiered_mode = false;
     u32 tier_slot_stride = 0, tier_l1_slots = 0, tier_gtt_chunk_slots = 0;
     static constexpr u32 tier_stage_slots = 32, pf_nvme_slots = 16;
     static constexpr u32 verify_tile = 9;
+    static constexpr u32 paired_qsa = 32;
     ZeroD2HTierPlanner tier_planner;
     IoUringBankReader uring_reader;
     IoUringBankReader uring_pf[2];
@@ -733,10 +735,10 @@ struct VkEngine::Impl : Compute {
             4ull * (layers - attn_layers) * (ssm_dt_rank * 128 * 128 +
                                              spec_rows * (3 * conv_dim + replay_stride())) +
             (has_ple ? 4ull * spec_rows * 9 * 8192 : 0);
-        const uint64_t vector_bytes = state_bytes + spec_bytes +
-                                      (has_sparse_attn ? (depth / 4) * attn_layers * 128 * 4 : 0) +
-                                      depth * gather_stride * 4 +
-                                      std::max(64u << 20, ((width + 3) & ~3u) * prefill_stride * 4);
+        const uint64_t scratch_bytes = std::max(64u << 20, ((width + 3) & ~3u) * prefill_stride * 4);
+        uint64_t vector_bytes = state_bytes + spec_bytes + scratch_bytes +
+                                (has_sparse_attn ? (depth / 4) * attn_layers * 128 * 4 : 0) +
+                                depth * gather_stride * 4;
         require(weight_bytes <= max_range && kv_bytes <= max_range && vector_bytes <= max_range,
                 "Context or model exceeds storage buffer range");
         require(inputs.embedding.bytes >= uint64_t(embd) * 2 * vocab, "Invalid embedding size");
@@ -749,10 +751,6 @@ struct VkEngine::Impl : Compute {
         const u32 rate = load_rate();
         load_slab(root / "dense.slab", dense, dense_size, rate);
         load_slab(root / "output.slab", dense + output_offset(), output_bytes, rate);
-        vectors = allocate(vector_bytes, storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                           local);
-        data = static_cast<float *>(map(vectors));
         history = allocate(kv_bytes, storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host);
         kv = static_cast<uint8_t *>(map(history));
         readback = allocate(4ull * vocab * spec_rows, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
@@ -814,11 +812,28 @@ struct VkEngine::Impl : Compute {
         for (u32 l = 0; l < layers; ++l)
             if (layer_pinned[l]) pinned_needed += 256ull * strides[l];
         const bool force_tiered = std::getenv("RDNA_3TIER") != nullptr;
-        const uint64_t avail_vram_for_cache = remaining(free_vram(), cache_reserve() + (96ull << 20));
+        const uint64_t avail_vram_for_cache =
+            remaining(free_vram(), vector_bytes + cache_reserve() + (96ull << 20));
         if (force_tiered || (pinned_needed > 0 && pinned_needed + (512ull << 20) > avail_vram_for_cache)) {
             tiered_mode = true;
             std::fill(layer_pinned.begin(), layer_pinned.end(), false);
+            if (!has_sparse_attn) {
+                // Dense decode reads every row. Reuse idle prompt scratch first,
+                // leaving at least half the cache budget and one layer for experts.
+                const uint64_t experts = std::max<uint64_t>(avail_vram_for_cache / 2,
+                                                            256ull * std::ranges::max(strides));
+                const uint64_t live = 4ull * ((spec_rows + 1) & ~1u) * prefill_stride;
+                const uint64_t room = std::min(remaining(avail_vram_for_cache, experts), max_range - vector_bytes);
+                const uint64_t full = 4ull * (attn_layers - 1) * depth * gather_stride;
+                expanded_kv = full + live <= scratch_bytes + room;
+                const uint64_t mirror = expanded_kv ? full : kv_bytes;
+                vector_bytes += std::min(remaining(mirror + live, scratch_bytes), room);
+            }
         }
+        vectors = allocate(vector_bytes, storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                           local);
+        data = static_cast<float *>(map(vectors));
         constexpr int levels[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
         iq4_pairs = alloc(256);
         for (u32 i = 0; i < 256; ++i)
@@ -845,7 +860,9 @@ struct VkEngine::Impl : Compute {
                 }
         }
         gather_at = alloc(depth * gather_stride);
-        tiles_at = alloc(65 * tile_stride);
+        // One 64-way split per concurrent query fits in the 24 MiB state allowance.
+        const u32 tiles = tiered_mode && !has_sparse_attn ? 64 * std::min(spec_rows, verify_tile) : 65;
+        tiles_at = alloc(tiles * tile_stride);
         if (spec_rows > 1) {
             rec_ckpt = alloc((layers - attn_layers) * ssm_dt_rank * 128 * 128);
             if (has_ple) ple_ckpt = alloc(spec_rows * 9 * 8192);
@@ -863,16 +880,20 @@ struct VkEngine::Impl : Compute {
                 "Prefill scratch exceeds buffer");
         // Drafts larger than the register tile retain the two-row fallback.
         kv_mirror = initial + ((spec_rows + 1) & ~1u) * prefill_stride;
-        mirror_depth = std::min<uint64_t>(depth, (vectors.size / 4 - kv_mirror) / (4 * attn_layers * 68)) & ~7u;
+        const uint64_t mirror_words = vectors.size / 4 - kv_mirror;
+        if (expanded_kv)
+            require(mirror_words >= uint64_t(attn_layers - 1) * depth * gather_stride, "KV mirror exceeds buffer");
+        else
+            mirror_depth = std::min<uint64_t>(depth, mirror_words / (4 * attn_layers * 68)) & ~7u;
         VkFenceCreateInfo fi{};
         fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VK_CHECK(vkCreateFence(device, &fi, nullptr, &completed));
         if (const char *profile = std::getenv("RDNA_VERIFY_PROFILE");
-            spec_rows > 1 && profile && std::strcmp(profile, "1") == 0) {
+            profile && std::strcmp(profile, "1") == 0) {
             VkQueryPoolCreateInfo info{};
             info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
             info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            info.queryCount = 4 * layers + 2;
+            info.queryCount = 4 * layers + 2 + 3 * attn_layers;
             verify_ticks.resize(info.queryCount);
             VK_CHECK(vkCreateQueryPool(device, &info, nullptr, &verify_queries));
         }
@@ -931,18 +952,22 @@ struct VkEngine::Impl : Compute {
 
     ~Impl() {
         VK_CHECK(vkDeviceWaitIdle(device));
-        for (const auto &[rows, pass] : verify_passes) {
-            if (!pass.calls) continue;
+        auto report = [&](u32 rows, const DecodePass &pass) {
+            if (!pass.calls) return;
             std::cerr << "[rdna-infer] verify_rows=" << rows << " calls=" << pass.calls
                       << " mean_ms=" << pass.wall_ms / pass.calls;
             if (verify_queries)
                 std::cerr << " ver_pre_ms=" << pass.pre_ms / pass.calls
+                          << " expand_ms=" << pass.expand_ms / pass.calls
+                          << " attention_ms=" << pass.attention_ms / pass.calls
                           << " ver_moe_ms=" << pass.moe_ms / pass.calls
                           << " ver_head_ms=" << pass.head_ms / pass.calls
                           << " ver_record_ms=" << pass.record_ms
                           << " ver_init_record_ms=" << pass.init_record_ms;
             std::cerr << '\n';
-        }
+        };
+        if (verify_queries) report(1, single);
+        for (const auto &[rows, pass] : verify_passes) report(rows, pass);
         if (verify_queries) vkDestroyQueryPool(device, verify_queries, nullptr);
         if (prefill_queries) vkDestroyQueryPool(device, prefill_queries, nullptr);
         for (auto &entry : kernels) vkDestroyPipeline(device, entry.second, nullptr);
@@ -1035,6 +1060,8 @@ struct VkEngine::Impl : Compute {
         auto shader = (prompt || (verifying && !scalar_qsa(name, op)) || (tiered_mode && name == "router")
                            ? "prefill_" : "") + name;
         if (verifying && name == "routed") shader = "verify_routed";
+        if (name == "qsa" && ((op == 10 && (mode & paired_qsa)) || (op == 5 && expanded_kv)))
+            shader = "prefill_qsa";
         if (shader == "prefill_block" || shader == "prefill_gdn_apply" || shader == "router" ||
             shader == "qsa")
             shader = "engine_" + shader;
@@ -1090,7 +1117,7 @@ struct VkEngine::Impl : Compute {
     }
 
     void verify_stamp(u32 index) {
-        if (!verifying || !verify_queries) return;
+        if (!verify_queries || prompt || (!tiered_mode && !verifying)) return;
         begin_compute();
         if (!index) vkCmdResetQueryPool(cmd, verify_queries, 0, verify_ticks.size());
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, verify_queries, index);
@@ -1108,6 +1135,10 @@ struct VkEngine::Impl : Compute {
             pass.moe_ms += ms(4 * l + 2);
         }
         pass.head_ms += ms(4 * layers);
+        for (u32 i = 4 * layers + 2; i < verify_ticks.size(); i += 3) {
+            pass.expand_ms += ms(i);
+            pass.attention_ms += ms(i + 1);
+        }
     }
 
     void dispatch(const std::string &name, u32 op, Args args, u32 rows, u32 mode = 0, bool sync = true,
@@ -1441,6 +1472,11 @@ struct VkEngine::Impl : Compute {
         dispatch("select", 5, args, tiles, 0, false);
     }
 
+    // Layer zero reuses the prompt gather buffer. Later layers occupy idle scratch.
+    u32 expanded_at(u32 index) const {
+        return index ? kv_mirror + (index - 1) * depth * gather_stride : gather_at;
+    }
+
     u32 qsa(u32 x, bool kv_only = false) {
         const u32 attn_idx = layer / full_attn_interval;
         const u32 base = attn_idx * depth * 1088;
@@ -1526,6 +1562,10 @@ struct VkEngine::Impl : Compute {
         }
         u32 gathered = gather_at;
         const u32 dense_flag = has_sparse_attn ? 0u : 16u;
+        const bool paired = !has_sparse_attn && tiered_mode && !prompt;
+        const u32 layout = dense_flag | (paired ? paired_qsa : 0u);
+        const u32 tick = 4 * layers + 2 + 3 * attn_idx;
+        verify_stamp(tick);
         prefill_stamp();
         if (prompt) {
             if (!has_sparse_attn) {
@@ -1537,11 +1577,16 @@ struct VkEngine::Impl : Compute {
                 dispatch("qsa", 5, {gathered, selected, 0, 0, 0, 0, 0, base, depth, position + batch - 1},
                          (batch == 1 ? cells : rows) * 4, batch == 1);
             }
+        } else if (expanded_kv) {
+            // Rejected draft rows are overwritten before they become visible.
+            gathered = expanded_at(attn_idx);
+            launch(5, {gathered, 0, 0, 0, 0, 0, queries}, queries * 4, 0, true, dense_flag, queries - 1);
         } else if (!has_sparse_attn) {
-            launch(5, {gathered, 0}, 2048, 0, true, dense_flag, queries - 1);
+            launch(5, {gathered, 0}, 2048, 0, true, layout, queries - 1);
         } else if (!verifying) {
             launch(5, {gathered, selected}, cells * 4);
         }
+        verify_stamp(tick + 1);
         prefill_stamp();
         const bool blocked = prompt && !has_sparse_attn && batch > 1 && tiered_mode;
         u32 out = alloc(blocked ? tile_stride : q_dim);
@@ -1560,6 +1605,15 @@ struct VkEngine::Impl : Compute {
             }
         } else if (prompt) {
             launch(6, {out, q, gathered, 0, n_head, 0, selected}, n_head / 2, 0, true, dense_flag);
+        } else if (paired) {
+            for (u32 t = 0; t < queries; t += verify_tile) {
+                u32 count = std::min(queries - t, verify_tile);
+                launch(10, {tiles_at, q + t * prefill_stride, gathered, 0, n_head, count},
+                       (n_head / 2) * 64 * count, 0, true, layout, t);
+                for (u32 j = 0; j < count; ++j)
+                    launch(11, {out + (t + j) * prefill_stride, tiles_at + j * 64 * tile_stride, 0, 0, n_head},
+                           q_dim / 8, 0, true, dense_flag, t + j);
+            }
         } else {
             u32 tiles = has_sparse_attn ? (std::min(depth, 2048u) + 31) / 32 + 1 : 64u;
             // Preserve decode's split-K reduction order and reuse its tiles.
@@ -1572,6 +1626,7 @@ struct VkEngine::Impl : Compute {
                 launch(11, {out + off, tiles_at, 0, 0, n_head}, q_dim / 8, 0, true, dense_flag, t);
             }
         }
+        verify_stamp(tick + 2);
         prefill_stamp();
         u32 pre = apply(1, q_dim, out, 64);
         u32 gated = apply(7, q_dim, pre, 0, full);
@@ -1843,9 +1898,9 @@ struct VkEngine::Impl : Compute {
     void record_decode(DecodePass &pass, u32 count) {
         batch = count;
         verifying = count > 1;
+        if (verifying) checkpoint();
+        verify_stamp(0);
         if (verifying) {
-            checkpoint();
-            verify_stamp(0);
             dispatch("block", 18, {initial, dense_size + (has_ple ? width * 2176 : 0), 0, 0, embd},
                      has_hc ? 128 : embd / 64);
         }
@@ -1972,6 +2027,17 @@ struct VkEngine::Impl : Compute {
     }
 
     void mirror_history() {
+        if (expanded_kv) {
+            if (tokens.empty()) return;
+            put(position, tokens.size());
+            for (u32 l = 0; l < attn_layers; ++l)
+                dispatch("qsa", 5, {expanded_at(l), 0, 0, 0, 0, 0, 0, l * depth * 1088, depth, position},
+                         ((tokens.size() + 7) & ~7u) * 4, 16);
+            auto expand = finish(false);
+            submit(expand);
+            vkFreeCommandBuffers(device, pool, 1, &expand);
+            return;
+        }
         u32 rows = std::min<u32>(tokens.size(), mirror_depth);
         if (!rows) return;
         const u32 num_planes = 4 * attn_layers;
@@ -2329,6 +2395,11 @@ struct VkEngine::Impl : Compute {
         if (tiered_mode) {
             const double before = dec.gpu_ms;
             verify_tiered(single, 1);
+            if (verify_queries) {
+                ++single.calls;
+                single.wall_ms += elapsed(start);
+                collect_verify_times(single);
+            }
             dec.cpu_ms += elapsed(start) - (dec.gpu_ms - before);
             if (route_dump.is_open()) ++route_step;
             winner = std::bit_cast<u32>(data[single.win_at + 1]);

@@ -94,15 +94,24 @@ void attention(uint pair, uint lane) {
     uint n_pairs = n_head / 2u;
     uint q_dim = n_head * 256u;
     uint tile_stride = q_dim + 2u * n_head;
+    uint tile = op==10 ? pair/n_pairs : 0;
+    bool paired = (mode & 32u)!=0u;
+    if (paired) {
+        // Adjacent workgroups read the same 32 KV rows for each draft token.
+        uint query = tile%p.b;
+        tile /= p.b;
+        p.f += query;
+        p.x += query*tokenStride;
+        p.dst += query*64*tile_stride;
+    }
     uint completed = dense_gqa ? positions : picked;
     bool tail = !dense_gqa && positions%4!=0;
     uint parts = (completed+31)/32 + uint(tail);
-    uint tile = op==10 ? pair/n_pairs : 0;
     if (tile >= (dense_gqa ? min(parts, 64u) : parts)) return;
     pair %= n_pairs;
-    // Dense prefill groups four row stripes in a quad so they can share
+    // Group four row stripes in a quad so they can share
     // probabilities while accumulating disjoint output columns.
-    bool quads = dense_gqa && op==6;
+    bool quads = dense_gqa && (op==6 || paired);
     uint block = quads ? (lane/4)%8 : lane%8;
     uint stripe = quads ? (lane/32)*4+lane%4 : lane/8;
     uint base = p.y + (pair/(n_pairs/2u))*headStride;
@@ -129,9 +138,10 @@ void attention(uint pair, uint lane) {
     uint p_start = tile;
     uint p_end = op==10 ? (dense_gqa ? parts : tile+1) : parts;
     uint p_step = (op==10 && dense_gqa) ? 64u : 1u;
-    uint head_at = p.dst+256*(2*pair+uint(second));
-    uint stats_at = p.dst+q_dim+4*pair+2*uint(second);
-    if (quads) {
+    uint tile_at = p.dst+tile*tile_stride;
+    uint head_at = tile_at+256*(2*pair+uint(second));
+    uint stats_at = tile_at+q_dim+4*pair+2*uint(second);
+    if (quads && op==6) {
         p_start = p.b;
         if (p.h!=0) p_end = min(p_end,p.h);
         if (p_start!=0) {
@@ -246,13 +256,14 @@ void attention(uint pair, uint lane) {
     }
     if (quads) {
         uint dst = head_at+8*(lane%32);
-        if (p.h!=0 && lane%32==0) {
+        bool partial = op==10 || p.h!=0;
+        if (partial && lane%32==0) {
             v[stats_at] = second ? high.y : high.x;
             v[stats_at+1] = denom;
         }
         for (uint j=0; j<2; ++j)
             for (uint k=0; k<4; ++k)
-                v[dst+4*j+k] = p.h!=0 ? result[j][k] : result[j][k]*(1.0/denom);
+                v[dst+4*j+k] = partial ? result[j][k] : result[j][k]*(1.0/denom);
     } else if (stripe%4==0) {
         uint head = 2*pair+uint(second);
         uint dst = p.dst+tile*tile_stride+256*head;
@@ -536,14 +547,16 @@ void main() {
             float d = unpackHalf2x16(scale)[(addr/2)%2];
             uint dst = p.dst+c_idx*cellStride+head*headStride;
             if (kind==0) {
-#ifdef PREFILL
+#ifndef PREFILL
+                if ((mode & 32u)==0u) {
+                    dst += block*12;
+                    v[dst+lane8] = uintBitsToFloat(packed);
+                    if (lane8==0) v[dst+8] = d;
+                    continue;
+                }
+#endif
                 v[dst+32*(lane8/4)+4*block+lane8%4] = uintBitsToFloat(packed);
                 if (lane8==0) v[dst+64+block] = d;
-#else
-                dst += block*12;
-                v[dst+lane8] = uintBitsToFloat(packed);
-                if (lane8==0) v[dst+8] = d;
-#endif
             } else {
                 vec4 value;
                 for (int k=0; k<4; ++k)
