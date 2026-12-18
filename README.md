@@ -72,25 +72,25 @@ Single-run head-to-head on the same repository bug-fix task (fix streaming compl
 
 `Swift-IQ4_XS` banks are 16.25 GiB, slightly above Linux AMDGPU's default 15.62 GiB GTT cap on 32 GiB RAM. `rdna-infer` pins the overflow layers in VRAM automatically so no kernel boot parameters are needed.
 
-### 5. Matched Terminal-Bench 2.1 accuracy & speed comparison (35B vs 122B)
+### 5. Matched Terminal-Bench 2.1 accuracy & wait-time comparison (35B vs 122B)
 
-Six non-saturated tasks from [Terminal-Bench 2.1](https://github.com/harbor-framework/terminal-bench-2-1/tree/12b7565679ce5006230b820666353673a133db93) (seed `20261216`) run with OpenCode 2.5.1 in isolated rootless containers under a uniform **600 s** agent cap (`build/rdna-infer`, `temp=1.0`, `--chunk 512`, `COMPUTE`, no Vulkan validation layer, `0` thermal trips and `0` repetition loops across all 18 runs):
+Five tasks from [Terminal-Bench 2.1](https://github.com/harbor-framework/terminal-bench-2-1/tree/12b7565679ce5006230b820666353673a133db93) (seed `20261216`) run with OpenCode 2.5.1 in isolated rootless containers on `build/rdna-infer` (`temp=1.0`, `--chunk 512`, `COMPUTE`, no Vulkan validation layer, `0` thermal trips across all 15 runs). No wall-clock cap was imposed on the agent; runs stopped only on completion or hard spiral/stall/thermal guards (120 turns, 6 identical consecutive tool calls, 4 think-loop breaks, 3 consecutive output-cap hits, 300 s stall, 105 C GPU junction, 85 C CPU `Tctl`, 2,048 MiB free VRAM):
 
 | Task (grader checks) | `Swift-35B (IQ4_XS)` | `Ornith-1.5-35B (Q4_K_M)` | `Qwen3.5-122B (IQ2_XXS)` |
 | --- | --- | --- | --- |
-| `fix-git` (2) | **Pass** 2/2 (52 s, 86 tok/s) | **Pass** 2/2 (97 s, 87 tok/s) | **Pass** 2/2 (150 s, 21 tok/s) |
-| `sanitize-git-repo` (3) | **Pass** 3/3 (80 s, 95 tok/s) | **Pass** 3/3 (357 s, 57 tok/s) | **Pass** 3/3 (584 s, 20 tok/s) |
-| `largest-eigenval` (27) | **Pass** 27/27 (149 s, 85 tok/s) | Timeout 25/27 (600 s, 74 tok/s) | Timeout 20/27 (601 s, 22 tok/s) |
-| `custom-memory-heap-crash` (6) | Timeout 5/6 (600 s, 83 tok/s) | **Pass** 6/6 (325 s, 76 tok/s) | Timeout 1/6 (601 s, 24 tok/s) |
-| `db-wal-recovery` (7) | Fail 0/7 (418 s, 86 tok/s) | Timeout 0/7 (600 s, 79 tok/s) | Timeout 0/7 (600 s, 21 tok/s) |
-| `make-mips-interpreter` (3) | Timeout 0/3 (600 s, 80 tok/s) | Timeout 0/3 (600 s, 52 tok/s) | Timeout 0/3 (600 s, 23 tok/s) |
-| **Tasks passed** | **3 / 6** | **3 / 6** | **2 / 6** |
-| **Checks passed** | **37 / 48 (77.1%)** | **36 / 48 (75.0%)** | **26 / 48 (54.2%)** |
-| **Avg time on solved tasks** | **93.5 s** | **259.6 s** | **366.8 s** |
-| **Weighted decode (peak)** | **83.6 tok/s** (116.6) | **71.3 tok/s** (125.7) | **22.3 tok/s** (27.4) |
-| **Peak GPU / min free VRAM** | 86 C / 2,797 MiB | 84 C / 2,604 MiB | 77 C / 2,418 MiB |
+| `fix-git` (2) | **Pass** 2/2 (52 s, 10 t, 86 tok/s) | **Pass** 2/2 (97 s, 16 t, 89 tok/s) | **Pass** 2/2 (150 s, 12 t, 21 tok/s) |
+| `sanitize-git-repo` (3) | **Pass** 3/3 (80 s, 12 t, 96 tok/s) | **Pass** 3/3 (357 s, 19 t, 61 tok/s) | **Pass** 3/3 (584 s, 17 t, 21 tok/s) |
+| `largest-eigenval` (3) | **Pass** 3/3 (149 s, 10 t, 86 tok/s) | Spiral (turns) 0/3 (4,594 s, 120 t, 54 tok/s) | **Pass** 3/3 (2,018 s, 75 t, 21 tok/s) |
+| `custom-memory-heap-crash` (6) | **Pass** 6/6 (533 s, 24 t, 84 tok/s) | **Pass** 6/6 (325 s, 22 t, 77 tok/s) | Fail 4/6 (1,399 s, 51 t, 23 tok/s) |
+| `db-wal-recovery` (7) | Fail 0/7 (418 s, 21 t, 86 tok/s) | Stall 5/7 (2,482 s, 31 t, 54 tok/s) | Spiral (think) 5/7 (1,627 s, 68 t, 24 tok/s) |
+| **Tasks passed** | **4 / 5** | **3 / 5** | **3 / 5** |
+| **Checks passed** | **14 / 21 (66.7%)** | **16 / 21 (76.2%)** | **17 / 21 (81.0%)** |
+| **Avg time on solved tasks** | **203.3 s (3.4 min)** | **259.6 s (4.3 min)** | **917.3 s (15.3 min)** |
+| **Total agent time (5 tasks)** | **1,231 s (20.5 min)** | **7,855 s (130.9 min)** | **5,778 s (96.3 min)** |
+| **Weighted decode (peak)** | **85.5 tok/s** (120.7) | **56.4 tok/s** (125.7) | **22.4 tok/s** (26.1) |
+| **Peak GPU / min free VRAM** | 91 C / 2,797 MiB | 99 C / 2,405 MiB | 93 C / 2,194 MiB |
 
-Under a 10-minute wall-clock budget, 4-bit 35B models beat 2-bit 122B on both tasks solved (3/6 vs 2/6) and total checks (75-77% vs 54%), with `Swift-IQ4_XS` solving tasks 3.9x faster on average. `Qwen3.5-122B (IQ2_XXS)` was token-efficient (1,658 tokens on `fix-git` vs 3,282 for Swift and 6,631 for Ornith, and 20/27 checks on `largest-eigenval` in 18 turns) but ran out of time at ~22 tok/s on longer debugging loops. Three timeouts were close to passing at the 600 s cutoff (`Swift` 5/6 on `custom-memory-heap-crash`, `Ornith` 25/27 and `122B` 20/27 on `largest-eigenval`).
+Removing the wall-clock cap gave `Qwen3.5-122B (IQ2_XXS)` the highest partial-check score (17/21 vs 16/21 for `Ornith` and 14/21 for `Swift`), including solving `largest-eigenval` in 33.6 minutes and passing 5/7 checks on `db-wal-recovery` where `Swift` scored 0/7. On full task solves, 4-bit `Swift-35B (IQ4_XS)` still finished ahead (4/5 vs 3/5) while taking 4.5x less time per solved task (3.4 min vs 15.3 min) and 4.7x less total time across the suite. For interactive coding on a 16 GB card, 4-bit 35B models remain the practical default; 2-bit 122B trades a 4-5x longer wait for modestly higher check completion on harder debugging tasks.
 
 ### 6. Controlled `Swift-IQ3_XXS` probe medians (`vk_slice`, power profile `auto`)
 
