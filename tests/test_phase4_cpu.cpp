@@ -1597,6 +1597,24 @@ void test_prefill_scan() {
     CHECK(scan() == 8 * 192);
     const uint32_t protected_per_layer = p.l1.prot_cap / 8;
     CHECK(scan() <= 8 * (192 - protected_per_layer) - p.l2_gtt.cap - p.l2_ram.cap);
+
+    // Decode overwrites the borrowed tail. Only permanent slots survive.
+    const uint32_t permanent = 512;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        p.resize_l1(permanent);
+        vram.resize(permanent);
+        CHECK(p.l1.prot_count <= p.l1.prot_cap);
+        CHECK(p.l1.prob_count + p.l1.prot_count == permanent);
+        for (uint32_t slot = 0; slot < permanent; ++slot)
+            CHECK(p.l1_slot.at(vram[slot]) == slot);
+        for (auto slot : p.l1_slot) CHECK(slot == SlotLRU::NIL || slot < permanent);
+        scan();
+        p.resize_l1(896);
+        vram.resize(p.l1.cap, SlotLRU::NIL);
+        CHECK(p.l1.prob_count + p.l1.prot_count == p.l1.cap);
+        scan();
+        CHECK(std::ranges::find(vram, SlotLRU::NIL) == vram.end());
+    }
 }
 
 void test_verify_prefetch() {

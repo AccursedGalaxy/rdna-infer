@@ -273,6 +273,7 @@ struct VkEngine::Impl : Compute {
     bool mirror_valid = false, expanded_kv = false;
     bool tiered_mode = false;
     u32 tier_slot_stride = 0, tier_l1_slots = 0, tier_gtt_chunk_slots = 0;
+    u32 tier_banks = 8, prefill_slots = 0, prefill_bank_offset = 0;
     static constexpr u32 tier_stage_slots = 32, pf_nvme_slots = 16;
     static constexpr u32 verify_tile = 9;
     static constexpr u32 paired_qsa = 32;
@@ -386,7 +387,9 @@ struct VkEngine::Impl : Compute {
             available = std::min(available, remaining(total, used));
         if (available != UINT64_MAX) return available;
         // Without live telemetry leave half the heap to other users.
-        return remaining(heap_size / 2, weights.size + vectors.size + 8 * cache.front().size);
+        uint64_t used_bytes = weights.size + vectors.size;
+        for (auto &bank : cache) used_bytes += bank.size;
+        return remaining(heap_size / 2, used_bytes);
     }
 
     void check_reserve() const {
@@ -473,7 +476,7 @@ struct VkEngine::Impl : Compute {
         }
     }
 
-    void init_tiered_cache(const fs::path &root, uint64_t gtt_budget) {
+    void init_tiered_cache(const fs::path &root, uint64_t gtt_budget, uint64_t prompt_bytes, u32 max_range) {
         u32 max_stride = 0;
         for (u32 s : strides) max_stride = std::max(max_stride, s);
         tier_slot_stride = max_stride;
@@ -483,12 +486,23 @@ struct VkEngine::Impl : Compute {
         require(l1_rows >= 32, "Insufficient VRAM for 3-tier L1 expert cache (need >= 256 slots)");
         tier_l1_slots = l1_rows * 8;
         counters.cache_slots = tier_l1_slots;
-        const uint64_t bank_bytes = uint64_t(l1_rows) * tier_slot_stride;
-        for (auto &b : cache)
-            b = allocate(bank_bytes,
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        // Bank 7 can address the unused tail of vectors until decode expands KV.
+        // Keep permanent slot numbers stable across prefill and generation.
+        const uint64_t offset = (prompt_bytes + 4095) & ~4095ull;
+        if (expanded_kv && tier_l1_slots < total_experts && remaining(vectors.size, offset) >= tier_slot_stride &&
+            uint64_t((tier_l1_slots + 6) / 7) * tier_slot_stride <= max_range) {
+            tier_banks = 7;
+            prefill_bank_offset = offset;
+            prefill_slots = std::min<uint64_t>(total_experts - tier_l1_slots,
+                                                (vectors.size - offset) / tier_slot_stride);
+        }
+        for (u32 b = 0; b < tier_banks; ++b) {
+            const u32 rows = (tier_l1_slots + tier_banks - 1 - b) / tier_banks;
+            cache[b] = allocate(uint64_t(rows) * tier_slot_stride,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
 
         // Demand and speculative transfers have independent staging buffers.
         const size_t stage_bytes = size_t(tier_stage_slots) * tier_slot_stride;
@@ -555,15 +569,26 @@ struct VkEngine::Impl : Compute {
             route_dump.open(fs::path(dump_dir) / "routes.csv", std::ios::trunc);
         }
         std::cerr << "[rdna-infer] 3-tier zero-D2H cache: L1=" << tier_l1_slots << " VRAM ("
-                  << (uint64_t(tier_l1_slots) * tier_slot_stride >> 20) << " MiB), L2-GTT=" << l2_gtt_slots
+                  << (uint64_t(tier_l1_slots) * tier_slot_stride >> 20) << " MiB), prefill_extra=" << prefill_slots
+                  << ", L2-GTT=" << l2_gtt_slots
                   << " (" << (uint64_t(l2_gtt_slots) * tier_slot_stride >> 20) << " MiB), L2-RAM=" << l2_ram_slots
                   << " (" << (uint64_t(l2_ram_slots) * tier_slot_stride >> 20) << " MiB), L2_total="
                   << (l2_gtt_slots + l2_ram_slots) << "/" << total_experts << " experts\n";
     }
 
-    u32 tier_slot_address(u32 l1_slot) const {
-        u32 page = (l1_slot / 8) * (tier_slot_stride / 4096);
-        return (page << 3) | (l1_slot & 7u);
+    u32 tier_slot_address(u32 slot) const {
+        const bool borrowed = slot >= tier_l1_slots;
+        const u32 bank = borrowed ? 7 : slot % tier_banks;
+        const u32 offset = borrowed ? prefill_bank_offset + (slot - tier_l1_slots) * tier_slot_stride
+                                    : (slot / tier_banks) * tier_slot_stride;
+        return (offset / 4096 << 3) | bank;
+    }
+
+    void upload_slot(VkCommandBuffer cmd, VkBuffer src, uint64_t src_off, u32 slot) const {
+        const u32 address = tier_slot_address(slot);
+        VkBufferCopy reg{src_off, uint64_t(address >> 3) * 4096, tier_slot_stride};
+        const auto dst = slot >= tier_l1_slots ? vectors.handle : cache[address & 7u].handle;
+        vkCmdCopyBuffer(cmd, src, dst, 1, &reg);
     }
 
     uint8_t *l2_gtt_ptr(u32 gtt_slot) const {
@@ -664,8 +689,7 @@ struct VkEngine::Impl : Compute {
                     if (!in_wave(h.src_slot)) continue;
                     src_off = uint64_t(h.src_slot - base) * tier_slot_stride;
                 }
-                VkBufferCopy reg{src_off, uint64_t(h.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
-                vkCmdCopyBuffer(tier_copy_cmd, src_buf, cache[h.l1_slot & 7u].handle, 1, &reg);
+                upload_slot(tier_copy_cmd, src_buf, src_off, h.l1_slot);
             }
             barrier(tier_copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -811,6 +835,7 @@ struct VkEngine::Impl : Compute {
         uint64_t pinned_needed = 0;
         for (u32 l = 0; l < layers; ++l)
             if (layer_pinned[l]) pinned_needed += 256ull * strides[l];
+        const uint64_t prompt_bytes = vector_bytes;
         const bool force_tiered = std::getenv("RDNA_3TIER") != nullptr;
         const uint64_t avail_vram_for_cache =
             remaining(free_vram(), vector_bytes + cache_reserve() + (96ull << 20));
@@ -876,7 +901,7 @@ struct VkEngine::Impl : Compute {
         }
         initial = alloc(has_hc ? 8192 : embd);
         scratch = cursor;
-        require(initial + ((width + 3) & ~3u) * prefill_stride <= vectors.size / 4,
+        require(initial + ((width + 3) & ~3u) * prefill_stride <= prompt_bytes / 4,
                 "Prefill scratch exceeds buffer");
         // Drafts larger than the register tile retain the two-row fallback.
         kv_mirror = initial + ((spec_rows + 1) & ~1u) * prefill_stride;
@@ -907,7 +932,7 @@ struct VkEngine::Impl : Compute {
                 prefill_ticks.resize(info.queryCount);
                 VK_CHECK(vkCreateQueryPool(device, &info, nullptr, &prefill_queries));
             }
-            init_tiered_cache(root, gtt_budget);
+            init_tiered_cache(root, gtt_budget, prompt_bytes, max_range);
             dummy_bank = allocate(4096, storage, host);
             banks.assign(layers, dummy_bank);
         } else {
@@ -930,7 +955,9 @@ struct VkEngine::Impl : Compute {
             for (u32 l = 0; l < layers; ++l)
                 if (layer_pinned[l]) banks[l] = first_unpinned;
         }
-        bind_buffers(sizeof(Args), history, &cache, banks);
+        auto bindings = cache;
+        if (tier_banks == 7) bindings.back() = vectors;
+        bind_buffers(sizeof(Args), history, &bindings, banks);
         reset();
         record_decode(single, 1);
         // Include short matches and drafts clamped by the token or context limit.
@@ -2028,6 +2055,7 @@ struct VkEngine::Impl : Compute {
 
     void mirror_history() {
         if (expanded_kv) {
+            tier_planner.resize_l1(tier_l1_slots);
             if (tokens.empty()) return;
             put(position, tokens.size());
             for (u32 l = 0; l < attn_layers; ++l)
@@ -2070,8 +2098,7 @@ struct VkEngine::Impl : Compute {
                 std::tie(src_buf, src_off) = l2_gtt_loc(job.src_slot);
             else
                 src_off = uint64_t(next_stage++) * tier_slot_stride;
-            VkBufferCopy reg{src_off, uint64_t(job.l1_slot / 8) * tier_slot_stride, tier_slot_stride};
-            vkCmdCopyBuffer(copy, src_buf, cache[job.l1_slot & 7u].handle, 1, &reg);
+            upload_slot(copy, src_buf, src_off, job.l1_slot);
         }
         VK_CHECK(vkEndCommandBuffer(copy));
         VkSubmitInfo pf_si{};
@@ -2483,6 +2510,7 @@ struct VkEngine::Impl : Compute {
                                           const CheckCancel &check) {
         mirror_valid = false;
         const u32 total = ids.size();
+        if (total - prefix > chunk) tier_planner.resize_l1(tier_l1_slots + prefill_slots);
         tokens.assign(ids.begin(), ids.end());
         const u32 embd_bytes = embd * 2;
         ExpertRoutes routes;

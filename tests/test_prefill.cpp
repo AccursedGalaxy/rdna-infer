@@ -122,7 +122,7 @@ void check_restore(rdna::Engine &engine, std::span<const uint32_t> prefix, uint3
 int main(int argc, char **argv) try {
     if (argc < 7) throw std::invalid_argument(
         "usage: test_prefill MODEL IDS.bin fast|stable|default CHUNK|default write|check REFERENCE "
-        "[--verify] [[--restore] [--decode] SPLIT ...]\n"
+        "[--ctx N] [--verify] [[--restore] [--decode] SPLIT ...]\n"
         "--decode consumes tokens from the previous split up to SPLIT one at a time");
     rdna::EngineConfig cfg;
     cfg.model_dir = argv[1];
@@ -151,6 +151,12 @@ int main(int argc, char **argv) try {
     uint32_t restore = 0;
     bool verify_drafts = false;
     for (int i = 7; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--ctx") {
+            if (++i == argc) throw std::invalid_argument("Missing context size");
+            cfg.max_context = number(argv[i]);
+            if (cfg.max_context < ids.size()) throw std::invalid_argument("Context shorter than prompt");
+            continue;
+        }
         if (std::string_view(argv[i]) == "--verify") {
             verify_drafts = true;
             continue;

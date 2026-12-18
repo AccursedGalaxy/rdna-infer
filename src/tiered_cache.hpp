@@ -536,6 +536,24 @@ struct ZeroD2HTierPlanner {
         epoch = 1;
     }
 
+    // Between batches only. The temporary tail shares storage with decode history.
+    void resize_l1(uint32_t slots) {
+        if (slots == l1.cap) return;
+        for (uint32_t s = slots; s < l1.cap; ++s) {
+            if (l1.key[s] != SlotLRU::NIL) l1_slot[l1.key[s]] = SlotLRU::NIL;
+            l1.unlink(s);
+        }
+        l1.prev.resize(slots, SlotLRU::NIL);
+        l1.next.resize(slots, SlotLRU::NIL);
+        l1.key.resize(slots, SlotLRU::NIL);
+        l1.pin.resize(slots, 0);
+        l1.seg.resize(slots, 0);
+        for (uint32_t s = l1.cap; s < slots; ++s) l1.push_mru(s, 0);
+        l1.cap = slots;
+        l1.prot_cap = slots * 70 / 100;
+        while (l1.prot_count > l1.prot_cap) l1.insert_prob(l1.prot_head);
+    }
+
     // NVMe writes span two resolve epochs. Neither demand nor hints may reuse the destination.
     uint32_t ram_victim() const {
         for (auto s = l2_ram.head; s != SlotLRU::NIL; s = l2_ram.next[s])
