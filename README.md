@@ -188,25 +188,32 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
   ./build/vk_slice bench runs/phase1b runs/phase2-deep-context/c16 runs/phase2-deep-context/c16 79
 ```
 
-## Multi-model, 122B frontier MoE, and self-speculation (RX 6800 XT)
+## Multi-model, 122B MoE, and self-speculation (RX 6800 XT)
 
-All runs below used the same single AMD Radeon RX 6800 XT (16,368 MiB VRAM) + Ryzen 7 5800X + 32 GiB DDR4 + NVMe host with stock Linux GTT (no kernel boot tweaks), `uring=1`, `val_errors=0` under `VK_LAYER_KHRONOS_validation`, and 0 ACO SGPR/VGPR spills or scratch bytes.
+All runs below used the same single AMD Radeon RX 6800 XT (`gfx1030`, 16,368 MiB VRAM) + Ryzen 7 5800X + 32 GiB DDR4 + NVMe host with stock Linux GTT (no kernel boot tweaks), `Mesa 26.2.5-arch1.1` (Vulkan `1.4.354`), `amdgpu` power profile `COMPUTE`, `pp_dpm_mclk` at `1000 MHz`, `io_uring` enabled, `val_errors=0` under `VK_LAYER_KHRONOS_validation` on correctness runs, and 0 ACO SGPR/VGPR spills or scratch bytes.
 
-### `Qwen3.5-122B-A10B-UD-IQ2_XXS` (35 GiB GGUF / 30.09 GiB experts) vs `llama.cpp`
+### `Qwen3.5-122B-A10B-UD-IQ2_XXS` (35 GiB GGUF / 30.09 GiB experts) vs `llama.cpp` (`9a0a0c9`, Vulkan + `moe-cache`)
 
-| Metric | `llama.cpp` (Vulkan, `-c 4096 -ncmoe 37 -t 8`) | `rdna-infer` (`uring=1`, 3-tier + self-spec) | Speedup |
-| --- | ---: | ---: | ---: |
-| Cold startup | 16.52 s | ~2.5 s | ~6.6x |
-| Decode (cold Turn 1) | 4.64 tok/s | 23.3-23.9 tok/s | 5.0-5.2x |
-| Decode (warm code edits) | 4.64 tok/s | 28.0-30.3 tok/s | 6.0-6.5x |
-| Prefill (4K-16K) | 2.60 tok/s (33 tok) | 136.8-163.0 tok/s | 50x+ |
-| Peak CPU `Tctl` | 75.9 C | 48.1 C | 27.8 C cooler |
-| Peak GPU junction | 75 C | 66-76 C | - |
-| Min free VRAM | 3,616 MiB (`-c 4096`) | 2,184-2,250 MiB | >= 2,048 MiB target |
+Matched 3-turn C++20 coding conversation over HTTP `/v1/chat/completions` (`4,407` Turn-1 prompt tokens, `16,384` context, `temperature=0`, `max_tokens=256` per turn, thinking off, `>= 2,048 MiB` free VRAM guard). Both engines ran the same `Qwen3.5-122B-A10B-UD-IQ2_XXS` weights. On `llama.cpp` (`9a0a0c9`), `--moe-cache-mib 7680` and `8192` tripped the 2,048 MiB free VRAM floor during allocation; `6144` (default 4 slots) and `7168` (`-np 1`) both ran cleanly, and `--moe-cache-cpu-share 0.5` was slower (`7.31-10.24 tok/s`, `134.80 s` total).
 
-At 16K context (`16,434` prompt tokens), `Qwen3.5-122B` retrieved the planted needle verbatim (`136.8 tok/s` cold prefill, `24.19 tok/s` warm 16K decode, `2,122 MiB` min free VRAM, `84 C` peak junction). Cold 128K prefill on `Qwen3.5-122B` is currently bottlenecked by repeated PCIe reads of the full dense-GQA host KV cache per chunk (slowing to ~30 tok/s past 80K); tiling host-KV reads in VRAM is tracked as a follow-up.
+| Metric | `llama.cpp` `9a0a0c9` (`-cmoe --moe-cache-mib 6144`) | `llama.cpp` `9a0a0c9` (`-np 1 --moe-cache-mib 7168`) | `rdna-infer` (`--no-spec`) | `rdna-infer` (default self-spec) |
+| --- | ---: | ---: | ---: | ---: |
+| Server startup | 16.81 s | 14.58 s | 10.85 s cold / 2.51 s warm FS | 3.01 s warm FS |
+| Turn 1 cold 4.4K TTFT | 36.24 s (122 tok/s) | 35.30 s (125 tok/s) | 26.02 s (169 tok/s) | 26.77 s (165 tok/s) |
+| Turns 2-3 warm TTFT | 4.92-5.45 s | 5.10-5.80 s | 1.19-1.31 s | 1.17-1.27 s |
+| Decode (Turns 1 / 2 / 3) | 11.39 / 12.66 / 12.09 tok/s | 11.50 / 11.54 / 12.09 tok/s | 25.08 / 24.08 / 22.63 tok/s | 24.51 / 22.57 / 21.94 tok/s |
+| Total 3-turn time (768 gen tok) | 110.23 s | 111.56 s | 60.53 s (1.82x) | 62.53 s (1.76x) |
+| Peak GPU junction / CPU `Tctl` | 67 C / 70.6 C | 67 C / 70.4 C | 69 C / 69.5 C | 69 C / 49.8 C |
+| Min free VRAM | 3,440 MiB | 2,861 MiB | 2,359 MiB | 2,428 MiB |
 
-### Adaptive-K n-gram self-speculation across models (3-turn coding refactor, `temp=0`)
+On this greenfield code-writing prompt, `rdna-infer --no-spec` ran 1.9-2.2x faster on decode and 1.82x faster end-to-end than `llama.cpp` with Vulkan `moe-cache`. N-gram self-speculation carries a small overhead when generating brand-new code (21.9-24.5 vs 22.6-25.1 tok/s) and speeds up repetitive code-editing turns to 28.8-30.4 tok/s.
+
+### `Qwen3.5-122B` long-context scaling (16K and 122K)
+
+- **16K needle retrieval (`16,434` prompt tokens):** retrieved the planted needle verbatim after cold prefill at `136.8 tok/s`, reused `16,446` prefix tokens on Turn 2 in `1.17 s`, and decoded at `24.19 tok/s` (`84 C` peak junction, `2,122 MiB` min free VRAM).
+- **122K coding prompt (`121,829` prompt tokens, `--ctx 147456`, `--no-think`):** processed the cold prompt in `874.16 s` (`139.37 tok/s`) by tiling dense attention and borrowing 905 expanded-KV slots for experts during prefill, reused `122,771` tokens on Turn 2 in `1.87 s`, and generated two replies at `16.27` and `17.70 tok/s` (`96 C` peak junction, `68.6 C` CPU, `13,941 MiB` peak device VRAM, `2,426 MiB` min free VRAM). Replaying the 121,827-token prefix matched all 38,489,600 recomputed logits byte for byte with zero validation errors.
+
+### Adaptive-K n-gram self-speculation on code edits (3-turn refactor, `temp=0`)
 
 | Model | Turn 1 (cold) | Turn 2 (edit) | Turn 3 (edit) | Peak verify (`rows=9`) | Free VRAM | Peak junction |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -214,8 +221,8 @@ At 16K context (`16,434` prompt tokens), `Qwen3.5-122B` retrieved the planted ne
 | `Swift-IQ4_XS` (35B) | 89.8 tok/s | 125.6 tok/s | 170.5 tok/s | 39.2 ms (229.6 tok/s) | 2,354 MiB | 83 C |
 | `Ornith-1.5-35B` (`Q4_K_M`, `--validate` ON) | 97.6 tok/s | 114.6 tok/s | 130.4 tok/s | 38.9 ms | 2,349 MiB | 75 C |
 
-On `Qwen3.5-122B`, all 10 `test_prefill --verify` cases (`rows=2..9`, `accepted=0`, partial, and full `accepted=8`) passed byte-for-byte (`exact=1`), and the 3-turn 1,533-token greedy benchmark matched `--no-spec` byte-for-byte (`cmp`).
+On `Qwen3.5-122B`, all 10 `test_prefill --verify` cases (`rows=2..9`, `accepted=0`, partial, and full `accepted=8`) passed byte for byte (`exact=1`), and the 3-turn 1,533-token greedy benchmark matched `--no-spec` byte for byte (`cmp`).
 
 ## Status
 
-`rdna-infer` supports `qwen4exp` (`Swift` 35B `IQ3_XXS`/`IQ4_XS`) and `qwen35moe` (`Ornith` 35B `Q4_K_M`, `Qwen3.5-122B-A10B` `IQ2_XXS`) with native C++20 CLI + OpenAI-compatible serving, prefix caching, 3-tier Zero-D2H streaming (`VRAM -> RAM/GTT -> NVMe io_uring`), dual-horizon residual prefetch, and adaptive-K exact n-gram self-speculative decoding enabled by default (`--no-spec` to disable). See `STATUS.md` for the detailed milestone log and backlog.
+`rdna-infer` supports `qwen4exp` (`Swift` 35B `IQ3_XXS`/`IQ4_XS`) and `qwen35moe` (`Ornith` 35B `Q4_K_M`, `Qwen3.5-122B-A10B` `IQ2_XXS`) with a native C++20 CLI and OpenAI-compatible HTTP server, prefix caching, 3-tier Zero-D2H streaming (`VRAM -> RAM/GTT -> NVMe io_uring`), dual-horizon residual prefetch, and adaptive-K exact n-gram self-speculation (`--no-spec` to disable). See [STATUS.md](STATUS.md) for the full milestone log and [docs/daily-coding.md](docs/daily-coding.md) for daily operating notes and limits.
