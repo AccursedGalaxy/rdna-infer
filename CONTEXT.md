@@ -2,6 +2,8 @@
 
 See [daily coding notes](docs/daily-coding.md) for the 122B measurements, GPU ownership rules, coding reliability checks and competitor comparisons.
 
+Before quoting Phase 6 timings, read the [Strata comparison limits](docs/daily-coding.md#strata-on-the-rx-6800-xt). The controlled OpenCode trials capped each server at 60% of one CPU core. Strata attempted zero drafts. Its uncapped trial ended at the CPU temperature limit.
+
 ## Goal
 Build a small, ruthless, bare-metal Vulkan inference engine in C++20 (zero `ggml`, direct Vulkan C API, offline GPU-packed weights, hand-tuned SPIR-V verified against Mesa RADV ACO ISA) that delivers >2x real decode throughput (and major end-to-end gains) over stock `llama.cpp` for large MoE coding models on consumer 16 GB AMD GPUs at 128K–256K context.
 

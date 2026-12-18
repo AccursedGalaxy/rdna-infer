@@ -72,19 +72,25 @@ Single-run head-to-head on the same repository bug-fix task (fix streaming compl
 
 `Swift-IQ4_XS` banks are 16.25 GiB, slightly above Linux AMDGPU's default 15.62 GiB GTT cap on 32 GiB RAM. `rdna-infer` pins the overflow layers in VRAM automatically so no kernel boot parameters are needed.
 
-### 5. Live Terminal-Bench 2.1 checks (`Swift-IQ3_XXS`, 262K ctx)
+### 5. Matched Terminal-Bench 2.1 accuracy & speed comparison (35B vs 122B)
 
-Measured with `build/rdna-infer` (`temp=1.0`, `--chunk 512`, `ctx=262144`, `vram-reserve-mb=2500`, `COMPUTE` power profile, no Vulkan validation layer):
+Six non-saturated tasks from [Terminal-Bench 2.1](https://github.com/harbor-framework/terminal-bench-2-1/tree/12b7565679ce5006230b820666353673a133db93) (seed `20261216`) run with OpenCode 2.5.1 in isolated rootless containers under a uniform **600 s** agent cap (`build/rdna-infer`, `temp=1.0`, `--chunk 512`, `COMPUTE`, no Vulkan validation layer, `0` thermal trips and `0` repetition loops across all 18 runs):
 
-| Task (Terminal-Bench 2.1) | Effort | Outcome | Agent time | Turns | Loop breaks | Peak GPU / CPU |
-| --- | --- | --- | ---: | ---: | ---: | --- |
-| `fix-git` | `low` | Pass (1.0) | 33.0 s | 13 | 0 | 69 C / 40 C |
-| `fix-git` | `high` | Pass (1.0) | 62.8 s | 14 | 0 | 72 C / 37 C |
-| `multi-source-data-merger` | `low` | Pass (1.0) | 38.0 s | 7 | 0 | 69 C / 40 C |
-| `multi-source-data-merger` | `high` | Pass (1.0) | 54.5 s | 6 | 0 | 70 C / 40 C |
-| `largest-eigenval` | `low` | Timeout (16/27) | 900.2 s | 71 | 0 | 89 C / 38 C |
+| Task (grader checks) | `Swift-35B (IQ4_XS)` | `Ornith-1.5-35B (Q4_K_M)` | `Qwen3.5-122B (IQ2_XXS)` |
+| --- | --- | --- | --- |
+| `fix-git` (2) | **Pass** 2/2 (52 s, 86 tok/s) | **Pass** 2/2 (97 s, 87 tok/s) | **Pass** 2/2 (150 s, 21 tok/s) |
+| `sanitize-git-repo` (3) | **Pass** 3/3 (80 s, 95 tok/s) | **Pass** 3/3 (357 s, 57 tok/s) | **Pass** 3/3 (584 s, 20 tok/s) |
+| `largest-eigenval` (27) | **Pass** 27/27 (149 s, 85 tok/s) | Timeout 25/27 (600 s, 74 tok/s) | Timeout 20/27 (601 s, 22 tok/s) |
+| `custom-memory-heap-crash` (6) | Timeout 5/6 (600 s, 83 tok/s) | **Pass** 6/6 (325 s, 76 tok/s) | Timeout 1/6 (601 s, 24 tok/s) |
+| `db-wal-recovery` (7) | Fail 0/7 (418 s, 86 tok/s) | Timeout 0/7 (600 s, 79 tok/s) | Timeout 0/7 (600 s, 21 tok/s) |
+| `make-mips-interpreter` (3) | Timeout 0/3 (600 s, 80 tok/s) | Timeout 0/3 (600 s, 52 tok/s) | Timeout 0/3 (600 s, 23 tok/s) |
+| **Tasks passed** | **3 / 6** | **3 / 6** | **2 / 6** |
+| **Checks passed** | **37 / 48 (77.1%)** | **36 / 48 (75.0%)** | **26 / 48 (54.2%)** |
+| **Avg time on solved tasks** | **93.5 s** | **259.6 s** | **366.8 s** |
+| **Weighted decode (peak)** | **83.6 tok/s** (116.6) | **71.3 tok/s** (125.7) | **22.3 tok/s** (27.4) |
+| **Peak GPU / min free VRAM** | 86 C / 2,797 MiB | 84 C / 2,604 MiB | 77 C / 2,418 MiB |
 
-Server startup took 5.8-6.0 s, decode ran at 92-103 tok/s up to 104K context with `>= 2,623 MiB` free VRAM, and zero repetition loops occurred across 127 turns.
+Under a 10-minute wall-clock budget, 4-bit 35B models beat 2-bit 122B on both tasks solved (3/6 vs 2/6) and total checks (75-77% vs 54%), with `Swift-IQ4_XS` solving tasks 3.9x faster on average. `Qwen3.5-122B (IQ2_XXS)` was token-efficient (1,658 tokens on `fix-git` vs 3,282 for Swift and 6,631 for Ornith, and 20/27 checks on `largest-eigenval` in 18 turns) but ran out of time at ~22 tok/s on longer debugging loops. Three timeouts were close to passing at the 600 s cutoff (`Swift` 5/6 on `custom-memory-heap-crash`, `Ornith` 25/27 and `122B` 20/27 on `largest-eigenval`).
 
 ### 6. Controlled `Swift-IQ3_XXS` probe medians (`vk_slice`, power profile `auto`)
 
@@ -107,6 +113,8 @@ Three fresh processes per workload on `Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` with
 - **Hand-tuned SPIR-V kernels (`shaders/`):** `v_dot4_i32_i8` tiled dense GEMMs (`mmq64`, `mmq`), 2-row-per-thread grouped MoE tiles (`moe_gu`, `moe`), folded WY-GDN recurrence (`gdn_prepare`, `gdn_apply`), and GQA attention (`qsa`).
 
 ## Build
+
+> **Fastest setup:** Point your coding agent at [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) and ask it to check your AMD GPU, install dependencies, build, and smoke-test `rdna-infer` for your system.
 
 Requires CMake 3.20+, a C++20 compiler, Vulkan headers and loader, `liburing` (`liburing-dev` on Debian/Ubuntu), `glslc`, and `spirv-val`.
 
@@ -182,6 +190,8 @@ The server keeps up to three recent system prefixes in host RAM within `--prefix
 
 ## Documentation
 
+- [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md): agent-assisted setup guide for Linux + AMD RADV hosts
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): technical deep-dive on the 3-tier cache, dual-horizon prefetch, self-speculation, and ACO-verified shaders
 - [STATUS.md](STATUS.md): milestone log and measured results
 - [docs/daily-coding.md](docs/daily-coding.md): 122B daily coding findings, GPU ownership rules, and competitor notes
 - [docs/FRONTIER_122B_PLAN.md](docs/FRONTIER_122B_PLAN.md): 3-tier memory architecture and scaling roadmap

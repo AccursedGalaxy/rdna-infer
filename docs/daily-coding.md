@@ -56,7 +56,25 @@ The older local 122B llama.cpp Vulkan run reached 4.64 tok/s with `-c 4096 -ncmo
 | [llama.cpp Vulkan field report](https://github.com/ggml-org/llama.cpp/discussions/31839) | Strix Halo, 128 GB unified memory, IQ4_XS | 23.1–23.6 tok/s |
 | [KTransformers benchmark](https://github.com/kvcache-ai/ktransformers/issues/1914) | RTX 5090, EPYC host, FP8, single GPU configuration | 22.1–24.4 tok/s through 4K |
 
-The separate moe-cache plugin provides the closest comparison by precision and memory capacity. It processed appended chunks at 176–215 tok/s and generated 128 greedy tokens at each depth. Our full prompt averaged 139.37 tok/s and our longer replies generated faster. Hardware, OS, cache state and prompt schedules differ. No same-machine ranking follows from those numbers. [Strata](https://github.com/Niko1221/Strata) is also worth testing on shared 35B models. Confirm support for each exact model and quant before scheduling comparisons.
+The separate moe-cache plugin provides the closest comparison by precision and memory capacity. It processed appended chunks at 176–215 tok/s and generated 128 greedy tokens at each depth. Our full prompt averaged 139.37 tok/s and our longer replies generated faster. Hardware, OS, cache state and prompt schedules differ. No same-machine ranking follows from those numbers.
+
+### Strata on the RX 6800 XT
+
+Use the December 16 OpenCode results to judge how Strata served Swift under our background workload. They cannot establish a speedup over tuned Strata. The local pack omitted the multi-token prediction (MTP) block. Despite `--spec 2`, the streaming and replay logs recorded zero draft attempts.
+
+| Setting | Local OpenCode trials | [Community benchmark, issue 8438](https://github.com/Niko1221/Strata/issues/8438) |
+|---|---|---|
+| Engine and model | Strata 0.1.81, Swift IQ3_XXS | Strata 0.1.74.1, Unsloth Qwen4 IQ3_XXS or Q4_K_XL |
+| Prompt chunk and KV precision | 256 tokens, INT8 | 8,192 tokens, FP16 |
+| VRAM reserve and expert misses | 3,072 MiB, GPU handles all misses | 512 MiB, CPU and GPU share misses |
+| Host | 32 GiB RAM, one pool worker | 60.7 GiB RAM, 32 GiB process limit for IQ3 |
+| Workload | OpenCode tool calls, low reasoning effort | Two runs per shape, temperature zero, reasoning off, MTP enabled |
+
+With the server limited to 60% of one CPU core, Strata generated 17.6–18.6 tok/s on the streaming fix and 16–23 tok/s on the replay. Reading 10,690 new prompt tokens took 55.25 s. Without the quota, Strata reported 53.3 tok/s for one 78-token response. The guard stopped the second prompt at 85°C CPU. The uncapped run gives no sustained rate.
+
+The community tester reported 106 tok/s on IQ3 with 95.1% draft acceptance and 102.2 tok/s on Q4 with 92.7% acceptance. The 1,891 tok/s prompt result was Q4 at 4.6K input tokens. IQ3 reached 1,275 tok/s at that depth. These runs differ in several settings at once, so the gap cannot be attributed to any one of them.
+
+For a direct comparison, match the weights, prompts, sampling and resource limits. Report draft attempts and acceptance alongside prompt time, generation speed and time to a correct patch. Keep the project's thermal and VRAM limits in place. Local evidence is in `runs/phase6/opencode/` under `DEEP.md`, `COMPARISON.md`, `COMPUTE.md` and `build-audit.md`.
 
 ## What to measure next
 
