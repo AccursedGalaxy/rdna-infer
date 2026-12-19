@@ -8,18 +8,21 @@ Bare-metal C++20 Vulkan inference engine for running large Mixture-of-Experts co
 
 You can build and run the offline tests on Linux without a GPU. Inference requires AMD Mesa RADV. The RX 6800 XT is the verified card. See [Issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1) for other GPUs.
 
-It talks to the Vulkan C API directly with no `ggml`, no runtime GGUF loader, and no ROCm stack. Weights are packed once offline into 4 KiB-aligned slabs (`tools/pack_slab.py`). Models that fit in host GTT stream cold experts straight over PCIe; larger models (such as 122B MoEs on 32 GiB RAM) switch automatically to an exclusive 3-tier cache (`VRAM L1 -> RAM/GTT L2 -> NVMe L3` via `io_uring`) with zero kernel boot tweaks. KV history stays in host RAM, and every compute shader is written in GLSL and verified against Mesa RADV ACO disassembly.
-
 ## Benchmarks
 
-All numbers below were measured on one desktop machine: AMD Radeon RX 6800 XT (`gfx1030`, 16,368 MiB VRAM, PCIe 4.0 x16), Ryzen 7 5800X, 32 GiB DDR4 (stock Linux 15.62 GiB GTT cap), NVMe SSD, `Mesa 26.2.5-arch1.1` (`1000 MHz` MCLK), keeping `>= 2,048 MiB` free device-wide VRAM at all times. Results are specific to this hardware and should not be extrapolated to untested GPUs.
+[![Median decode on one RX 6800 XT, in tokens per second. Swift 35B reached 102.3 with rdna-infer and 33.6 with llama.cpp. Qwen3.5 122B reached 24.1 and 12.1 respectively.](docs/decode-speed.png)](docs/BENCHMARKS.md)
+
+Each pair used the same weights and task. The chart shows [median decode speed across all turns](docs/BENCHMARKS.md#reading-the-chart). The 35B task was an OpenCode bug fix. The 122B task was a three-turn coding chat with `--no-spec` on rdna-infer and a 6,144 MiB MoE cache on llama.cpp.
+
+All results come from one RX 6800 XT (`gfx1030`, 16,368 MiB VRAM, PCIe 4.0 x16) with a Ryzen 7 5800X, 32 GiB DDR4, NVMe SSD and Mesa 26.2.5-arch1.1 (1,000 MHz MCLK). The system used the stock 15.62 GiB GTT cap and kept at least 2,048 MiB of VRAM free.
 
 | Model & Workload | Decode | Code-Edit Decode | Prefill | `llama.cpp` Baseline | Min Free VRAM |
 | --- | ---: | ---: | ---: | --- | ---: |
 | `Qwen3.5-122B` (`IQ2_XXS`, 4.4K 3-turn) | **22.6–25.1 tok/s** | **30.4 tok/s** | 169 tok/s | 11.4–12.7 tok/s (**1.82x** total) | 2,359 MiB |
 | `Qwen3.5-122B` (`IQ2_XXS`, 122K ctx) | **16.3–17.7 tok/s** | — | 139 tok/s | — | 2,426 MiB |
-| `Swift-35B` (`IQ4_XS`, OpenCode 262K) | **79–87 tok/s** | **170.5 tok/s** | 10.7K in 12.2 s | 33.3–33.9 tok/s (`IQ3_XXS`, **1.89x** wall) | 2,686 MiB |
-| `Swift-35B` (`IQ3_XXS`, 16K / 128K) | **97–104** / **91–94 tok/s** | — | 1,330 tok/s | 29.4–33.9 tok/s (**~3.3x** decode) | 2,227 MiB |
+| `Swift-35B` (`IQ3_XXS`, OpenCode 262K limit) | **98.6–103.6 tok/s** | — | 10.7K in 8.26 s | 32.9–33.9 tok/s (**3.0×** median decode) | 2,690 MiB |
+| `Swift-35B` (`IQ4_XS`, OpenCode 262K limit) | **77.6–86.9 tok/s** | **170.5 tok/s** | 10.7K in 12.2 s | 32.9–33.9 tok/s (`IQ3_XXS`, **1.89x** wall) | 2,686 MiB |
+| `Swift-35B` (`IQ3_XXS`, 16K / 128K) | **97–101** / **91–94 tok/s** | — | 1,330 tok/s | 29.4 tok/s at 16K (**~3.3x** decode) | 2,227 MiB |
 | `Ornith-1.5-35B` (`Q4_K_M`, 4K / edit) | **95–98 tok/s** | **130.4 tok/s** | 1,287 tok/s | — | 2,226 MiB |
 
 - **Agentic coding (Terminal-Bench 2.1, 5 uncapped tasks, OpenCode 2.5.1):** 4-bit `Swift-35B (IQ4_XS)` solved **4/5** tasks (14/21 checks) in **3.4 min** avg (85.5 tok/s weighted, 120.7 peak). `Qwen3.5-122B (IQ2_XXS)` solved **3/5** tasks with the highest check count (**17/21**) in **15.3 min** avg (22.4 tok/s). `Ornith-1.5-35B (Q4_K_M)` solved **3/5** tasks (16/21 checks) in **4.3 min** avg.
@@ -94,6 +97,8 @@ python3 scripts/opencode_rdna.py --stop-daemon
 Use `--effort high` for more reasoning or `--no-daemon` to release VRAM on exit. The server keeps up to three recent system prefixes in host RAM within `--prefix-cache-mb` (2,048 MiB by default).
 
 ## How it works
+
+The engine uses the Vulkan C API directly. It needs no `ggml`, runtime GGUF loader, ROCm stack or kernel boot tweaks.
 
 - **Offline packed slabs (`tools/pack_slab.py`):** Converts GGUF tensors into 4 KiB-aligned, Wave32-coalesced dense and per-layer expert slabs so startup skips GGUF parsing and repacking.
 - **Zero-D2H 3-tier cache (`src/tiered_cache.hpp`, `src/io_uring_reader.hpp`):** Models that fit in GTT stream directly over PCIe; larger models use an exclusive `VRAM L1 (SLRU) -> RAM/GTT L2 (AVX2 CopyPool) -> NVMe L3 (io_uring)` hierarchy with zero device-to-host evictions (`d2h=0`).

@@ -8,11 +8,18 @@ All measurements below were taken on one desktop machine:
 
 Results are specific to this hardware and should not be extrapolated to untested GPUs. Every kernel and model path passed `VK_LAYER_KHRONOS_validation` (`val_errors=0`, `non_finite=0`), Mesa RADV ACO checks (`RADV_DEBUG=shaders,shaderstats`: 0 spilled SGPRs/VGPRs, 0 scratch bytes), and bit-exact greedy parity against pinned references.
 
+## Reading the chart
+
+The [README chart](decode-speed.png) compares the median of each engine's per-turn decode rates. Each turn counts once, including short replies. The ratios compare generation speed within each task. Prompt processing and tool calls also affect how long the task takes.
+
+- **Swift 35B** used the same `IQ3_XXS` weights for both OpenCode runs in section 4. Each server reported its own decode rates. The runs took different paths through the task. Median decode was 3.0× faster (102.3 vs 33.6 tok/s), and the task took 112.48 vs 157.52 seconds.
+- **Qwen3.5 122B** used the three turns in section 1. The streaming client divided output tokens after the first by elapsed time after the first token. The median was 24.08 tok/s with `--no-spec` and 12.09 tok/s with the fastest llama.cpp cache setting tested. That gives 2.0× for decode and 1.82× for the full conversation.
+
 ## 1. `Qwen3.5-122B-A10B-UD-IQ2_XXS` vs `llama.cpp` (`9a0a0c9`)
 
 Matched 3-turn C++20 coding conversation over HTTP `/v1/chat/completions` (`4,407` Turn-1 prompt tokens, `16,384` context, `temperature=0`, `max_tokens=256` per turn, thinking off, `amdgpu` power profile `COMPUTE`, `>= 2,048 MiB` free VRAM guard). Both engines ran the same 35 GiB `IQ2_XXS` weights (30.09 GiB routed experts).
 
-On `llama.cpp` (`9a0a0c9`, Vulkan with `moe-cache`), `--moe-cache-mib 7680` and `8192` tripped the 2,048 MiB VRAM floor during allocation. `6144` (default 4 slots) and `7168` (`-np 1`) both ran cleanly; `--moe-cache-cpu-share 0.5` was slower (`7.31-10.24 tok/s`, `134.80 s` total).
+**How we sized the llama.cpp cache.** We set `--moe-cache-mib` manually on [`9a0a0c9`](https://github.com/ggml-org/llama.cpp/blob/9a0a0c97b0614a1ac773eb3f7a5e36392bb3fea5/docs/moe-cache.md). That revision predates [`--moe-cache-fit`](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md#picking-the-arguments), so we haven't benchmarked automatic sizing. At 7,680 and 8,192 MiB, free VRAM fell below 2,048 MiB during allocation and the guard stopped both runs. The largest cache we tested successfully was 7,168 MiB with one slot (`-np 1`). The fastest run used 6,144 MiB with the default four slots. Adding `--moe-cache-cpu-share 0.5` at 7,168 MiB slowed the conversation to 134.80 s (7.31 to 10.24 tok/s).
 
 | Metric | `llama.cpp` (`-cmoe --moe-cache-mib 6144`) | `llama.cpp` (`-np 1 --moe-cache-mib 7168`) | `rdna-infer` (`--no-spec`) | `rdna-infer` (default self-spec) |
 | --- | ---: | ---: | ---: | ---: |
@@ -52,7 +59,8 @@ Single-run head-to-head on the same repository bug-fix task (fix streaming compl
 | End-to-end wall time | 83.16 s | 112.48 s | 157.52 s |
 | Generated tokens / turns | 5,265 tok (7 turns) | 9,310 tok (11 turns) | 4,629 tok (10 turns) |
 | 10.7K file-read prefill (Turn 1 TTFT) | 12.20 s | 8.26 s (1,326 tok/s) | 10.70 s (999 tok/s) |
-| Decode speed (12K-23K ctx) | 78.9-86.9 tok/s | 101.7-103.6 tok/s | 33.3-33.9 tok/s |
+| Median decode across all turns | 81.7 tok/s | 102.3 tok/s | 33.6 tok/s |
+| Decode range across all turns | 77.6–86.9 tok/s | 98.6–103.6 tok/s | 32.9–33.9 tok/s |
 | Peak GPU junction / CPU `Tctl` | 79 C / 58.0 C | 81 C / 54.2 C | 84 C / 69.6 C |
 | Minimum free VRAM | 2,686 MiB | 2,690 MiB | 2,186 MiB |
 
