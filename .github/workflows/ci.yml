@@ -33,5 +33,7 @@ jobs:
 
       - name: Run Python unit tests
         run: |
+          # The host runner owns the checkout mounted in this container.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 -S tools/pack_slab.py --help
           python3 -m unittest discover -s tests -p "test_*.py"
