@@ -170,8 +170,9 @@ def run(args):
         settings.update(STRATA_FETCH_THREADS="1", STRATA_STAGER_THREADS="1",
                         STRATA_IO_PF_THREADS="1", STRATA_IO_THREADS="1")
     else:
-        settings.update(VK_DRIVER_FILES="/usr/share/vulkan/icd.d/radeon_icd.json",
-                        VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation")
+        settings["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
+        if "VK_DRIVER_FILES" in os.environ:
+            settings["VK_DRIVER_FILES"] = os.environ["VK_DRIVER_FILES"]
     # Keep the refused sample even when the caller captures or discards stdout.
     with (folder/"preflight").open("w") as out, redirect_stdout(out):
         profile = phase5.preflight()

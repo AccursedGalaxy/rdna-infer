@@ -40,6 +40,14 @@ class Guard(unittest.TestCase):
                                        SAFE_GPU_RUN_PROFILE=profile, SAFE_GPU_RUN_COMPUTE=compute),
                               capture_output=True, text=True, timeout=5)
 
+    def test_missing_sensor_explains_support(self):
+        self.gpu.with_name("temp2_label").unlink()
+        result = self.invoke("touch", "started")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing junction sensor", result.stderr)
+        self.assertIn("issues/1", result.stderr)
+        self.assertFalse((self.guard.parent / "started").exists())
+
     def compute_sensors(self):
         device = self.used.parent
         mode = device / "pp_power_profile_mode"

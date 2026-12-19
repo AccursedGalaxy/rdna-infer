@@ -63,7 +63,8 @@ struct ModelManifest {
 
     static ModelManifest load(const std::filesystem::path &directory) {
         std::ifstream in(directory / "manifest.json", std::ios::binary);
-        if (!in) throw std::runtime_error("Cannot open manifest.json");
+        if (!in) throw std::runtime_error("Cannot open " + (directory / "manifest.json").string() +
+            ". Pass the packed model directory. See python3 tools/pack_slab.py --help");
         auto root = json::parse(std::string(std::istreambuf_iterator<char>(in), {}));
         auto str = [&](std::string_view key) { return root.at(key).get<std::string>(); };
         auto positive = [&](std::string_view key) {

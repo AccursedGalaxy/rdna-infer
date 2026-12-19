@@ -2793,9 +2793,13 @@ VkEngine::VkEngine(const ModelManifest &m, const EngineConfig &cfg) {
     if (m.arch != "qwen4exp" && m.arch != "qwen35moe")
         throw std::invalid_argument("Unsupported architecture: " + m.arch);
     m.validate_dimensions();
-    if (!cfg.max_context || cfg.max_context > std::min(m.context_length, 262144u) || !cfg.prefill_chunk ||
-        cfg.prefill_chunk > 1024 || cfg.spec_max_k >= 1024)
-        throw std::invalid_argument("Invalid context length, prefill chunk or draft size");
+    const auto limit = std::min(m.context_length, 262144u);
+    if (!cfg.max_context || cfg.max_context > limit)
+        throw std::invalid_argument("--ctx must be between 1 and " + std::to_string(limit) + " for this model");
+    if (!cfg.prefill_chunk || cfg.prefill_chunk > 1024)
+        throw std::invalid_argument("--chunk must be between 1 and 1024");
+    if (cfg.spec_max_k >= 1024)
+        throw std::invalid_argument("--spec-max-k must be between 0 and 1023");
     impl_ = std::make_unique<Impl>(m, cfg);
     impl_->init(cfg.model_dir);
 }

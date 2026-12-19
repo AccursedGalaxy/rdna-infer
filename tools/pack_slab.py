@@ -1,14 +1,10 @@
-"""Pack Swift expert banks using the pinned offline gguf-py reader and grids."""
+"""Pack a GGUF for rdna-infer. Use --full for qwen35moe or --full-lookup LOOKUP for qwen4exp."""
 import argparse
 import hashlib
 import json
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
-import gguf
-import numpy as np
-from gguf.quants import IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS
 
 HEADER = 8192
 EXPERTS = 256
@@ -93,6 +89,8 @@ def export_metadata(reader, source, directory, verify_only=False):
 
 
 def layout(reader, layer):
+    from gguf.quants import IQ2_XXS, IQ3_S, IQ3_XXS
+
     header = bytearray(HEADER)
     planes = []
     stride = 0
@@ -130,6 +128,8 @@ def pack(path, header, planes):
 
 
 def verify(path, header, planes, stride):
+    import numpy as np
+
     with path.open("rb") as src:
         if src.read(HEADER) != header:
             raise ValueError("header mismatch")
@@ -148,6 +148,8 @@ def verify(path, header, planes, stride):
 
 
 def reference(path, planes):
+    import numpy as np
+
     # Independent dequantization of original GGUF blocks with the Wave32 sum order.
     def matvec(plane, x):
         blocks, quant = planes[plane]
@@ -172,6 +174,10 @@ def reference(path, planes):
 
 
 def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, reuse_lookup=None):
+    import gguf
+    import numpy as np
+    from gguf.quants import IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS
+
     tensors = {t.name: t for t in reader.tensors}
     arch = reader.fields["general.architecture"].contents()
     has_ple = (arch == "qwen4exp")
@@ -184,7 +190,11 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
     nextn = int(reader.fields[prefix_arch + "nextn_predict_layers"].contents()) if (prefix_arch + "nextn_predict_layers") in reader.fields else 0
     decode_layers = block_count - nextn
     if not mtp:
-        table = None if (reuse_lookup or not has_ple) else next(t for t in lookup.tensors if t.name == "per_layer_token_embd.weight")
+        table = None
+        if has_ple and not reuse_lookup:
+            table = next((t for t in lookup.tensors if t.name == "per_layer_token_embd.weight"), None)
+            if table is None:
+                raise ValueError("Lookup GGUF is missing per_layer_token_embd.weight")
         output = tensors["output.weight"]
         if tuple(output.shape) != (embd, vocab) or output.tensor_type.name not in ("Q6_K", "Q5_K", "Q4_K", "Q8_0", "IQ4_XS"):
             raise ValueError(f"Unexpected projection: {output.shape} {output.tensor_type.name}")
@@ -341,27 +351,46 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
             dst.write(content)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("gguf", type=Path)
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("--verify-only", action="store_true")
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+        epilog="Packing requires gguf and numpy. Without a mode, only the layer 0 and 37 probe files are packed.")
+    parser.add_argument("gguf", type=Path, help="Input model GGUF")
+    parser.add_argument("directory", type=Path, help="Output bundle directory")
+    parser.add_argument("--verify-only", action="store_true", help="Check an existing pack")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--meta-only", action="store_true", help="Export only manifest and tokenizer")
     mode.add_argument("--mtp-only", action="store_true", help="Pack only the Block 40 sidecar")
     mode.add_argument("--slice-lookup", type=Path, help="Pack layers 0–3, lookup and projection")
     mode.add_argument("--full", action="store_true", help="Pack all decode layers and head (no PLE lookup)")
-    mode.add_argument("--full-lookup", type=Path, help="Pack all 40 decode layers and the head")
+    mode.add_argument("--full-lookup", type=Path, metavar="LOOKUP", help="Pack all decode layers with the n-gram lookup GGUF")
     mode.add_argument("--reuse-lookup", type=Path, help="Pack all 40 decode layers and symlink an existing lookup.slab")
     args = parser.parse_args()
-    args.directory.mkdir(parents=True, exist_ok=True)
+    for path in (args.gguf, args.slice_lookup, args.full_lookup, args.reuse_lookup):
+        if path and not path.is_file():
+            parser.error(f"Input file not found: {path}")
+    if args.verify_only and not args.directory.is_dir():
+        parser.error(f"Bundle directory not found: {args.directory}")
+    return args
+
+
+def main(args):
+    import gguf
+
     reader = gguf.GGUFReader(args.gguf)
+    arch = reader.fields["general.architecture"].contents()
+    if arch not in ("qwen4exp", "qwen35moe"):
+        raise ValueError(f"Unsupported architecture {arch!r}. Expected qwen35moe or qwen4exp")
+    if arch == "qwen4exp" and args.full:
+        raise ValueError("qwen4exp needs --full-lookup LOOKUP.gguf or --reuse-lookup lookup.slab")
+    if arch == "qwen35moe" and (args.full_lookup or args.reuse_lookup):
+        raise ValueError("Use --full for qwen35moe. It has no external lookup")
+    args.directory.mkdir(parents=True, exist_ok=True)
     if args.meta_only:
         export_metadata(reader, args.gguf, args.directory, args.verify_only)
-        raise SystemExit(0)
+        return
     if args.mtp_only:
         slice_pack(reader, None, args.directory, args.verify_only, mtp=True)
-        raise SystemExit(0)
+        return
     if args.full or args.slice_lookup or args.full_lookup or args.reuse_lookup:
         lreader = gguf.GGUFReader(args.slice_lookup or args.full_lookup) if (args.slice_lookup or args.full_lookup) else None
         is_full = bool(args.full or args.full_lookup or args.reuse_lookup)
@@ -369,7 +398,7 @@ if __name__ == "__main__":
                    is_full, reuse_lookup=args.reuse_lookup)
         if is_full and not args.verify_only:
             export_metadata(reader, args.gguf, args.directory)
-        raise SystemExit(0)
+        return
     for layer in (0, 37):
         path = args.directory / f"layer{layer}.slab"
         header, planes, stride = layout(reader, layer)
@@ -378,3 +407,19 @@ if __name__ == "__main__":
         verify(path, header, planes, stride)
         if not args.verify_only:
             reference(path.with_suffix(".bin"), planes)
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    try:
+        main(args)
+    except ImportError as exc:
+        raise SystemExit(f"pack_slab.py: {exc}. Install or update gguf and numpy in a virtual environment")
+    except KeyError as exc:
+        raise SystemExit(f"pack_slab.py: missing GGUF field or tensor {exc}. Check the model and its shards")
+    except StopIteration:
+        raise SystemExit("pack_slab.py: missing probe tensor. Use --full or --full-lookup for inference")
+    except FileExistsError as exc:
+        raise SystemExit(f"pack_slab.py: {exc}. Choose a fresh directory or use --verify-only")
+    except (OSError, ValueError, TypeError, IndexError, OverflowError, struct.error, NotImplementedError) as exc:
+        raise SystemExit(f"pack_slab.py: {exc}")

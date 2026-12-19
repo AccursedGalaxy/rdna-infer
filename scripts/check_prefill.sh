@@ -8,15 +8,18 @@ build=$(dirname "$exe")
 root=$(git rev-parse --path-format=absolute --git-common-dir)
 cd "$root/.."  # Use the shared guard, lock and STOP files.
 ref=runs/phase2-deep-context
-edit=../vk-evolve/runs/local-daily/evidence/deep-nodraft/late-tokens.json
-export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+edit=${RDNA_EDIT_TOKENS:-"$ref/late-tokens.json"}
+[[ -r $edit ]] || { echo "Set RDNA_EDIT_TOKENS to the late-edit token fixture" >&2; exit 1; }
+cards=(/sys/class/drm/card*/device/pp_dpm_mclk)
+[[ ${#cards[@]} == 1 && -r ${cards[0]} ]] || { echo "Expected one AMD GPU with clock telemetry" >&2; exit 1; }
+gpu=${cards[0]%/*}
 
 run() {
     local name=$1
     shift
     local log="$out/$name.log" err="$out/$name.aco"
     [[ ! -e $log && ! -e $err ]]
-    cat /sys/class/drm/card1/device/{power_dpm_force_performance_level,pp_power_profile_mode,pp_dpm_mclk} >"$out/$name.clock"
+    cat "$gpu"/{power_dpm_force_performance_level,pp_power_profile_mode,pp_dpm_mclk} >"$out/$name.clock"
     ./scripts/safe_gpu_run.sh --timeout 1200 --max-junction 95 --cooldown 2 -- \
         "$exe" prefill runs/phase1b "$@" >"$log" 2>"$err" || {
             tail -5 "$log"

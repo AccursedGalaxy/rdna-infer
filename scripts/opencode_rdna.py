@@ -35,16 +35,10 @@ def find_opencode() -> str:
     env_bin = os.environ.get("OPENCODE_BIN")
     if env_bin and os.access(env_bin, os.X_OK):
         return env_bin
-    mise_cli = (
-        Path.home()
-        / ".local/share/mise/installs/opencode/2.5.1/node_modules/@opencode/cli/bin/opencode.exe"
-    )
-    if os.access(mise_cli, os.X_OK):
-        return str(mise_cli)
     found = shutil.which("opencode")
     if found:
         return found
-    raise RuntimeError("OpenCode binary not found; set OPENCODE_BIN or install opencode")
+    raise RuntimeError("OpenCode binary not found. Set OPENCODE_BIN or install opencode")
 
 
 def build_config(port: int, ctx: int, max_out: int, effort: str, model_label: str = "Swift 35B") -> dict:
@@ -189,7 +183,6 @@ def server_plan(args):
         "--reasoning-effort", "low",
     ]
     server_env = os.environ.copy()
-    server_env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/radeon_icd.json"
     server_env.pop("VK_INSTANCE_LAYERS", None)
     if args.max_junction == 105:
         server_env["SAFE_GPU_RUN_PROFILE"] = "terminal-bench"
@@ -377,6 +370,8 @@ def main(argv=None) -> int:
 
     if not os.access(args.binary, os.X_OK):
         raise RuntimeError(f"Missing rdna-infer binary: {args.binary}")
+    if not (Path(args.model_dir) / "manifest.json").is_file():
+        raise RuntimeError("Pass --model-dir pointing to a packed bundle containing manifest.json. See docs/AGENT_SETUP.md")
 
     if args.daemon:
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:

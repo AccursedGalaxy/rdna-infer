@@ -21,7 +21,7 @@ struct Options {
     uint32_t prefix_cache_mb = 2048;
     ChatRequest chat;
     SamplingParams sampling;
-    bool interactive = false, raw = false, stats = false;
+    bool interactive = false, raw = false, stats = false, help = false;
     uint32_t max_tokens = 512, steps = 1;
     std::optional<std::string> prompt;
     std::string system;
@@ -54,6 +54,10 @@ Options parse(int argc, char **argv) {
             if (++i == argc) throw std::invalid_argument("Missing value for " + arg);
             return argv[i];
         };
+        if (arg == "--help" || arg == "-h") {
+            o.help = true;
+            return o;
+        }
         if (arg == "--ctx")
             o.config.max_context = number<uint32_t>(next());
         else if (arg == "--chunk") {
@@ -383,26 +387,63 @@ void generate(Engine &engine, const Options &o) {
         }
     } while (o.interactive);
 }
+void usage(std::ostream &out) {
+    out << R"(Usage: rdna-infer run <model-dir> (-p TEXT | -i) [options]
+       rdna-infer serve <model-dir> [options]
+
+Use the packed directory containing manifest.json. See docs/AGENT_SETUP.md
+for packing and running through scripts/safe_gpu_run.sh.
+
+run
+  -p, --prompt TEXT   -i, --interactive   --system TEXT   --raw
+  --max-tokens N   --top-p F   --top-k N   --min-p F   --seed N
+  --repeat-penalty F   --repeat-last-n N
+  --parity-tokens FILE   --steps N   --compare-ckpt DIR
+  --compare-prefill FILE   --decode-from-ckpt
+
+serve
+  --host HOST   --port PORT   --api-key KEY   --cors-origin ORIGIN
+  --prefix-cache-mb N   --no-think-loop-breaker
+
+Both commands
+  --ctx N   --chunk N   --vram-reserve-mb N   --stats   --validate
+  --temp F   --presence-penalty F   --frequency-penalty F
+  --reasoning-effort off|low|high|xhigh   --no-think
+  --spec-max-k N (default 8, 0 disables)   --no-spec
+  --stable-prefill (default chunk 512)   --legacy-prefill (chunk 256)
+  -h, --help
+)";
+}
 } // namespace
 
 int main(int argc, char **argv) {
+    const std::string_view command = argc > 1 ? argv[1] : "";
+    const bool serving = command == "serve";
+    const auto help = [](std::string_view arg) { return arg == "-h" || arg == "--help"; };
+    if (help(command) || ((serving || command == "run") && argc > 2 && help(argv[2]))) {
+        usage(std::cout);
+        return 0;
+    }
+    if (argc == 1) {
+        usage(std::cerr);
+        return 2;
+    }
     try {
-        bool serving = argc > 1 && std::string_view(argv[1]) == "serve";
-        if (argc < 3 || (!serving && std::string_view(argv[1]) != "run") || std::string_view(argv[2]) == "--help") {
-            std::cerr << "Usage: rdna-infer run <model-dir> [-p|--prompt TEXT] [-i|--interactive]\n"
-                         "  [--system TEXT] [--max-tokens N] [--temp F] [--top-p F] [--top-k N]\n"
-                         "  [--min-p F] [--repeat-penalty F] [--seed N] [--ctx N] [--chunk N]\n"
-                         "  [--vram-reserve-mb N] [--reasoning-effort off|low|high|xhigh]\n"
-                         "  [--no-think] [--raw] [--stats] [--validate] [--stable-prefill|--legacy-prefill]\n"
-                         "       rdna-infer serve <model-dir> [--host HOST] [--port PORT] [--api-key KEY]\n"
-                         "  [--cors-origin ORIGIN] [--ctx N] [--chunk N] [--vram-reserve-mb N]\n"
-                         "  [--prefix-cache-mb N] [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
-                         "  [--stats] [--validate] [--stable-prefill|--legacy-prefill]\n"
-                         "  Both commands accept --spec-max-k N (default 8, 0 disables) or --no-spec.\n"
-                         "  Stable prefill defaults to chunk 512. Legacy prefill uses chunk 256 for replay.\n";
-            return argc > 1 && std::string_view(argv[argc - 1]) == "--help" ? 0 : 2;
+        Options o;
+        try {
+            if (!serving && command != "run")
+                throw std::invalid_argument("Unknown command " + std::string(command));
+            if (argc < 3 || !*argv[2] || argv[2][0] == '-')
+                throw std::invalid_argument("Expected a packed model directory after " + std::string(command));
+            o = parse(argc, argv);
+        } catch (const std::invalid_argument &e) {
+            std::cerr << "rdna-infer: " << e.what() << ". Try rdna-infer --help\n";
+            return 2;
         }
-        auto o = parse(argc, argv);
+        if (o.help) {
+            usage(std::cout);
+            return 0;
+        }
         auto model = ModelManifest::load(o.config.model_dir);
         auto engine = create_engine(model, o.config);
         bool ok = true;

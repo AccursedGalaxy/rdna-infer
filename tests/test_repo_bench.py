@@ -1,6 +1,7 @@
 from pathlib import Path
 from argparse import Namespace
 import json
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,6 +11,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts"))
 import repo_bench as bench
 import repo_run as run
 import repo_report as report
+
+
+def has_history():
+    if not Path(".git").exists():
+        return False
+    if subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"]).strip() == b"false":
+        return True
+    return subprocess.run(["git", "cat-file", "-e", bench.BASE], stderr=subprocess.DEVNULL).returncode == 0
+
+
+needs_history = unittest.skipUnless(has_history(), "Benchmark fixtures need a full Git clone")
 
 
 def block(old, new):
@@ -35,6 +47,7 @@ class RepoBench(unittest.TestCase):
             self.assertFalse((folder/"grade").exists())
             start.assert_not_called()
 
+    @needs_history
     def test_patch(self):
         for case in bench.TASKS.values():
             fixed = bench.edit(case, case.reference)
@@ -54,6 +67,7 @@ class RepoBench(unittest.TestCase):
                 self.assertEqual(run.score("bank-size", row), expected)
             grader.assert_not_called()
 
+    @needs_history
     def test_search_reproduces_reference_files(self):
         for name, case in bench.TASKS.items():
             with self.subTest(name=name):
@@ -82,6 +96,7 @@ class RepoBench(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 bench.edit(case, bad, "search")
 
+    @needs_history
     def test_search_score_requires_complete_answer(self):
         case = bench.TASKS["bank-size"]
         row = dict(content=bench.reference(case, "search"), calls=[], finish="stop")
@@ -118,6 +133,7 @@ class RepoBench(unittest.TestCase):
             path.with_suffix(".json").write_text(json.dumps(meta))
             self.assertEqual(run.inputs("bank-size", 4096, "search"), (meta, [0]*4096))
 
+    @needs_history
     def test_search_report_separates_applied_and_correct(self):
         names = ["bank-size", "route-grid", "oversize"]
         meta = dict(prompt="task", ids_sha256="hash")

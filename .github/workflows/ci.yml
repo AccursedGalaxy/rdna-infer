@@ -8,14 +8,20 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    # Older SPIRV-Tools reject SPV_VALVE_mixed_float_dot_product (6912).
+    container: archlinux:base
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Vulkan headers and shader tools
+      - name: Install build and test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ libvulkan-dev liburing-dev glslc spirv-tools python3
+          pacman -Syu --noconfirm --needed git cmake ninja gcc liburing \
+            vulkan-headers vulkan-icd-loader shaderc spirv-tools python util-linux
+          glslc --version
+          spirv-val --version
+
+      - uses: actions/checkout@v4
+        with:
+          # Repo benchmark tests read a pinned historical revision.
+          fetch-depth: 0
 
       - name: Configure and build
         run: |
@@ -26,4 +32,6 @@ jobs:
         run: ./build/test_phase4_cpu
 
       - name: Run Python unit tests
-        run: python3 -m unittest discover -s tests -p "test_*.py"
+        run: |
+          python3 -S tools/pack_slab.py --help
+          python3 -m unittest discover -s tests -p "test_*.py"

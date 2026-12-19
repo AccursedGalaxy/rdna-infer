@@ -2,6 +2,12 @@
 
 Bare-metal C++20 Vulkan inference engine for running large Mixture-of-Experts coding models (35B to 122B) at long context (16K to 256K) on a single 16 GB AMD GPU.
 
+**Give your coding agent this prompt**
+
+> Set up https://github.com/AccursedGalaxy/rdna-infer on this machine. Follow [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md), check my hardware, build and run the CPU tests. Ask before installing packages or downloading weights. If the GPU is compatible, help me run a short guarded prompt.
+
+You can build and run the offline tests on Linux without a GPU. Inference requires AMD Mesa RADV. The RX 6800 XT is the verified card. See [Issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1) for other GPUs.
+
 It talks to the Vulkan C API directly with no `ggml`, no runtime GGUF loader, and no ROCm stack. Weights are packed once offline into 4 KiB-aligned slabs (`tools/pack_slab.py`). Models that fit in host GTT stream cold experts straight over PCIe; larger models (such as 122B MoEs on 32 GiB RAM) switch automatically to an exclusive 3-tier cache (`VRAM L1 -> RAM/GTT L2 -> NVMe L3` via `io_uring`) with zero kernel boot tweaks. KV history stays in host RAM, and every compute shader is written in GLSL and verified against Mesa RADV ACO disassembly.
 
 ## Benchmarks
@@ -28,41 +34,41 @@ All numbers below were measured on one desktop machine: AMD Radeon RX 6800 XT (`
 
 ## Quick start
 
-> **Fastest setup:** Point your coding agent at [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) and ask it to check your AMD GPU, install dependencies, build, and smoke-test `rdna-infer` for your host.
-
 ### 1. Build and run offline tests
 
-Requires Linux with Mesa RADV (Vulkan 1.3+), CMake 3.20+, a C++20 compiler, Vulkan headers/loader, `liburing` (`liburing-dev` on Debian/Ubuntu), `glslc`, and `spirv-val`.
+Use a full Git clone for the benchmark tests. You need Linux, CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, `liburing` development files, `glslc`, `spirv-val` and Python 3. See the [setup guide](docs/AGENT_SETUP.md) for shader tool versions and driver checks.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target rdna-infer test_phase4_cpu -j 2
 ./build/test_phase4_cpu
 python3 -m unittest discover -s tests -p "test_*.py"
+python3 tools/pack_slab.py --help
 ```
 
 ### 2. Pack a GGUF bundle once
 
-`tools/pack_slab.py` (Python 3 + `gguf` + `numpy`) writes aligned weight slabs, `manifest.json`, and `tokenizer.bin`:
+Check [GPU compatibility](docs/AGENT_SETUP.md#check-the-gpu-before-packing) before packing. Install `gguf` and `numpy` in a Python virtual environment. Set `MODEL` to the GGUF path and `BUNDLE` to a new directory. Choose one command.
 
 ```sh
 # qwen35moe (Qwen3.5-122B, Ornith 35B, etc.)
-python3 tools/pack_slab.py <model.gguf> <model-dir> --full
+python3 tools/pack_slab.py "$MODEL" "$BUNDLE" --full
 
 # qwen4exp (Swift 35B with external n-gram lookup)
-python3 tools/pack_slab.py <model.gguf> <model-dir> --full-lookup <ngram-lookup.gguf>
+python3 tools/pack_slab.py "$MODEL" "$BUNDLE" --full-lookup "$LOOKUP"
 ```
 
-If slabs are already packed in `<model-dir>`, pass `--meta-only` to refresh only the manifest and tokenizer.
+If you already have a packed bundle, set `BUNDLE` to that directory. Use `--meta-only` to refresh just the manifest and tokenizer.
 
 ### 3. Run from the CLI
 
-Run GPU binaries through `scripts/safe_gpu_run.sh` for exclusive GPU locking, thermal stops, and VRAM floor enforcement. Use `-i` for an interactive session and `--raw` to skip the chat template.
+Run GPU binaries through `scripts/safe_gpu_run.sh`. The guard requires CPU Tctl and GPU junction sensors and at least 2,048 MiB free VRAM. Install the Khronos validation layer for this first check. Use `-i` for an interactive session and `--raw` to skip the chat template.
 
 ```sh
-VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
-  ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
-  ./build/rdna-infer run <model-dir> -p "Write a C function that returns the larger of two integers." --stats --validate
+./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
+  -p "Write a C function that returns the larger of two integers." \
+  --max-tokens 64 --no-think --stats --validate
 ```
 
 ### 4. Serve an OpenAI-compatible API
@@ -70,31 +76,22 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
 `rdna-infer serve` exposes `/v1/chat/completions` (streaming SSE and JSON), `/v1/models`, and `/health`. Defaults match Swift's sampling metadata (`temperature=1.0`, `top_p=0.95`, `top_k=20`), with OpenAI penalty controls, a repetition-only `<think>` loop-breaker (`--no-think-loop-breaker` to disable), automatic cache sizing, and host-RAM prefix caching across turns. Non-loopback `--host` bindings require `--api-key`. Leave `--validate` off for normal speed.
 
 ```sh
-VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json \
-  SAFE_GPU_RUN_PROFILE=terminal-bench SAFE_GPU_RUN_MARGIN_C=5 SAFE_GPU_RUN_COMPUTE=1 \
-  ./scripts/safe_gpu_run.sh --timeout 14400 --max-junction 105 --cooldown 6 -- \
-  ./build/rdna-infer serve <model-dir> --host 127.0.0.1 --port 8080 \
-    --ctx 262144 --vram-reserve-mb 2500 --chunk 512 --reasoning-effort low
+./scripts/safe_gpu_run.sh --timeout 14400 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer serve "$BUNDLE" --host 127.0.0.1 --port 8080 \
+  --ctx 4096 --vram-reserve-mb 2500 --chunk 512 --reasoning-effort low
 ```
 
 ### 5. Use with OpenCode
 
-`scripts/opencode_rdna.py` launches OpenCode against a guarded local server (262K context, up to 64K output tokens, automatic compaction). Use `/models` inside OpenCode to switch between low and high reasoning effort on the same loaded weights.
+Stop any existing server first. The launcher starts its own guarded server and keeps it warm for 15 minutes after the last client exits. It looks for `opencode` on your PATH or uses `OPENCODE_BIN`. Start with the 128K preset only if your model and memory budget allow it. The default preset uses 262K.
 
 ```sh
-# Start OpenCode and keep the server warm after exit (15-minute idle timeout)
-python3 scripts/opencode_rdna.py --daemon
-
-# Reconnect from another project, or start a single session
-python3 scripts/opencode_rdna.py
-
-# High reasoning effort / 128K fast preset / release VRAM immediately
-python3 scripts/opencode_rdna.py --effort high
-python3 scripts/opencode_rdna.py --fast
+python3 scripts/opencode_rdna.py --model-dir "$BUNDLE" --fast --max-junction 95 --dry-run
+python3 scripts/opencode_rdna.py --model-dir "$BUNDLE" --fast --max-junction 95
 python3 scripts/opencode_rdna.py --stop-daemon
 ```
 
-The server keeps up to three recent system prefixes in host RAM within `--prefix-cache-mb` (2,048 MiB default). For manual OpenCode setup, point `local/Swift-Low` and `local/Swift-High` at `http://127.0.0.1:8080/v1` with `interleaved: { "field": "reasoning_content" }`.
+Use `--effort high` for more reasoning or `--no-daemon` to release VRAM on exit. The server keeps up to three recent system prefixes in host RAM within `--prefix-cache-mb` (2,048 MiB by default).
 
 ## How it works
 

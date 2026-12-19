@@ -2,6 +2,8 @@
 
 #include "expert.hpp"
 #include <atomic>
+#include <exception>
+#include <string>
 #include <vulkan/vulkan.h>
 
 #define VK_CHECK(call) do { VkResult result = (call); if (result != VK_SUCCESS) { \
@@ -14,13 +16,13 @@ struct Buffer {
 };
 
 struct Compute {
-    VkInstance instance;
-    VkDebugUtilsMessengerEXT messenger;
+    VkInstance instance{};
+    VkDebugUtilsMessengerEXT messenger{};
     VkPhysicalDevice physical{};
-    VkDevice device;
+    VkDevice device{};
     VkQueue compute, transfer;
     float timestamp_ns;
-    VkCommandPool pool;
+    VkCommandPool pool{};
     VkDescriptorSetLayout layout{};
     VkDescriptorPool descriptors{};
     VkDescriptorSet set;
@@ -38,7 +40,34 @@ struct Compute {
     }
 
     explicit Compute(bool timed = false, bool prompt = false, bool session = false) : persistent(session) {
-        require(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
+        require(std::getenv("SAFE_GPU_RUN_ACTIVE"),
+                "Run via ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- <command>. "
+                "See docs/AGENT_SETUP.md and GPU support Issue #1 https://github.com/AccursedGalaxy/rdna-infer/issues/1");
+        try {
+            initialize(timed, prompt);
+        } catch (const std::exception& e) {
+            shutdown();
+            throw std::runtime_error(std::string("Vulkan startup failed. ") + e.what() +
+                "\nRequires an AMD GPU with Mesa RADV and Vulkan 1.3. Check vulkaninfo --summary and "
+                "VK_DRIVER_FILES. See GPU support Issue #1 https://github.com/AccursedGalaxy/rdna-infer/issues/1");
+        }
+    }
+
+    static void startup_check(VkResult result, const char* operation) {
+        if (result == VK_SUCCESS) return;
+        const char* reason = "Vulkan error";
+        switch (result) {
+        case VK_ERROR_LAYER_NOT_PRESENT: reason = "Install VK_LAYER_KHRONOS_validation for --validate"; break;
+        case VK_ERROR_INCOMPATIBLE_DRIVER: reason = "No compatible Vulkan driver found"; break;
+        case VK_ERROR_INITIALIZATION_FAILED: reason = "Driver initialization failed"; break;
+        case VK_ERROR_EXTENSION_NOT_PRESENT: reason = "Required Vulkan extension missing. Check the loader and Mesa"; break;
+        case VK_ERROR_FEATURE_NOT_PRESENT: reason = "Missing required GPU features. Check Mesa and GPU support"; break;
+        default: break;
+        }
+        throw std::runtime_error(std::string(operation) + " (" + std::to_string(result) + "). " + reason);
+    }
+
+    void initialize(bool timed, bool prompt) {
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion = VK_API_VERSION_1_3;
@@ -59,22 +88,28 @@ struct Compute {
         ci.pApplicationInfo = &app;
         ci.enabledLayerCount = ci.enabledExtensionCount = 1;
         if (timed) {
-            require(session || (!std::getenv("RADV_DEBUG") && !std::getenv("VK_INSTANCE_LAYERS")),
+            require(persistent || (!std::getenv("RADV_DEBUG") && !std::getenv("VK_INSTANCE_LAYERS")),
                     "Remove diagnostics only for validated timing runs");
             ci.enabledLayerCount = 0;
         }
         ci.ppEnabledLayerNames = &validation;
         ci.ppEnabledExtensionNames = &utils;
-        VK_CHECK(vkCreateInstance(&ci, nullptr, &instance));
+        VkInstance new_instance;
+        startup_check(vkCreateInstance(&ci, nullptr, &new_instance), "vkCreateInstance");
+        instance = new_instance;
         auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
             vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
         require(create, "Missing debug utils");
-        VK_CHECK(create(instance, &monitor, nullptr, &messenger));
+        VkDebugUtilsMessengerEXT new_messenger;
+        startup_check(create(instance, &monitor, nullptr, &new_messenger), "vkCreateDebugUtilsMessengerEXT");
+        messenger = new_messenger;
 
         u32 count = 0;
-        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
+        startup_check(vkEnumeratePhysicalDevices(instance, &count, nullptr), "vkEnumeratePhysicalDevices");
+        require(count, "The Vulkan loader found no devices");
         std::vector<VkPhysicalDevice> devices(count);
-        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices.data()));
+        startup_check(vkEnumeratePhysicalDevices(instance, &count, devices.data()), "vkEnumeratePhysicalDevices");
+        devices.resize(count);
         VkPhysicalDeviceDriverProperties driver{};
         driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props{};
@@ -89,26 +124,34 @@ struct Compute {
         VkPhysicalDeviceProperties2 props{};
         props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props.pNext = &subgroup;
+        std::string detected;
         for (auto gpu : devices) {
             vkGetPhysicalDeviceProperties2(gpu, &props);
+            if (!detected.empty()) detected += ", ";
+            detected += props.properties.deviceName;
             if (props.properties.vendorID == 0x1002 && driver.driverID == VK_DRIVER_ID_MESA_RADV) {
                 physical = gpu;
                 break;
             }
         }
-        require(physical, "No AMD RADV device");
-        if (!session) std::printf("device=%s driver=%s host_alignment=%llu\n", props.properties.deviceName,
+        if (!physical) throw std::runtime_error("No AMD RADV device. Detected " + detected);
+        if (!persistent) std::printf("device=%s driver=%s host_alignment=%llu\n", props.properties.deviceName,
                     driver.driverInfo, (unsigned long long)host_props.minImportedHostPointerAlignment);
-        require(props.properties.apiVersion >= VK_API_VERSION_1_3 &&
-                host_props.minImportedHostPointerAlignment && host_props.minImportedHostPointerAlignment <= 4096 &&
-                limits.minSubgroupSize <= 32 && limits.maxSubgroupSize >= 32 &&
+        if (props.properties.apiVersion < VK_API_VERSION_1_3)
+            throw std::runtime_error(std::string(props.properties.deviceName) + " reports Vulkan " +
+                std::to_string(VK_API_VERSION_MAJOR(props.properties.apiVersion)) + "." +
+                std::to_string(VK_API_VERSION_MINOR(props.properties.apiVersion)) + ". Update Mesa");
+        require(host_props.minImportedHostPointerAlignment && host_props.minImportedHostPointerAlignment <= 4096,
+                "Need VK_EXT_external_memory_host with 4 KiB host imports");
+        require(limits.minSubgroupSize <= 32 && limits.maxSubgroupSize >= (persistent ? 64u : 32u) &&
                 (limits.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
-                (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT), "Need Wave32 and 4 KiB import");
+                (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT),
+                persistent ? "Need Wave32 and Wave64 compute with subgroup shuffle" : "Need Wave32 with subgroup shuffle");
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
         std::vector<VkQueueFamilyProperties> families(count);
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
         require(count > 1 && families[1].queueCount >= 2 &&
-                (families[1].queueFlags & VK_QUEUE_COMPUTE_BIT), "Need two QF 1 compute queues");
+                (families[1].queueFlags & VK_QUEUE_COMPUTE_BIT), "Need two compute queues in queue family 1");
         require(families[1].timestampValidBits == 64, "Need 64-bit queue timestamps");
         timestamp_ns = props.properties.limits.timestampPeriod;
 
@@ -134,12 +177,19 @@ struct Compute {
         const char* ext[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
                              VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME,
                              VK_EXT_MEMORY_BUDGET_EXTENSION_NAME};
-        if (session && prompt) {
-            VK_CHECK(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,nullptr));
+        if (prompt) {
+            startup_check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr),
+                          "vkEnumerateDeviceExtensionProperties");
             std::vector<VkExtensionProperties> extensions(count);
-            VK_CHECK(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,extensions.data()));
-            for (const auto& e : extensions)
-                if (!std::strcmp(e.extensionName,ext[2])) memory_budget = true;
+            startup_check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, extensions.data()),
+                          "vkEnumerateDeviceExtensionProperties");
+            auto supports = [&](const char* name) {
+                return std::any_of(extensions.begin(), extensions.end(),
+                    [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
+            };
+            if (!supports(ext[1]))
+                throw std::runtime_error(std::string(driver.driverInfo) + " lacks " + ext[1] + ". Update Mesa");
+            memory_budget = persistent && supports(ext[2]);
         }
         VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE dot{};
         dot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE;
@@ -153,14 +203,18 @@ struct Compute {
         dc.pQueueCreateInfos = &queues;
         dc.enabledExtensionCount = prompt ? 2 + memory_budget : 1;
         dc.ppEnabledExtensionNames = ext;
-        VK_CHECK(vkCreateDevice(physical, &dc, nullptr, &device));
+        VkDevice new_device;
+        startup_check(vkCreateDevice(physical, &dc, nullptr, &new_device), "vkCreateDevice");
+        device = new_device;
         vkGetDeviceQueue(device, 1, 0, &compute);
         vkGetDeviceQueue(device, 1, 1, &transfer);
         VkCommandPoolCreateInfo pc{};
         pc.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pc.queueFamilyIndex = 1;
         pc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        VK_CHECK(vkCreateCommandPool(device, &pc, nullptr, &pool));
+        VkCommandPool new_pool;
+        startup_check(vkCreateCommandPool(device, &pc, nullptr, &new_pool), "vkCreateCommandPool");
+        pool = new_pool;
     }
 
     Buffer allocate(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags flags,
@@ -333,19 +387,30 @@ struct Compute {
         vkFreeMemory(device, buf.memory, nullptr);
     }
 
+    void shutdown() {
+        if (device) {
+            vkDestroyCommandPool(device, pool, nullptr);
+            vkDestroyDevice(device, nullptr);
+        }
+        if (messenger) {
+            auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+            destroy(instance, messenger, nullptr);
+        }
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+
     ~Compute() {
-        vkDestroyCommandPool(device, pool, nullptr);
         vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         vkDestroyDescriptorPool(device, descriptors, nullptr);
         vkDestroyDescriptorSetLayout(device, layout, nullptr);
         release(weights);
         release(vectors);
-        vkDestroyDevice(device, nullptr);
-        auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
-            vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
-        destroy(instance, messenger, nullptr);
-        vkDestroyInstance(instance, nullptr);
+        shutdown();
         if (!persistent) std::printf("val_errors=%u\n", errors.load());
-        require(!errors, "Validation failed");
+        if (errors && !std::uncaught_exceptions()) {
+            std::fprintf(stderr, "Vulkan validation failed\n");
+            std::exit(1);
+        }
     }
 };

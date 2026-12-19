@@ -105,6 +105,7 @@ if [ "$cmd_base" = "test-backend-ops" ] || [ "$cmd_base" = "test-backend-ops.rea
 fi
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+# Keep the shared lock and STOP file when the sibling benchmark checkout exists.
 lab="$root/../vk-evolve/runs/qwen4-lab"
 stops=("$lab/vulkan-opt/STOP" "$root"/runs/{phase0,phase1a,phase1b,phase5,phase6}/STOP)
 if [[ $PWD != "$root" ]]; then
@@ -126,13 +127,16 @@ sensor() {
       return
     fi
   done
-  echo "Missing $label sensor" >&2
+  echo "Missing $label sensor. Cannot monitor this host. Keep the guard enabled." >&2
+  echo "Inference requires Linux and AMD Mesa RADV. NVIDIA and Intel GPUs are unsupported." >&2
+  echo "See docs/AGENT_SETUP.md and Issue #1 https://github.com/AccursedGalaxy/rdna-infer/issues/1" >&2
   return 1
 }
 
 cpu=$(sensor Tctl /sys/class/hwmon/hwmon*/temp*_label)
 junction=$(sensor junction /sys/class/drm/card*/device/hwmon/hwmon*/temp*_label)
 gpu=${junction%/hwmon/*}
+export RDNA_GUARDED_DEVICE="$gpu"
 check_board=0
 if [[ $junction_stop == 105 && $profile == terminal-bench ]]; then
   echo "[safe_gpu_run] profile=terminal-bench junction_stop_C=105 Tctl_stop_C=85" >&2

@@ -1,137 +1,100 @@
-# Agent-Assisted Setup Guide
+# Set up rdna-infer with a coding agent
 
-Point your coding agent at this file with:
+> Read this guide and set up rdna-infer on my machine. Check what I already have, build it and run the CPU tests. Ask before changing system packages or downloading weights. If my hardware is compatible, help me run a short guarded prompt and give me the exact command to use next time.
 
-> "Read `docs/AGENT_SETUP.md` and set up `rdna-infer` on this machine."
+Run commands from the repository root. Start with a full Git clone if possible. No model or GPU is needed to compile and run the CPU tests. Inference has been verified on one RX 6800 XT with Mesa RADV and 32 GiB of RAM. Other cards are tracked in [Issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1).
 
-This runbook checks hardware compatibility, installs build dependencies, compiles `rdna-infer`, runs the offline test suite, and prepares a working CLI or OpenAI-compatible server command sized for the host's VRAM and RAM.
-
-## Step 1: Verify hardware and driver requirements
-
-`rdna-infer` currently targets **Linux** with an **AMD GPU running Mesa RADV** (RDNA2, RDNA3, RDNA4, or AMD APUs with Vulkan 1.3+). NVIDIA, Intel, Windows, and macOS are not supported yet.
-
-Run these checks first:
+## Check the host
 
 ```sh
 uname -srm
-vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverID|driverInfo|apiVersion|vendorID"
+cat /etc/os-release
 free -h
+df -h .
+command -v cmake c++ glslc spirv-val python3
 ```
 
-Confirm all of the following before building:
-1. **AMD RADV device present:** `vendorID = 0x1002` and `driverID = DRIVER_ID_MESA_RADV` with `apiVersion >= 1.3`.
-   - If the host has both an AMD iGPU and a discrete AMD GPU, `rdna-infer` picks the first RADV device enumerated. Set `MESA_VK_DEVICE_SELECT=<vendor>:<device>!` (from `vulkaninfo --summary`) or `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json` to select the discrete GPU.
-2. **Required Vulkan capabilities:**
-   - Wave32 and Wave64 compute subgroup support (`subgroupSizeControl`)
-   - `VK_EXT_external_memory_host` (4 KiB host pointer alignment)
-   - `VK_VALVE_shader_mixed_float_dot_product` (present on Mesa RADV for RDNA2/3/4)
-   - Queue family 1 with at least 2 compute queues and 64-bit timestamps
-3. **Storage:** Packing a GGUF writes aligned weight slabs alongside the original file (roughly the same disk size as the GGUF). Confirm the target filesystem has enough free space.
+The build requires Linux. Use the host's package manager to find the missing tools and development files. Show the user the proposed changes before installing. Leave system drivers, clocks and power settings alone.
 
-If `vulkaninfo` shows no AMD RADV device, stop and report that to the user before installing packages or building.
+| Step | What to look for |
+| --- | --- |
+| Compile | CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, liburing headers and library |
+| Compile and validate shaders | `glslc` from shaderc and `spirv-val` from SPIRV-Tools, both with `SPV_VALVE_mixed_float_dot_product` support |
+| Run offline tests | Python 3, Bash 5+, `flock`, `setsid`, Git for the historical benchmark tests, local loopback sockets |
+| Run the first prompt | Mesa RADV, `vulkaninfo`, Khronos Vulkan validation layers, CPU Tctl and GPU junction sensors, amdgpu VRAM counters |
 
-## Step 2: Install build and packing dependencies
-
-Required tools and libraries:
-- `cmake` >= 3.20 and a C++20 compiler (`g++` or `clang++`)
-- Vulkan headers and loader (`libvulkan`)
-- `liburing` development headers
-- `glslc` (`shaderc`) and `spirv-val` (`spirv-tools`)
-- Python 3 with `gguf` and `numpy` (only needed once per model for `tools/pack_slab.py`)
-
-Detect the distro from `/etc/os-release` and install only what is missing (ask the user before running `sudo`):
-
-- **Arch / CachyOS / EndeavourOS:**
-  ```sh
-  sudo pacman -S --needed cmake base-devel vulkan-headers vulkan-icd-loader vulkan-radeon liburing shaderc spirv-tools vulkan-tools
-  ```
-- **Debian / Ubuntu:**
-  ```sh
-  sudo apt-get update && sudo apt-get install -y cmake g++ libvulkan-dev liburing-dev glslc spirv-tools vulkan-tools mesa-vulkan-drivers
-  ```
-- **Fedora:**
-  ```sh
-  sudo dnf install -y cmake gcc-c++ vulkan-loader-devel vulkan-headers liburing-devel glslc spirv-tools vulkan-tools mesa-vulkan-drivers
-  ```
-
-For `tools/pack_slab.py`, either install `gguf` and `numpy` in a local venv or run it through `uv`:
-
-```sh
-uv run --with gguf --with numpy python3 tools/pack_slab.py --help
-```
-
-## Step 3: Build and run offline tests
-
-Build the main binary and CPU test suite first:
+## Build and test on CPU
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target rdna-infer test_phase4_cpu -j "$(nproc)"
-```
-
-Verify the build on CPU before touching the GPU:
-
-```sh
+cmake --build build --target rdna-infer test_phase4_cpu -j 2
 ./build/test_phase4_cpu
 python3 -m unittest discover -s tests -p "test_*.py"
+python3 -S tools/pack_slab.py --help
 ```
 
-All C++ and Python tests must pass.
+Keep the build directory in place. The executable loads its compiled shaders from there. Expect `Phase 4 CPU passed` and Python's `OK`. Four benchmark tests need Git history and can skip in an archive or shallow checkout. Report any skips. Stop on failure.
 
-## Step 4: Pack a supported GGUF model
+- If CMake cannot find `VK_VALVE_shader_mixed_float_dot_product`, update the Vulkan development headers. If `spirv-val` reports `Invalid capability operand: 6912`, update the shader tools. A working combination is Vulkan headers 1.4.363, shaderc 2026.4 and SPIRV-Tools 2026.4. Check `glslc --version` and `spirv-val --version`. Configure a fresh build directory after switching tools. Keep validation enabled.
+- If a test cannot listen on localhost, check the sandbox's loopback permissions. These tests use mock servers and need no internet connection.
 
-Supported architectures:
-- `qwen35moe` (for example `Qwen3.5-122B-A10B`, `Ornith-1.5-35B`, and other Qwen3.5 MoE variants)
-- `qwen4exp` (for example `Swift-Qwen4-35B-A3B` with its external n-gram lookup GGUF)
+## Check the GPU before packing
 
-Supported routed expert quantizations: `IQ2_XXS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`, `Q6_K`.
-
-Ask the user for the path to their GGUF file (or check if they already have one locally) and an output bundle directory, then pack it once:
+For a CPU-only setup, stop here and report the build and test results. For inference, confirm that no other session owns the GPU. Use the guard for GPU commands, including the driver check.
 
 ```sh
-# Standard qwen35moe model (Qwen3.5-122B, Ornith 35B, etc.)
-python3 tools/pack_slab.py /path/to/model.gguf /path/to/bundle-dir --full
-
-# qwen4exp model with external n-gram lookup GGUF
-python3 tools/pack_slab.py /path/to/model.gguf /path/to/bundle-dir --full-lookup /path/to/lookup.gguf
+./scripts/safe_gpu_run.sh --timeout 30 --max-junction 95 --cooldown 2 -- vulkaninfo --summary
+./scripts/safe_gpu_run.sh --timeout 10 --max-junction 95 --cooldown 0 -- ./build/rdna-infer --help
 ```
 
-Confirm that `/path/to/bundle-dir` contains `manifest.json`, `tokenizer.bin`, `full.tsv`, and `bank*.slab`.
+Check for an AMD device (`0x1002`) with `DRIVER_ID_MESA_RADV` and Vulkan 1.3 or later. NVIDIA and Intel cannot run this backend yet. If the guard reports missing sensors or the device is unsupported, stop before downloading or packing weights. Give the user the exact blocker and the link to Issue #1.
 
-## Step 5: Smoke-test on GPU
+The engine selects the first AMD RADV device. On a multi-GPU host, confirm the guard monitors the intended card before continuing. If you cannot establish that, stop. The Vulkan loader normally finds the driver. If the host needs `VK_DRIVER_FILES`, use the actual path to its RADV ICD JSON. A driver override alone cannot distinguish two AMD cards.
 
-Run a short prompt first (omit `--validate` if `VK_LAYER_KHRONOS_validation` is not installed):
+If needed, run the same guarded command without `--summary` to check the device details. The engine requires Wave32 and Wave64 compute, subgroup shuffle and size control, two compute queues with 64-bit timestamps in queue family 1, `VK_EXT_external_memory_host` with 4 KiB imports and `VK_VALVE_shader_mixed_float_dot_product`.
+
+## Use an existing bundle or pack once
+
+Ask for a local model path and a destination. Set `BUNDLE` to the packed directory. If it already contains `manifest.json`, `tokenizer.bin`, `full.tsv` and `bank*.slab`, skip packing. Swift also needs `lookup.slab`.
+
+For a new pack, use a fresh directory. Check free space on the destination filesystem for roughly another copy of the input weights, including any lookup file, plus room for alignment and expanded embeddings. Set `MODEL` to the GGUF path. Check its architecture and [supported quantizations](../README.md#supported-models--formats). Use a virtual environment for the packing dependencies.
 
 ```sh
-./build/rdna-infer run /path/to/bundle-dir \
+python3 -m venv build/pack-env
+build/pack-env/bin/python -m pip install gguf numpy
+```
+
+Choose **one** command. For Swift, set `LOOKUP` to the matching external n-gram GGUF.
+
+```sh
+# qwen35moe (Ornith 35B or Qwen3.5-122B)
+build/pack-env/bin/python tools/pack_slab.py "$MODEL" "$BUNDLE" --full
+
+# qwen4exp (Swift 35B)
+build/pack-env/bin/python tools/pack_slab.py "$MODEL" "$BUNDLE" --full-lookup "$LOOKUP"
+```
+
+Check the output files above. If packing fails, preserve the original GGUF and report the failing file or tensor. Never delete an existing bundle to retry.
+
+## Verify one short prompt
+
+```sh
+./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
   -p "Write a C function that returns the larger of two integers." \
-  --max-tokens 64 --stats
+  --max-tokens 64 --no-think --validate --stats
 ```
 
-Confirm:
-- The engine prints the expected AMD GPU name and loads without error.
-- Output text is coherent C code and `non_finite` / validation errors are zero.
+Check for coherent output, exit code 0 and `val_errors=0`. Record the guard's peak temperatures and minimum free VRAM. It stops below 2,048 MiB free. If it trips, report why and stop. Never bypass it or retry in a loop.
 
-## Step 6: Recommend a serve command for this host
+## Hand back a working command
 
-Size `--ctx` and `--vram-reserve-mb` from the host's VRAM (`vulkaninfo` or `/sys/class/drm/card*/device/mem_info_vram_total`) and system RAM:
-
-| GPU VRAM | System RAM | Suggested `--vram-reserve-mb` | Suggested `--ctx` (35B) | Suggested `--ctx` (122B) |
-| --- | --- | ---: | ---: | ---: |
-| 12 GB | 32 GB | `1536` | `65536` | `32768` |
-| 16 GB | 32 GB | `2048`–`2500` | `131072`–`262144` | `65536`–`131072` |
-| 24 GB+ | 32–64 GB+ | `2048` | `262144` | `131072`–`262144` |
-
-Example OpenAI-compatible server command:
+Give the user the build path, test results, detected GPU and driver, bundle path and the command you verified. Distinguish a CPU-only build from a successful model run. For a local API, start with the context size that passed the short prompt. Increase it only after checking memory headroom.
 
 ```sh
-./build/rdna-infer serve /path/to/bundle-dir \
-  --host 127.0.0.1 --port 8080 \
-  --ctx 131072 --vram-reserve-mb 2048 --chunk 512
+./scripts/safe_gpu_run.sh --timeout 14400 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer serve "$BUNDLE" --host 127.0.0.1 --port 8080 \
+  --ctx 4096 --vram-reserve-mb 2500 --chunk 512
 ```
 
-Notes to pass on to the user:
-- Leave `--validate` off for normal speed; it enables Vulkan validation layers and slows inference down.
-- Models larger than Linux's default GTT cap switch automatically to the 3-tier `VRAM -> RAM -> NVMe` cache (`io_uring`) with no kernel boot parameters required.
-- Binding to a non-loopback `--host` requires `--api-key <secret>`.
-- Optional: for thermal and free-VRAM floor supervision, wrap commands with `scripts/safe_gpu_run.sh`.
+Leave `--validate` off for daily serving. If the user wants the server running, check `curl -fsS http://127.0.0.1:8080/health` from another terminal. Keep it on loopback by default. A non-loopback bind requires `--api-key`.

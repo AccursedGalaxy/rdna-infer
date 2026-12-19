@@ -17,7 +17,7 @@ import time
 
 
 ROOT = Path("runs/phase5")
-MODEL = Path("../vk-evolve/models/qwen4-lab")
+MODEL = Path(os.environ.get("RDNA_REFERENCE_MODELS", "models/qwen4-lab"))
 DEPTHS = (4096, 16384, 65536, 131072, 204800, 261120)
 HOST = "127.0.0.1"
 
@@ -167,8 +167,10 @@ def command(args, port):
                 *(["--validate"] if args.validate else [])]
     if args.stable_prefill:
         raise ValueError("--stable-prefill requires the native engine")
-    weights = next((MODEL / "iq3").glob("Swift-*-IQ3_XXS-00001-of-00002.gguf"))
-    ple = next((MODEL / "ngram").glob("*-Q8_0.gguf_file"))
+    weights = next((MODEL / "iq3").glob("Swift-*-IQ3_XXS-00001-of-00002.gguf"), None)
+    ple = next((MODEL / "ngram").glob("*-Q8_0.gguf_file"), None)
+    if not weights or not ple:
+        raise ValueError("Set RDNA_REFERENCE_MODELS to the directory containing iq3/ and ngram/ fixtures")
     return [str(ROOT / "b13358/llama-server"), "-m", str(weights), "--ple", str(ple), *address,
             "--alias", "Swift", "-c", ctx, "-dev", "Vulkan0", "-ngl", "99", "-fit", "off",
             "-lzm", "on", "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
@@ -194,7 +196,10 @@ def check_ids(port, body, name):
 
 
 def preflight():
-    gpu = Path("/sys/class/drm/card1/device")
+    cards = list(Path("/sys/class/drm").glob("card*/device/mem_info_vram_used"))
+    if len(cards) != 1:
+        raise RuntimeError("Benchmark telemetry requires one AMD GPU with VRAM counters")
+    gpu = cards[0].parent
     labels = {p.read_text().strip(): p.with_name(p.name.replace("_label", "_input"))
               for p in Path("/sys/class/hwmon").glob("hwmon*/temp*_label")}
     ram = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])
@@ -224,7 +229,8 @@ def run(args):
     cmd = ["./scripts/safe_gpu_run.sh", "--timeout", str(args.timeout), "--max-junction", "95",
            "--cooldown", "6", "--", *command(args, port)]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GGML_", "LLAMA_", "VK_", "RADV_"))}
-    env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/radeon_icd.json"
+    if "VK_DRIVER_FILES" in os.environ:
+        env["VK_DRIVER_FILES"] = os.environ["VK_DRIVER_FILES"]
     if args.validate:
         env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
     env["SAFE_GPU_RUN_MARGIN_C"] = "5"

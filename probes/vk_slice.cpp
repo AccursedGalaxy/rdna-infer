@@ -108,7 +108,9 @@ struct Runner : Compute {
     static uint64_t free_vram() {
         auto counter = [](const char* name) {
             uint64_t bytes;
-            std::ifstream in(fs::path("/sys/class/drm/card1/device")/name);
+            const char* device = std::getenv("RDNA_GUARDED_DEVICE");
+            require(device, "Run with the current scripts/safe_gpu_run.sh for VRAM telemetry");
+            std::ifstream in(fs::path(device)/name);
             require(bool(in>>bytes),"Missing VRAM telemetry");
             return bytes;
         };

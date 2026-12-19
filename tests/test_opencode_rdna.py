@@ -18,6 +18,9 @@ class Launcher(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        bundle = self.root / "runs/phase1b"
+        bundle.mkdir(parents=True)
+        (bundle / "manifest.json").write_text("{}")
         scripts = self.root / "scripts"
         scripts.mkdir()
         self.launcher = scripts / "opencode_rdna.py"
@@ -29,6 +32,7 @@ from pathlib import Path
 assert sys.argv[1:8] == ["--timeout","14400","--max-junction","105","--cooldown","6","--"]
 assert os.environ["SAFE_GPU_RUN_PROFILE"] == "terminal-bench"
 assert os.environ["SAFE_GPU_RUN_MARGIN_C"] == "5"
+assert os.environ["VK_DRIVER_FILES"] == "/example/driver.json"
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.path == "/health"
@@ -50,7 +54,8 @@ if "stay" in sys.argv:
     time.sleep(1.6)
 """)
         client.chmod(0o700)
-        self.env = dict(os.environ, XDG_RUNTIME_DIR=tmp.name, OPENCODE_BIN=str(client))
+        self.env = dict(os.environ, XDG_RUNTIME_DIR=tmp.name, OPENCODE_BIN=str(client),
+                        VK_DRIVER_FILES="/example/driver.json")
         self.addCleanup(self.launch, "--stop-daemon")
 
     def launch(self, *args, ok=True):
@@ -58,6 +63,10 @@ if "stay" in sys.argv:
                                 env=self.env, cwd=self.root, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result.stdout.strip() if ok else result.stderr
+
+    def test_missing_bundle(self):
+        self.assertIn("--model-dir", self.launch("--model-dir", "missing", ok=False))
+        self.assertFalse((self.root / "starts").exists())
 
     def test_effort(self):
         for effort in ("low", "high", "off", "xhigh"):
