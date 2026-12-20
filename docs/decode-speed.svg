@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000"
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1620" viewBox="0 0 1600 1620"
      role="img" aria-labelledby="title description">
   <title id="title">Vulkan decode speed on a Radeon RX 6800 XT</title>
-  <desc id="description">Median tokens per second by turn. On the Swift 35B OpenCode task, rdna-infer reached 102.3 and llama.cpp 33.6. On the Qwen3.5 122B coding task, rdna-infer reached 24.1 and llama.cpp 12.1. Both comparisons use the same scale.</desc>
+  <desc id="description">Decode throughput in tokens per second on one 16 GB RX 6800 XT with 32 GiB RAM. NemoChonk Nano 95B UD-Q4_K_XL (53.4 GB MXFP4, 16K fresh code) reached 43.7 with rdna-infer and 17.3 with llama.cpp. NemoChonk Nano 95B UD-IQ2_XXS (4K code edit) reached 75.1 and 47.6. Swift 35B OpenCode reached 102.3 and 33.6. Qwen3.5 122B coding chat reached 24.1 and 12.1. All bars share the same scale.</desc>
   <defs>
     <style>
       text { font-family: "Adwaita Sans", "Inter", "Arial", sans-serif; fill: #f5f7fb }
@@ -9,7 +9,7 @@
       .host { font-size: 35px; font-weight: 550; fill: #c1ccda }
       .headline { font-size: 76px; font-weight: 750; letter-spacing: -2px }
       .model { font-size: 45px; font-weight: 750; letter-spacing: -1px }
-      .detail { font-size: 34px; font-weight: 500; fill: #c1ccda }
+      .detail { font-size: 32px; font-weight: 500; fill: #c1ccda }
       .engine { font-size: 41px; font-weight: 600 }
       .rate { font-size: 50px; font-weight: 750; letter-spacing: -1px }
       .gain { font-size: 48px; font-weight: 750; fill: #ff8765 }
@@ -21,39 +21,61 @@
       <path d="M0 0v177 M250 0v177 M500 0v177 M750 0v177 M1000 0v177"/>
     </g>
   </defs>
-  <rect width="1600" height="1000" fill="#0c121c"/>
+  <rect width="1600" height="1620" fill="#0c121c"/>
   <g transform="translate(72 53)">
     <path d="M0 39 19 0h15L15 39zm23 0L42 0h15L38 39zm23 0L65 0h15L61 39z" class="native"/>
     <text class="brand" x="96" y="35">rdna-infer</text>
   </g>
   <text class="host" x="1528" y="87" text-anchor="end">RX 6800 XT  ·  16 GB VRAM  ·  32 GiB RAM</text>
   <text class="headline" x="70" y="200">Vulkan decode speed</text>
-  <text class="host" x="1528" y="197" text-anchor="end">Median tokens/s per turn</text>
-  <path class="rule" d="M72 250h1456 M72 565h1456 M72 880h1456"/>
+  <text class="host" x="1528" y="197" text-anchor="end">Tokens/s (same scale)</text>
+  <path class="rule" d="M72 250h1456 M72 565h1456 M72 880h1456 M72 1195h1456 M72 1510h1456"/>
 
   <!-- Each unit of throughput spans 10 pixels, starting at x=335. -->
-  <text class="model" x="72" y="328">Swift 35B</text>
-  <text class="detail" x="332" y="326">IQ3_XXS  ·  OpenCode bug fix</text>
-  <text class="gain" x="1528" y="329" text-anchor="end">3.0×</text>
+  <text class="model" x="72" y="328">NemoChonk 95B</text>
+  <text class="detail" x="455" y="326">UD-Q4_K_XL · 53.4 GB MXFP4 · 16K fresh code</text>
+  <text class="gain" x="1528" y="329" text-anchor="end">2.5×</text>
   <use href="#guides" x="335" y="355"/>
   <text class="engine" x="72" y="420">rdna-infer</text>
-  <rect class="native" x="335" y="377" width="1023" height="58" rx="4"/>
-  <text class="rate" x="1380" y="424">102.3</text>
+  <rect class="native" x="335" y="377" width="437" height="58" rx="4"/>
+  <text class="rate" x="794" y="424">43.7</text>
   <text class="engine" x="72" y="508">llama.cpp</text>
-  <rect class="reference" x="335" y="465" width="336" height="58" rx="4"/>
-  <text class="rate" x="693" y="512">33.6</text>
+  <rect class="reference" x="335" y="465" width="173" height="58" rx="4"/>
+  <text class="rate" x="530" y="512">17.3</text>
 
-  <text class="model" x="72" y="643">Qwen3.5 122B</text>
-  <text class="detail" x="431" y="641">IQ2_XXS  ·  Three-turn coding chat</text>
-  <text class="gain" x="1528" y="644" text-anchor="end">2.0×</text>
+  <text class="model" x="72" y="643">NemoChonk 95B</text>
+  <text class="detail" x="455" y="641">UD-IQ2_XXS · 26.8 GB · 4K code edit</text>
+  <text class="gain" x="1528" y="644" text-anchor="end">1.6×</text>
   <use href="#guides" x="335" y="670"/>
   <text class="engine" x="72" y="735">rdna-infer</text>
-  <rect class="native" x="335" y="692" width="241" height="58" rx="4"/>
-  <text class="rate" x="598" y="739">24.1</text>
+  <rect class="native" x="335" y="692" width="751" height="58" rx="4"/>
+  <text class="rate" x="1108" y="739">75.1</text>
   <text class="engine" x="72" y="823">llama.cpp</text>
-  <rect class="reference" x="335" y="780" width="121" height="58" rx="4"/>
-  <text class="rate" x="478" y="827">12.1</text>
+  <rect class="reference" x="335" y="780" width="476" height="58" rx="4"/>
+  <text class="rate" x="833" y="827">47.6</text>
 
-  <text class="detail" x="72" y="951">llama.cpp · -ncmoe 12 (35B), 6,144 MiB MoE cache (122B)</text>
-  <text class="detail" x="1528" y="951" text-anchor="end">rdna-infer · --no-spec (122B)</text>
+  <text class="model" x="72" y="958">Swift 35B</text>
+  <text class="detail" x="332" y="956">IQ3_XXS · OpenCode bug fix</text>
+  <text class="gain" x="1528" y="959" text-anchor="end">3.0×</text>
+  <use href="#guides" x="335" y="985"/>
+  <text class="engine" x="72" y="1050">rdna-infer</text>
+  <rect class="native" x="335" y="1007" width="1023" height="58" rx="4"/>
+  <text class="rate" x="1380" y="1054">102.3</text>
+  <text class="engine" x="72" y="1138">llama.cpp</text>
+  <rect class="reference" x="335" y="1095" width="336" height="58" rx="4"/>
+  <text class="rate" x="693" y="1142">33.6</text>
+
+  <text class="model" x="72" y="1273">Qwen3.5 122B</text>
+  <text class="detail" x="431" y="1271">IQ2_XXS · Three-turn coding chat</text>
+  <text class="gain" x="1528" y="1274" text-anchor="end">2.0×</text>
+  <use href="#guides" x="335" y="1300"/>
+  <text class="engine" x="72" y="1365">rdna-infer</text>
+  <rect class="native" x="335" y="1322" width="241" height="58" rx="4"/>
+  <text class="rate" x="598" y="1369">24.1</text>
+  <text class="engine" x="72" y="1453">llama.cpp</text>
+  <rect class="reference" x="335" y="1410" width="121" height="58" rx="4"/>
+  <text class="rate" x="478" y="1457">12.1</text>
+
+  <text class="detail" x="72" y="1576">llama.cpp · fastest tested Vulkan MoE cache</text>
+  <text class="detail" x="1528" y="1576" text-anchor="end">Mesa RADV 26.2.5 · >= 2 GiB free VRAM</text>
 </svg>

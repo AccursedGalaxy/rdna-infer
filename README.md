@@ -1,10 +1,10 @@
 # rdna-infer
 
-**One 16 GB RX 6800 XT and 32 GB of system RAM** ran Qwen3.5-122B MoE (`IQ2_XXS`) at **24.1 tokens/s** and Swift-35B MoE (`IQ3_XXS`) at **102.3 tokens/s** median decode. Pure Vulkan on Mesa RADV, with no ROCm or kernel boot tweaks.
+**One 16 GB RX 6800 XT and 32 GB of system RAM** ran Mistral 5 Nano (`NemoChonk-Nano-95B`, 53.4 GB `UD-Q4_K_XL` MXFP4) at **41.7 to 43.7 tokens/s** warm decode (up to **2.89x** vs `llama.cpp`), `NemoChonk-Nano-95B` (`UD-IQ2_XXS`) at **59.7 to 75.1 tokens/s**, Qwen3.5-122B (`IQ2_XXS`) at **24.1 tokens/s**, and Swift-35B (`IQ3_XXS`) at **102.3 tokens/s**. Pure Vulkan on Mesa RADV, with no ROCm or kernel boot tweaks.
 
-For 122B, a three-tier VRAM/RAM/NVMe cache uses segmented LRU (SLRU) in VRAM, router prefetch two layers ahead and zero GPU-to-host eviction traffic (`d2h=0`).
+For models larger than host RAM, a three-tier VRAM/RAM/NVMe cache uses segmented LRU (SLRU) in VRAM, async `io_uring` streaming and zero GPU-to-host eviction traffic (`d2h=0`). On NemoChonk Nano, pre-attention shortcut routing transfers exact experts over PCIe while the mixer computes, paired with native MXFP4 kernels and the model's optional Block 40 MTP draft head.
 
-[![Median decode on one RX 6800 XT, in tokens per second. Swift 35B reached 102.3 with rdna-infer and 33.6 with llama.cpp. Qwen3.5 122B reached 24.1 and 12.1 respectively.](docs/decode-speed.png)](docs/BENCHMARKS.md)
+[![Vulkan decode speed on one RX 6800 XT, in tokens per second. NemoChonk Nano 95B UD-Q4_K_XL reached 43.7 with rdna-infer and 17.3 with llama.cpp. NemoChonk Nano 95B UD-IQ2_XXS reached 75.1 and 47.6. Swift 35B reached 102.3 and 33.6. Qwen3.5 122B reached 24.1 and 12.1.](docs/decode-speed.png)](docs/BENCHMARKS.md)
 
 | Hardware | Memory | Status |
 | --- | --- | --- |
@@ -25,6 +25,8 @@ All results come from one RX 6800 XT (`gfx1030`, 16,368 MiB VRAM, PCIe 4.0 x16) 
 
 | Model & workload | Decode (tokens/s) | Prompt processing | `llama.cpp` decode | Min free VRAM | Evidence |
 | --- | ---: | ---: | ---: | ---: | --- |
+| NemoChonk Nano 95B `UD-Q4_K_XL` (53.4 GB MXFP4), 4K/16K warm | **41.7–43.7** | 132–149 tokens/s | 15.1–17.3 | 2,374 MiB | [Benchmarks](docs/BENCHMARKS.md#nemochonk-nano-95b-ud-q4_k_xl-and-ud-iq2_xxs-vs-llamacpp) |
+| NemoChonk Nano 95B `UD-IQ2_XXS` (26.8 GB, 0 NVMe), 4K/16K warm | **59.7–75.1** | 220–224 tokens/s | 46.5–47.6 | 2,201 MiB | [Benchmarks](docs/BENCHMARKS.md#nemochonk-nano-95b-ud-q4_k_xl-and-ud-iq2_xxs-vs-llamacpp) |
 | Qwen3.5-122B `IQ2_XXS`, three turns, speculation off | **22.6–25.1** | 26.02 s to first token | 11.4–12.7 | 2,359 MiB | [JSON](benchmarks/receipts/qwen35-122b-chat.json) |
 | Qwen3.5-122B `IQ2_XXS`, 122K | **16.3–17.7** | 139 tokens/s | — | 2,426 MiB | [JSON](benchmarks/receipts/qwen35-122b-122k.json) |
 | Swift-35B `IQ3_XXS`, OpenCode | **98.6–103.6** | 10.7K file read, 8.26 s to first token | 32.9–33.9 | 2,690 MiB | [JSON](benchmarks/receipts/swift-opencode.json) |
@@ -40,8 +42,8 @@ See the [three-turn code-edit results](docs/BENCHMARKS.md#3-adaptive-k-n-gram-se
 
 ## Supported models & formats
 
-- **Architectures:** `qwen4exp` (30 GDN + 10 sparse QSA layers with n-gram lookup, e.g. `Swift-Qwen4-35B-A3B`) and `qwen35moe` (3 GDN + 1 dense gated GQA repeating, e.g. `Ornith-1.5-35B`, `Qwen3.5-122B-A10B`).
-- **Routed expert quants:** `IQ2_XXS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`, `Q6_K`.
+- **Architectures:** `nemochonk` (`NemoChonk-Nano-95B-A7B-Preview`, 32 Gated DeltaProduct + 8 sparse 1-KV-head attention + 28 shortcut MoE banks, optional Block 40 MTP draft sidecar), `qwen4exp` (30 GDN + 10 sparse QSA layers with n-gram lookup, e.g. `Swift-Qwen4-35B-A3B`) and `qwen35moe` (3 GDN + 1 dense gated GQA repeating, e.g. `Ornith-1.5-35B`, `Qwen3.5-122B-A10B`).
+- **Routed expert quants:** `IQ1_S`, `IQ2_XXS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`, `Q6_K`, `MXFP4`.
 - **Interfaces:** Standalone CLI (`rdna-infer run`), OpenAI-compatible HTTP/SSE server (`rdna-infer serve`) with tool calling and `<think>` reasoning separation, and an OpenCode launcher (`scripts/opencode_rdna.py`).
 
 ## Quick start
@@ -83,6 +85,13 @@ python3 tools/pack_slab.py --help
 Check [GPU compatibility](docs/AGENT_SETUP.md#check-the-gpu-before-packing) before packing. Install `gguf` and `numpy` in a Python virtual environment. Set `MODEL` to the GGUF path and `BUNDLE` to a new directory. Choose one command.
 
 ```sh
+# nemochonk (NemoChonk-Nano-95B UD-IQ2_XXS, single GGUF)
+python3 tools/pack_slab.py "$MODEL" "$BUNDLE" --full
+
+# nemochonk (NemoChonk-Nano-95B UD-Q4_K_XL, two-shard GGUF + optional MTP sidecar)
+python3 tools/pack_slab.py "$SHARD1" "$BUNDLE" --full --second-shard "$SHARD2"
+python3 tools/pack_slab.py "$MTP_GGUF" "$BUNDLE" --mtp-only
+
 # qwen35moe (Qwen3.5-122B, Ornith 35B, etc.)
 python3 tools/pack_slab.py "$MODEL" "$BUNDLE" --full
 
@@ -139,7 +148,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical deep-div
 
 ## Roadmap
 
-1. **More model architectures:** Add popular open-weight MoE families beyond `qwen4exp` and `qwen35moe`.
+1. **More model architectures:** Add popular open-weight MoE families beyond `qwen4exp`, `qwen35moe` and `nemochonk`.
 2. **Broader GPU support (community-tested):** Verify RDNA3 and RDNA4 hosts and add a Wave32 fallback in `qsa.comp` for NVIDIA and Intel Vulkan drivers as testers with those GPUs come online.
 
 ## Documentation

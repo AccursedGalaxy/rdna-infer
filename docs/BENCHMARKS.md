@@ -12,10 +12,38 @@ Results are specific to this hardware and should not be extrapolated to untested
 
 ## Reading the chart
 
-The [README chart](decode-speed.png) compares the median of each engine's per-turn decode rates. Each turn counts once, including short replies. Server startup is separate from task time. The ratios compare generation speed within each task. Prompt processing and tool calls also affect how long the task takes.
+The [README chart](decode-speed.png) plots decode throughput on the same scale across all four models.
 
-- **[Swift 35B](../benchmarks/receipts/swift-opencode.json)** used the same `IQ3_XXS` weights for both OpenCode runs in section 4. Each server reported its own decode rates. The runs took different paths through the task. Median decode was 3.0× faster (102.3 vs 33.6 tok/s), and the task took 112.48 vs 157.52 seconds.
-- **[Qwen3.5 122B](../benchmarks/receipts/qwen35-122b-chat.json)** used the three turns in section 1. The streaming client divided output tokens after the first by elapsed time after the first token. The median was 24.08 tok/s with `--no-spec` and 12.09 tok/s with the fastest llama.cpp cache setting tested. That gives 2.0× for decode and 1.82× for the full conversation.
+- **NemoChonk Nano 95B (`UD-Q4_K_XL`, 53.4 GB MXFP4)** shows the 16K fresh coding continuation from the NemoChonk section below (43.69 vs 17.26 tok/s, 2.5x). Fresh generation uses two-token MTP with no copied spans. On 4K and 16K code edits, hybrid speculation reached 43.68 and 43.17 tok/s (2.89x and 2.86x vs `llama.cpp`).
+- **NemoChonk Nano 95B (`UD-IQ2_XXS`, 26.8 GB)** shows the 4K code-edit continuation (75.1 vs 47.6 tok/s, 1.6x) using MTP plus prompt n-gram hybrid speculation. Pure MTP on fresh code reached 60.5 tok/s at 4K and 59.7 tok/s at 16K (vs 46.9 and 46.5 tok/s in `llama.cpp`).
+- **[Swift 35B](../benchmarks/receipts/swift-opencode.json)** used the same `IQ3_XXS` weights for both OpenCode runs in section 4. Each server reported its own decode rates. The runs took different paths through the task. Median decode was 3.0x faster (102.3 vs 33.6 tok/s), and the task took 112.48 vs 157.52 seconds.
+- **[Qwen3.5 122B](../benchmarks/receipts/qwen35-122b-chat.json)** used the three turns in section 1. The streaming client divided output tokens after the first by elapsed time after the first token. The median was 24.08 tok/s with `--no-spec` and 12.09 tok/s with the fastest `llama.cpp` cache setting tested. That gives 2.0x for decode and 1.82x for the full conversation.
+
+## NemoChonk Nano 95B (`UD-Q4_K_XL` and `UD-IQ2_XXS`) vs `llama.cpp`
+
+Matched 4K and 16K coding continuations (96-token cap, greedy `temperature=0`, chunk 512, `amdgpu` power profile `COMPUTE`, `>= 2,048 MiB` free VRAM guard) comparing `rdna-infer` against pinned `llama.cpp` [`18e1bd7`](https://github.com/ggml-org/llama.cpp/tree/18e1bd7e513971330432b4d0f5b217cf5237dbc1) Vulkan (`-cmoe --moe-cache-mib`, flash attention, zero CPU compute share, and upstream `draft-mtp` with the same Block 40 companion). Both engines used the pinned Unsloth `NemoChonk-Nano-95B-A7B-Preview-GGUF` weights.
+
+### `UD-Q4_K_XL` (53.38 GB, 56/56 native MXFP4 experts)
+
+| Workload | `rdna-infer` prefill | `llama.cpp` best prefill | `rdna-infer` cold / warm | `llama.cpp` serial cold / warm | `llama.cpp` MTP cold / warm | Warm speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K fresh code | 133.2 | 88.0 | 25.4 / **41.7** | 13.9 / 16.4 | 12.1 / 15.3 | **2.54x** |
+| 4K code edit | 131.9 | 88.8 | 28.0 / **43.7** | 12.5 / 15.1 | 11.7 / 14.7 | **2.89x** |
+| 16K fresh code | 145.6 | 91.6 | 26.4 / **43.7** | 15.0 / 17.3 | 13.8 / 17.2 | **2.53x** |
+| 16K code edit | 144.6 | 93.2 | 28.1 / **43.2** | 13.1 / 15.1 | 11.5 / 14.1 | **2.86x** |
+
+All speeds in tokens/s. Native serial prefill reached 134.5 to 149.3 tokens/s. On warm speculative decode, the three-tier cache served 98.95% to 99.65% of demanded experts from VRAM or host RAM (0.35% to 1.05% NVMe reads) while keeping at least 2,374 MiB free VRAM (peak 92 C junction, 76.9 C CPU Tctl). All 32 timed continuations matched token for token between engines, all 1,310,720 reference FP32 logits and 9,175,040 wide verification logits matched bit for bit, and 16K needle retrieval (`JX-4927-VQ`) plus a Python coding check passed. A separate 512-token diagnostic isolated a serial-vs-batched divergence inside the `llama.cpp` Vulkan target; none of the 4K or 16K benchmark runs diverged.
+
+### `UD-IQ2_XXS` (26.76 GB, 0 bytes NVMe reads in warm decode)
+
+| Workload | `llama.cpp` serial | `llama.cpp` MTP | `rdna-infer` MTP | `rdna-infer` hybrid | Best speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4K fresh code | 46.9 | 44.7 | **60.5** | - | **1.29x** |
+| 16K fresh code | 46.5 | 45.0 | **59.7** | - | **1.28x** |
+| 4K code edit | 47.6 | 45.1 | 61.0 | **75.1** *(76.4 peak)* | **1.58x** |
+| 16K code edit | 46.5 | 46.2 | 58.9 | **72.9** | **1.57x** |
+
+All speeds in tokens/s (first warm pass). Tightly packed per-bank expert slabs reclaimed 3,984 MiB so all 14,336 experts fit in VRAM plus host RAM with zero storage reads during timed warm decode. Native prefill reached 219.6 tokens/s at 4K (5.15x vs `llama.cpp` 42.6) and 223.6 tokens/s at 16K (2.22x vs 100.8). Cold decode reached 57.4 to 69.9 tokens/s across MTP and hybrid runs (vs 12.6 to 18.3 serial in `llama.cpp`). Minimum free VRAM was 2,201 MiB across matched runs (peak 94 C junction, 0 validation errors, 0 ACO spills/scratch, 56/56 matched passes). These are 96-token coding samples on one machine; broader workloads and unquantized quality comparisons remain open.
 
 ## 1. `Qwen3.5-122B-A10B-UD-IQ2_XXS` vs `llama.cpp` (`9a0a0c9`)
 
