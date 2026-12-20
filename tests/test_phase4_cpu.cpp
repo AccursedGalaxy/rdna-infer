@@ -3,6 +3,7 @@
 #include "io_uring_reader.hpp"
 #include "phase2_capture.hpp"
 #include "manifest.hpp"
+#include "nano_cache.hpp"
 #include "prefix_cache.hpp"
 #include "route_prefetch.hpp"
 #include "sampler.hpp"
@@ -63,6 +64,84 @@ struct TempDir {
     }
 };
 
+void test_nano_cache() {
+    constexpr uint64_t mib=1<<20;
+    std::array<uint32_t,40> sizes{};
+    for (uint32_t i=0; i<40; ++i) if (ModelManifest::nano_moe(i)) {
+        auto kb = i==5 ? 1872 : i==3 || i==7 ? 1488 : i>=8 && i<=14 ? 1680 :
+                  i>=15 && i<=24 ? 1776 : 1392;
+        sizes[i]=kb*1024;
+    }
+    NanoCache cache;
+    cache.init(sizes,8220*mib,13880*mib);
+    CHECK(cache.pinned_bytes==6264*mib && cache.gtt_bytes==13872*mib && cache.ram_bytes==2088*mib);
+    CHECK(cache.lru.cap==1120 && cache.stride==1776*1024);
+    CHECK(cache.lookup(5,511)==511*(1872/4)*8);
+    for (uint32_t layer : {3,4,7,3,7,4}) {
+        cache.begin_bank();
+        std::array<bool,1120> seen{};
+        for (uint32_t i=0; i<512; ++i) cache.lookup(layer,i);
+        for (uint32_t i=0; i<512; ++i) {
+            auto addr=cache.lookup(layer,i);
+            if (addr==NanoCache::absent) addr=cache.insert(layer,i);
+            uint32_t slot=(addr/8)*4096/cache.stride;
+            CHECK(addr%8==7 && slot<seen.size() && !seen[slot]);
+            seen[slot]=true;
+            CHECK(cache.lookup(layer,i)==addr);
+        }
+    }
+    rejects([&]{cache.lookup(4,512);});
+    rejects([&]{cache.lookup(6,0);});
+    rejects([&]{NanoCache{}.init(sizes,7000*mib,13880*mib);});
+    NanoCache draft;
+    draft.init(sizes,6100*mib,13880*mib,4);
+    CHECK(draft.pinned_bytes==3600*mib && draft.lru.cap==1440);
+    CHECK(draft.pinned_bytes+draft.gtt_bytes+draft.ram_bytes==22224*mib);
+    rejects([&]{NanoCache{}.init(sizes,8220*mib,13880*mib,8);});
+
+    NanoStreamCache stream;
+    rejects([&]{stream.init(511, 4096, 0, 60);});
+    stream.init(1400, 4200, 0, 60);
+    CHECK(stream.keep == 30 && stream.admit == 150);
+    std::array<uint32_t, 512> ids{};
+    for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        for (auto layer = 0u; layer < 28; ++layer) {
+            stream.begin(layer, ids);
+            std::array<bool, 1400> used{};
+            for (auto id : ids) {
+                auto key = layer * 512 + id;
+                auto job = stream.resolve(key, id, true);
+                CHECK(job.slot < used.size() && !used[job.slot]);
+                used[job.slot] = true;
+                CHECK(stream.device.lru.key[job.slot] == key);
+                CHECK(job.upload == (!pass || id >= 30));
+                CHECK(job.read == (!pass || id >= 180));
+                if (id >= 30 && id < 180)
+                    CHECK(stream.host.lru.key.at(job.source) == key);
+                else
+                    CHECK(job.source == NanoStreamCache::absent);
+            }
+        }
+    }
+    for (auto layer = 0u; layer < 28; ++layer) {
+        stream.begin(layer, ids);
+        for (auto id : ids) {
+            auto key = layer * 512 + id;
+            auto job = stream.resolve(key, (id + 256) % 512, true);
+            if (id >= 30 && id < 180) CHECK(!job.read);
+        }
+    }
+    stream.epoch = UINT32_MAX;
+    stream.begin(0, ids);
+    CHECK(stream.epoch == 1);
+    for (auto id : ids) stream.resolve(id, id, false);
+    stream.begin(0, ids);
+    for (auto id : ids) CHECK(!stream.resolve(id, id, false).upload);
+    rejects([&]{stream.begin(40, ids);});
+    rejects([&]{stream.resolve(40 * 512, 0, true);});
+}
+
 void test_expert_cache() {
     std::array<uint32_t, 256> tags{};
     std::array<uint32_t, expert_cache::link_stride> links{};
@@ -112,6 +191,18 @@ struct MockEngine final : Engine {
     std::vector<float> logits;
     size_t step = 0;
     bool speculative = false;
+    DraftMode mode = DraftMode::ngram;
+    Ids proposals;
+    unsigned mtp_calls = 0;
+    DraftMode draft_mode() const override { return mode; }
+    std::span<const uint32_t> draft_mtp(uint32_t token, uint32_t budget) override {
+        CHECK(token == script.at(step) && budget && budget <= 3);
+        ++mtp_calls;
+        proposals.clear();
+        for (uint32_t j = 0; j < budget; ++j)
+            proposals.push_back(j == 1 ? 30 : script.at(std::min(step + 1 + j, script.size() - 1)));
+        return proposals;
+    }
     Ids pending, commits;
     std::vector<float> rows;
     struct DecodePause {
@@ -181,7 +272,7 @@ struct MockEngine final : Engine {
     }
     bool supports_spec_verify() const override { return speculative; }
     std::span<const float> verify_draft(std::span<const uint32_t> ids, uint32_t n) override {
-        if (!pending.empty() || !n || ids.size() != live.size() + n + 1 || ids.size() >= context ||
+        if (!pending.empty() || !n || ids.size() != live.size() + n + 1 || ids.size() > context ||
             !std::equal(live.begin(), live.end(), ids.begin()))
             throw std::logic_error("Invalid mock verification");
         pending.assign(ids.begin(), ids.end());
@@ -360,6 +451,26 @@ void test_spec_decode() {
         run({3, 4, 5, 6, 7}, 2, 20, 3);
         run({3, 4, 5, 6, 7}, 1, 20, 0, 2);
         run({3, 4, 5, 6, 7}, 0, 20, 0, 0, 0);
+        for (auto mode : {DraftMode::mtp, DraftMode::hybrid}) {
+            MockEngine e;
+            e.speculative = true;
+            e.mode = mode;
+            e.model.vocab_size = 32;
+            e.model.eos_token_id = 31;
+            e.script = {5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 31};
+            Ids ids = prompt;
+            ids.insert(ids.end(), {3, 4});
+            e.context = ids.size() + 10;
+            auto logits = e.prefill(ids, 0);
+            std::mt19937_64 rng(77);
+            SamplingParams p;
+            p.temperature = temp;
+            decode_tokens(e, ids, logits, p, rng, 10, 8, true,
+                          [] { return std::optional<uint32_t>{}; }, [](uint32_t) { return false; });
+            CHECK(e.mtp_calls && e.pending.empty() && e.live == ids && ids.size() == e.context);
+            CHECK(e.commits.front() == (mode == DraftMode::mtp ? 1u : 3u));
+            CHECK(std::ranges::equal(std::span(ids).last(10), std::span(e.script).first(10)));
+        }
     }
 
     // Exercise both branches with nontrivial target mass and a filtered token.
@@ -1809,7 +1920,15 @@ void test_prefetch_reader() {
         }
     }
     IoUringBankReader reader;
-    reader.open_banks(tmp.path, 1, 16);
+    std::array<uint32_t, 2> strides{4096, 0};
+    rejects([&]{reader.open_banks(tmp.path, 1, 16, strides);});
+    reader.open_banks(tmp.path, 2, 16, strides);
+    auto bad = reads[0];
+    bad.offset = bytes.size();
+    reader.submit_batch({bad});
+    reader.submit_batch({reads[1]});
+    rejects([&]{reader.wait_batch(2);});
+    reader.discard_batch();
     for (int batch = 0; batch < 2; ++batch) {
         bytes.fill(0);
         auto n = reader.submit_batch(reads);
@@ -1868,6 +1987,7 @@ int main(int argc, char **argv) {
     try {
         TempDir dir;
         test_json();
+        test_nano_cache();
         test_expert_cache();
         test_tiered_cache();
         test_prefill_scan();
@@ -1902,6 +2022,21 @@ int main(int argc, char **argv) {
         Tokenizer qwen(qwen_path);
         test_qwen35_chat(qwen);
         test_qwen35_reuse(qwen);
+        auto nano_path=dir.path/"tekken.bin";
+        fixture(nano_path,"tekken-num3");
+        Tokenizer nano(nano_path);
+        StreamParser nano_stream(true, {}, true);
+        CHECK(nano_stream.feed("[THI").content_delta.empty());
+        CHECK(nano_stream.feed("NK]plan[/TH").reasoning_delta=="plan");
+        CHECK(nano_stream.feed("INK]answer").content_delta=="answer");
+        CHECK(nano.encode("12345")==Ids{digits,'3','4','5'});
+        CHECK(nano.encode("1234")==Ids{'1','2','3','4'});
+        ChatRequest opts;
+        opts.format="nemochonk";
+        std::vector<ChatMessage> nano_messages{{"system","Rules"},{"user","Hello"},{"user","World"}};
+        CHECK(nano.decode(tokenize_chat(nano,nano_messages,{},opts))==
+              "<s>[SYSTEM_PROMPT]Rules[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}"
+              "[/MODEL_SETTINGS][INST]Hello\n\nWorld[/INST]");
         if (argc > 1) test_reference(argv[1], argc > 2 ? argv[2] : "");
         if (argc > 3) test_capture(argv[3]);
         std::cout << "Phase 4 CPU passed (" << checks << " checks)\n";

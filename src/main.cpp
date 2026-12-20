@@ -77,7 +77,10 @@ Options parse(int argc, char **argv) {
             o.config.validation = true;
         else if (arg == "--spec-max-k")
             o.config.spec_max_k = number<uint32_t>(next());
-        else if (arg == "--no-spec")
+        else if (arg == "--mtp" || arg == "--mtp-ngram") {
+            o.config.mtp_dir = next();
+            o.config.mtp_ngram = arg == "--mtp-ngram";
+        } else if (arg == "--no-spec")
             o.config.spec_max_k = 0;
         else if (arg == "--stats")
             o.stats = true;
@@ -145,7 +148,6 @@ Options parse(int argc, char **argv) {
             throw std::invalid_argument("Unknown option " + arg);
     }
     if (!chunk && !o.config.stable_prefill) o.config.prefill_chunk = 256;
-    o.chat.effort();
     if (serving) {
         if (o.server.default_temperature < 0 || o.server.default_presence_penalty < -2 ||
             o.server.default_presence_penalty > 2 || o.server.default_frequency_penalty < -2 ||
@@ -181,10 +183,19 @@ void report(const Engine &engine, const EngineStats &before) {
               << " lru_hits=" << s.lru_hits - before.lru_hits
               << " lru_misses=" << s.lru_misses - before.lru_misses
               << " free_vram_mib=" << (s.free_vram_bytes >> 20);
+    if (s.l3_reads)
+        std::cerr << " l2_hits=" << s.l2_hits - before.l2_hits
+                  << " l3_misses=" << s.l3_reads - before.l3_reads
+                  << " expert_read_bytes=" << s.expert_read_bytes - before.expert_read_bytes
+                  << " expert_dma_bytes=" << s.expert_dma_bytes - before.expert_dma_bytes
+                  << " pf_nvme_wait_ms=" << s.nvme_wait_ms - before.nvme_wait_ms
+                  << " pf_l1_useful=" << s.useful[0] - before.useful[0] << "/" << s.predicted[0] - before.predicted[0]
+                  << " pf_l2_useful=" << s.useful[1] - before.useful[1] << "/" << s.predicted[1] - before.predicted[1];
     if (s.spec_drafted > before.spec_drafted)
         std::cerr << " spec_steps=" << s.spec_steps - before.spec_steps
                   << " spec_drafted=" << s.spec_drafted - before.spec_drafted
-                  << " spec_accepted=" << s.spec_accepted - before.spec_accepted;
+                  << " spec_accepted=" << s.spec_accepted - before.spec_accepted
+                  << " mtp_ms=" << s.mtp_ms - before.mtp_ms;
     std::cerr << '\n';
 }
 
@@ -361,8 +372,9 @@ void generate(Engine &engine, const Options &o) {
                 ids = std::move(turn);
             else {
                 // Preserve the exact generated IDs, including whitespace and thinking tokens.
-                append(tokenizer.encode("<|im_end|>\n", true));
-                auto start = tokenizer.encode("<|im_start|>user", true);
+                const bool nano = m.chat_format == "nemochonk";
+                append(tokenizer.encode(nano ? "</s>" : "<|im_end|>\n", true));
+                auto start = tokenizer.encode(nano ? "[INST]" : "<|im_start|>user", true);
                 auto user = std::search(turn.begin(), turn.end(), start.begin(), start.end());
                 if (user == turn.end()) throw std::logic_error("Missing chat turn");
                 ids.insert(ids.end(), user, turn.end());
@@ -408,8 +420,10 @@ serve
 Both commands
   --ctx N   --chunk N   --vram-reserve-mb N   --stats   --validate
   --temp F   --presence-penalty F   --frequency-penalty F
-  --reasoning-effort off|low|high|xhigh   --no-think
+  --reasoning-effort off|low|high|xhigh   --no-think   (Nano uses low|high|max)
   --spec-max-k N (default 8, 0 disables)   --no-spec
+  --mtp DIR (Nano companion pack, up to 3 draft tokens)
+  --mtp-ngram DIR (Nano, prefer matching code spans and otherwise draft one token)
   --stable-prefill (default chunk 512)   --legacy-prefill (chunk 256)
   -h, --help
 )";
@@ -445,6 +459,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         auto model = ModelManifest::load(o.config.model_dir);
+        if (!model.chat_format.empty()) o.chat.format = model.chat_format;
+        o.chat.effort();
         auto engine = create_engine(model, o.config);
         bool ok = true;
         if (serving) {

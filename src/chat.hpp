@@ -45,13 +45,14 @@ struct StreamDelta {
 
 class StreamParser {
 public:
-    explicit StreamParser(bool inside_think = false, std::span<const ToolSpec> tools = {});
+    explicit StreamParser(bool inside_think = false, std::span<const ToolSpec> tools = {}, bool nano = false);
     StreamDelta feed(std::string_view chunk);
     StreamDelta finish();
 
 private:
     enum class State { content, reasoning, tool };
     State state_;
+    bool nano_;
     enum class Body { start, xml, parameter, json, quoted, escaped };
     Body mode_ = Body::start;
     bool tool_complete(char c);

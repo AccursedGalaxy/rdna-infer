@@ -122,8 +122,7 @@ void q5_tile(uint row, uint lane) {
 // Short Q5_K rows use FP32 activations. Each lane spans four scale groups.
 void q5_float(uint row, uint lane, inout float acc[batch]) {
     uint start = 4*(lane%4)+2*((lane/4)%2);
-    for (uint chunk=0; chunk<columns/1024; ++chunk) {
-        uint b = lane/16+chunk*4;
+    for (uint b=lane/16; b<columns/256; b+=4) {
         uint base = p.y+176*(row*(columns/256)+b);
         float sum[batch], offset[batch];
         for (uint t=0; t<batch; ++t) { sum[t]=0; offset[t]=0; }
@@ -138,7 +137,9 @@ void q5_float(uint row, uint lane, inout float acc[batch]) {
             float scale = float(scale6(base,g,0)), off = float(scale6(base,g,1));
             for (uint t=0; t<batch; ++t) {
                 float part = 0;
-                vec4 x = values(p.x+2048+t*tokenStride+256*b+32*g+2*start);
+                uint src = p.x+t*tokenStride+256*b+32*g;
+                vec4 x = op==413 ? vec4(v[src+start],v[src+start+1],v[src+start+16],v[src+start+17])
+                                 : values(src+2048+2*start);
                 for (int k=3; k>=0; --k)
                     part = fma(x[k],float(bitfieldExtract(qs,8*k,8)),part);
                 sum[t] = fma(part,scale,sum[t]);
@@ -152,16 +153,17 @@ void q5_float(uint row, uint lane, inout float acc[batch]) {
 
 // Long Q5_K rows and the four-stream Q4_K input use Q8_1 activations.
 void packed_k(uint row, uint lane, inout float acc[batch]) {
+    const bool q4 = op==113 || op==312;
     uint stride = op==113 ? 1152 : tokenStride;
     for (uint i = lane; i < columns/16; i += gl_WorkGroupSize.x) {
-        uint base = p.y + (op==113?144:176)*(row*(columns/256) + i/16);
+        uint base = p.y + (q4?144:176)*(row*(columns/256) + i/16);
         uint g = (i/2)%8, at = p.x + 9*(i/2);
         int sum[batch];
         for (uint t=0; t<batch; ++t) sum[t]=0;
         for (uint j = 0; j < 4; ++j) {
             uint k = j + 4*(i%2);
-            uint lo = w[(base+(op==113?16:48))/4 + 8*(g/2) + k] >> (4*(g%2));
-            uint hi = op==113 ? 0 : w[(base+16)/4 + k] >> g;
+            uint lo = w[(base+(q4?16:48))/4 + 8*(g/2) + k] >> (4*(g%2));
+            uint hi = q4 ? 0 : w[(base+16)/4 + k] >> g;
             int word = int((lo & 0x0f0f0f0fu) | ((hi & 0x01010101u) << 4));
             for (uint t=0; t<batch; ++t)
                 sum[t] += dotPacked4x8EXT(word,floatBitsToInt(v[at+1+k+t*stride]));
@@ -172,6 +174,33 @@ void packed_k(uint row, uint lane, inout float acc[batch]) {
             vec2 ds = unpackHalf2x16(floatBitsToUint(v[at+t*stride]));
             if (op==13) acc[t] = q5_accumulate(acc[t],ds.x,ds.y,scale,off,sum[t]);
             else acc[t] += ds.x*scale*float(sum[t]) - off*(0.5*ds.y);
+        }
+    }
+}
+
+// Sixteen lanes per Q6_K block, four FP32 dot products per lane.
+void q6_float(uint row, uint lane, inout float acc[batch]) {
+    uint halfBlock = (lane/8)%2, col = 4*(lane%8);
+    for (uint b=lane/16; b<columns/256; b+=gl_WorkGroupSize.x/16) {
+        uint base = p.y+210*(row*(columns/256)+b);
+        vec4 weights[4];
+        for (uint j=0; j<4; ++j) {
+            uint hi = byte_at(base+128+32*halfBlock+col+j);
+            for (uint g=0; g<4; ++g) {
+                uint lo = byte_at(base+64*halfBlock+32*(g%2)+col+j);
+                uint code = ((lo>>(4*(g/2)))&15u) | (((hi>>(2*g))&3u)<<4);
+                weights[g][j] = float(int(code)-32);
+            }
+        }
+        for (uint t=0; t<batch; ++t) {
+            uint x = p.x+t*tokenStride+256*b+128*halfBlock+col;
+            precise float sum = 0;
+            for (int g=3; g>=0; --g) {
+                precise float part = 0;
+                for (uint j=0; j<4; ++j) part = fma(weights[g][j],v[x+32*g+j],part);
+                sum = fma(part,float(signed_byte(base+192+8*halfBlock+col/16+2*g)),sum);
+            }
+            acc[t] = fma(sum,fp16(base+208),acc[t]);
         }
     }
 }
@@ -191,7 +220,7 @@ void iq4(uint row, uint lane, inout float acc[batch]) {
         uint lo = (byte_at(base+4+g/2) >> (4*(g%2))) & 15;
         uint hi = (byte_at(base+2+g/4) >> (2*(g%4))) & 3;
         float scale = fp16(base)*float(int(lo + 16*hi)-32);
-        if (gl_WorkGroupSize.x==256 && op!=123) {
+        if ((gl_WorkGroupSize.x==256 && op!=123) || op==323) {
             uint x = p.x+9*(8*b+g);
             int total[batch];
             for (uint t=0; t<batch; ++t) total[t]=0;
@@ -253,10 +282,12 @@ void main() {
         return;
     }
     if (op==12 || op==112) q4k(row,lane,sum);
+    else if (op==413) q5_float(row,lane,sum);
     else if (op==13 && gl_WorkGroupSize.x==64) q5_float(row,lane,sum);
-    else if (op==13 || op==113) packed_k(row,lane,sum);
-    else if (op==23) iq4(row,lane,sum);
-    else if (op == 8 || op == 108 || op == 208) {
+    else if (op==13 || op==113 || op==312 || op==313) packed_k(row,lane,sum);
+    else if (op==14) q6_float(row,lane,sum);
+    else if (op==23 || op==323) iq4(row,lane,sum);
+    else if (op == 8 || op == 108 || op == 208 || op == 408) {
         // Four 256-column Q8 rows share each pair of activation loads.
         const uint rows = op==108 ? 4 : op==208 ? 2 : 1;
         if (op==108) row *= rows;
@@ -268,7 +299,9 @@ void main() {
                 uint base = p.y + 34*((index*columns+k)/32);
                 // The first lane's window includes the shared Q8_0 scale.
                 uint at = base/4 + (k%32)/4;
-                uvec3 words = uvec3(w[at],w[at+1],w[at+2]);
+                // Nano Q8_0 head is separate because the dense weights plus head exceed 4 GiB.
+                uvec3 words = op==408 ? uvec3(pool[4].words[at],pool[4].words[at+1],pool[4].words[at+2])
+                                     : uvec3(w[at],w[at+1],w[at+2]);
                 uint scales = subgroupQuadBroadcast(words.x,0);
                 float scale = unpackHalf2x16(scales)[(base/2)&1];
                 uvec2 packed = (base&2)==0 ? (words.xy>>16) | (words.yz<<16) : words.yz;

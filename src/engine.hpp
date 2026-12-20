@@ -8,12 +8,16 @@
 
 namespace rdna {
 
+enum class DraftMode { ngram, mtp, hybrid };
+
 struct EngineConfig {
     std::filesystem::path model_dir;
     uint32_t max_context = 32768, prefill_chunk = 512, vram_reserve_mb = 2048;
     bool validation = false;
     bool stable_prefill = true;
     uint32_t spec_max_k = 8;
+    std::filesystem::path mtp_dir{};
+    bool mtp_ngram = false;
 };
 
 struct EngineStats {
@@ -24,6 +28,10 @@ struct EngineStats {
     uint32_t cache_slots = 0;
     uint64_t lru_hits = 0, lru_misses = 0;
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+    double mtp_ms = 0;
+    uint64_t l2_hits = 0, l3_reads = 0, expert_read_bytes = 0, expert_dma_bytes = 0;
+    uint64_t predicted[2]{}, useful[2]{};
+    double nvme_wait_ms = 0;
 };
 
 struct StateSnapshot {
@@ -50,6 +58,8 @@ public:
                                            const CheckCancel &check = {}) = 0;
     virtual std::span<const float> decode(std::span<const uint32_t> full_tokens) = 0;
     virtual bool supports_spec_verify() const { return false; }
+    virtual DraftMode draft_mode() const { return DraftMode::ngram; }
+    virtual std::span<const uint32_t> draft_mtp(uint32_t, uint32_t) { return {}; }
     // Verify one pending token and its draft. Commit the pending token plus the accepted prefix.
     virtual std::span<const float> verify_draft(std::span<const uint32_t>, uint32_t) { return {}; }
     virtual void commit_verified(uint32_t) {}

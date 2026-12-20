@@ -265,6 +265,11 @@ std::optional<ToolCall> parse_call(std::string_view body, std::span<const ToolSp
 
 std::string ChatRequest::effort() const {
     auto result = reasoning_effort.value_or(enable_thinking.value_or(true) ? "high" : "off");
+    if (format == "nemochonk") {
+        if (enable_thinking == false || (result != "low" && result != "high" && result != "max"))
+            throw std::invalid_argument("NemoChonk requires low, high or max reasoning effort");
+        return result;
+    }
     if (result != "off" && result != "low" && result != "high" && result != "xhigh")
         throw std::invalid_argument("Invalid reasoning effort");
     if (enable_thinking && *enable_thinking != (result != "off"))
@@ -272,8 +277,25 @@ std::string ChatRequest::effort() const {
     return result;
 }
 
+static void nano_assistant(Prompt &p, const ChatMessage &msg, bool strip) {
+    if (!msg.tool_calls.empty()) throw std::invalid_argument("NemoChonk text chat does not support tool calls");
+    if (!msg.reasoning_content.empty()) {
+        p.control("[THINK]");
+        p.text(msg.reasoning_content);
+        p.control("[/THINK]");
+    }
+    std::string_view s = msg.content;
+    if (strip) while (s.ends_with(' ')) s.remove_suffix(1);
+    p.text(s);
+}
+
 std::vector<uint32_t> tokenize_reply(const Tokenizer &tokenizer, const ChatMessage &message, const ChatRequest &options) {
     Prompt p(tokenizer);
+    if (options.format == "nemochonk") {
+        nano_assistant(p, message, message.reasoning_content.empty());
+        p.control("</s>");
+        return p.finish();
+    }
     p.reply(message, options.effort() != "off", true, options.format == "qwen35");
     p.end();
     return p.finish();
@@ -283,6 +305,44 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
                                     std::span<const ToolSpec> tools, const ChatRequest &options, size_t *system_tokens) {
     Prompt p(tokenizer);
     auto effort = options.effort();
+    if (options.format == "nemochonk") {
+        if (!tools.empty()) throw std::invalid_argument("NemoChonk text chat does not support tools");
+        p.control("<s>");
+        bool settings = false;
+        if (system_tokens) *system_tokens = 0;
+        for (size_t i = 0; i < messages.size();) {
+            const auto &role = messages[i].role;
+            if (role == "system" || role == "developer") {
+                p.control("[SYSTEM_PROMPT]");
+                p.text(messages[i++].content);
+                p.control("[/SYSTEM_PROMPT]");
+                if (system_tokens) *system_tokens = p.flush();
+                continue;
+            }
+            if (role != "user" && role != "assistant") throw std::invalid_argument("Invalid NemoChonk role");
+            if (role == "user" && !settings) {
+                p.control("[MODEL_SETTINGS]");
+                p.text("{\"reasoning_effort\": \"" + effort + "\"}");
+                p.control("[/MODEL_SETTINGS]");
+                settings = true;
+            }
+            size_t end = i + 1;
+            while (end < messages.size() && messages[end].role == role) ++end;
+            bool strip = std::none_of(messages.begin()+i, messages.begin()+end,
+                                      [](const auto &msg) { return !msg.reasoning_content.empty(); });
+            if (role == "user") p.control("[INST]");
+            bool has_text = false;
+            for (; i < end; ++i) {
+                const auto &msg = messages[i];
+                if (has_text && !msg.content.empty() && msg.reasoning_content.empty()) p.text("\n\n");
+                if (role == "user") p.text(msg.content);
+                else nano_assistant(p, msg, strip && i+1 == end);
+                has_text |= !msg.content.empty();
+            }
+            p.control(role == "user" ? "[/INST]" : "</s>");
+        }
+        return p.finish();
+    }
     const bool qwen35 = options.format == "qwen35";
     size_t first = 0;
     if (!qwen35) {
@@ -380,8 +440,9 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
     return p.finish();
 }
 
-StreamParser::StreamParser(bool inside_think, std::span<const ToolSpec> tools)
-    : state_(inside_think ? State::reasoning : State::content), tools_(tools.begin(), tools.end()) {}
+StreamParser::StreamParser(bool inside_think, std::span<const ToolSpec> tools, bool nano)
+    : state_(inside_think && !nano ? State::reasoning : State::content), nano_(nano),
+      tools_(tools.begin(), tools.end()) {}
 
 bool StreamParser::tool_complete(char c) {
     body_ += c;
@@ -413,6 +474,8 @@ bool StreamParser::tool_complete(char c) {
 
 StreamDelta StreamParser::feed(std::string_view chunk) {
     StreamDelta delta;
+    const std::string_view opening = nano_ ? "[THINK]" : think_open;
+    const std::string_view closing = nano_ ? "[/THINK]" : think_close;
     for (char c : chunk) {
         if (state_ == State::tool) {
             if (!tool_complete(c)) continue;
@@ -435,17 +498,17 @@ StreamDelta StreamParser::feed(std::string_view chunk) {
         pending_ += c;
         // Hold only a potential delimiter. A mismatch may itself start another tag.
         while (!pending_.empty()) {
-            if (pending_ == think_open)
+            if (pending_ == opening)
                 state_ = State::reasoning;
-            else if (state_ == State::reasoning && pending_ == think_close)
+            else if (state_ == State::reasoning && pending_ == closing)
                 state_ = State::content;
-            else if (state_ == State::content && pending_ == tool_open) {
+            else if (!nano_ && state_ == State::content && pending_ == tool_open) {
                 state_ = State::tool;
                 mode_ = Body::start;
             } else {
                 bool thinking = state_ == State::reasoning;
-                if (think_open.starts_with(pending_) ||
-                    (thinking ? think_close : tool_open).starts_with(pending_))
+                if (opening.starts_with(pending_) ||
+                    (thinking ? closing.starts_with(pending_) : !nano_ && tool_open.starts_with(pending_)))
                     break;
                 (thinking ? delta.reasoning_delta : delta.content_delta) += pending_.front();
                 pending_.erase(0, 1);

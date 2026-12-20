@@ -2,6 +2,7 @@
 
 #include "json.hpp"
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -33,6 +34,33 @@ struct ModelManifest {
     }
 
     void validate_dimensions() const {
+        if (arch == "nemochonk") {
+            if (decode_layers() != 40 || dimension("block_count") != 40 || vocab_size != 262144 ||
+                dimension("embedding_length") != 3072 || dimension("expert_count") != 512 ||
+                dimension("expert_used_count") != 10 || dimension("expert_shared_count") != 1 ||
+                dimension("expert_gating_func") != 2 || dimension("moe_latent_size") != 768 ||
+                dimension("hyper_connection.count") != 3 || dimension("attention.head_count") != 16 ||
+                dimension("attention.key_length") != 256 || dimension("attention.value_length") != 256 ||
+                dimension("attention.indexer.head_count") != 4 || dimension("attention.indexer.key_length") != 128 ||
+                dimension("attention.indexer.top_k") != 2048 || dimension("ssm.group_count") != 24 ||
+                dimension("ssm.time_step_rank") != 24 || dimension("ssm.inner_size") != 1536 ||
+                dimension("ssm.state_size") != 128 || dimension("ssm.conv_kernel") != 4 ||
+                arch_params.at("router_bias_space") != "score" || arch_params.at("expert_weights_norm") != true ||
+                float(arch_params.at("expert_weights_scale").get<double>()) != 3.16f ||
+                float(arch_params.at("attention.layer_norm_epsilon").get<double>()) != 1e-6f ||
+                float(arch_params.at("attention.layer_norm_rms_epsilon").get<double>()) != 1e-5f)
+                throw std::invalid_argument("Unsupported NemoChonk Nano geometry");
+            auto check = [&](std::string_view key, auto expected) {
+                const auto &a = arch_params.at(key).get<json::Value::Array>();
+                if (a.size() != 40) throw std::invalid_argument("Invalid Nano block count");
+                for (uint32_t i = 0; i < 40; ++i)
+                    if (a[i] != expected(i)) throw std::invalid_argument("Invalid Nano block type");
+            };
+            check("attention.head_count_kv", [](uint32_t i) { return int(nano_attention(i)); });
+            check("feed_forward_length", [](uint32_t i) { return i < 2 || i >= 38 ? 12288 : 0; });
+            check("expert_feed_forward_length", [](uint32_t i) { return nano_moe(i) ? 4096 : 0; });
+            return;
+        }
         const auto interval = dimension("full_attention_interval");
         if (!interval || decode_layers() % interval)
             throw std::invalid_argument("full_attention_interval must divide the decode layer count");
@@ -59,6 +87,16 @@ struct ModelManifest {
         const auto rank = bounded("ssm.time_step_rank", 16, 64);
         if (dimension("ssm.inner_size") != rank * 128)
             throw std::invalid_argument("ssm.inner_size must equal 128 times ssm.time_step_rank");
+    }
+
+    static constexpr bool nano_attention(uint32_t i) {
+        constexpr std::array<unsigned, 8> indices{3, 7, 12, 17, 22, 27, 32, 36};
+        for (auto block : indices) if (block == i) return true;
+        return false;
+    }
+
+    static constexpr bool nano_moe(uint32_t i) {
+        return i >= 3 && i <= 37 && !nano_attention(i + 1);
     }
 
     static ModelManifest load(const std::filesystem::path &directory) {

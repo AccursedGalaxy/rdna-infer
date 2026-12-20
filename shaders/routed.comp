@@ -12,7 +12,13 @@
 #include "slice.glsl"
 #define ROUTED
 #include "q8k.glsl"
+#ifdef NANO
+layout(local_size_x=64) in;
+#elif defined(VERIFY)
+layout(local_size_x=32,local_size_x_id=2) in;
+#else
 layout(local_size_x=32) in;
+#endif
 
 uint parity(uint s) {
     s &= 127;
@@ -38,6 +44,8 @@ float scale16(uint offset) {
     return unpackHalf2x16(pool[bank].words[offset/4])[(offset/2)&1];
 }
 
+#include "iq1.glsl"
+
 // Grid magnitudes are strictly positive. Negation cannot carry across bytes.
 uint signed_grid(uint mag, uint signs) {
     uint flip = ((signs&15)*0x00204081u) & 0x01010101u;
@@ -54,6 +62,7 @@ ivec4 unpack16(uint q, uint group, out uint level, out uint negative) {
     uint g = group/2, side = group%2;
     uint codes, signs = 0;
     negative = 0;
+    if (op == 19u) return iq1_s(q, group, level);
     if (op == 14) { // Q6_K
         uint side = group >> 3u;
         uint sub = group & 7u;
@@ -146,6 +155,76 @@ ivec4 unpack16(uint q, uint group, out uint level, out uint negative) {
     return result;
 }
 
+#if defined(NANO) || defined(VERIFY)
+#define NANO_MX_TILE
+#include "moe_tile.glsl"
+#endif
+
+#ifdef NANO
+// One row per Wave64. IQ2 uses the unquantized shortcut or squared ReLU.
+float nano_iq2(uint base, uint src, uint lane) {
+    precise float acc = 0;
+    for (uint b=lane/16; b<p.a/256; b+=4) {
+        uint q = base+b*p.c;
+        uint level, neg;
+        ivec4 words = unpack16(q,lane%16,level,neg);
+        float scale = scale16(q)*float(2*level+1)*0.125;
+        precise float pair = 0;
+        for (uint halfBlock=0; halfBlock<2; ++halfBlock) {
+            uint x = src+256*b+16*(lane%16)+8*halfBlock;
+            precise float dot8 = 0;
+            for (int j=7; j>=0; --j) {
+                int m = bitfieldExtract(words[2*halfBlock+j/4],8*(j%4),8);
+                dot8 = fma(float(m),v[x+j],dot8);
+            }
+            if (op==17) pair += dot8;
+            else acc = fma(scale,dot8,acc);
+        }
+        if (op==17) acc = fma(scale,pair,acc);
+    }
+    return subgroupAdd(acc);
+}
+
+// The fused reference down projection consumes eight FP32 activations per lane.
+float nano_down(uint base, uint src, uint lane) {
+    float acc = 0;
+    for (uint b=lane/32; b<16; b+=2) {
+        uint q = base+b*p.c;
+        uint level, neg;
+        ivec4 words = unpack16(q,(lane%32)/2,level,neg);
+        float scale = float(2*level+1)*0.125;
+        uint x = src+256*b+8*(lane%32);
+        float part = 0;
+        for (int j=7; j>=0; --j) {
+            int m = bitfieldExtract(words[2*(lane%2)+j/4],8*(j%4),8);
+            part = fma(float(m)*scale,v[x+j],part);
+        }
+        acc = fma(scale16(q),part,acc);
+    }
+    return subgroupAdd(acc);
+}
+
+void main() {
+    if (op==39) {
+        mx_tile();
+        return;
+    }
+    uint job = p.d+3*gl_WorkGroupID.y;
+    uint slot = floatBitsToUint(v[job]);
+    uint list = floatBitsToUint(v[job+1]);
+    uint count = floatBitsToUint(v[job+2]);
+    bank = slot%8;
+    uint row = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    uint base = (slot/8)*4096+p.y+row*(p.a/256)*p.c;
+    for (uint j=0; j<count; ++j) {
+        uint route = floatBitsToUint(v[list+j]);
+        uint off = (route/10)*(256u<<10);
+        uint src = p.x+off+(mode==0 ? 0 : (route%10)*4096);
+        float result = mode==1 ? nano_down(base,src,lane) : nano_iq2(base,src,lane);
+        if (lane==0) v[p.dst+off+(route%10)*p.b+row] = result;
+    }
+}
+#else
 #ifdef PREFILL
 uint unpack_weight(uint q, uint i, out uint level, out bool negative) {
     uint neg = 0;
@@ -357,6 +436,10 @@ void main() {
     uint row = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
     uint off = tokenIndex*tokenStride;
 #ifdef VERIFY
+    if (op==39) {
+        mx_tile();
+        return;
+    }
     // Quantization and SwiGLU still run once per token.
     off = gl_WorkGroupID.z * (256u << 10);
 #endif
@@ -423,9 +506,10 @@ void main() {
                 continue;
             }
             uint route = floatBitsToUint(v[list+first+t]);
-            uint src = (route/8)*stride;
-            outputs[t] = p.dst+src+(route%8)*rows+row;
-            sources[t] = p.x+src+((mode&1)==0 ? 0 : (route%8)*(mode==1 ? blocks*65u : (p.a!=0 ? p.a : 512u)));
+            uint topK = p.g == 10u ? 10u : 8u;
+            uint src = (route/topK)*stride;
+            outputs[t] = p.dst+src+(route%topK)*rows+row;
+            sources[t] = p.x+src+((mode&1)==0 ? 0 : (route%topK)*(mode==1 ? blocks*65u : (p.a!=0 ? p.a : 512u)));
         }
         run_row(base,blocks,lane);
     }
@@ -519,3 +603,4 @@ void run_row(uint base, uint blocks, uint lane) {
 #endif
     }
 }
+#endif

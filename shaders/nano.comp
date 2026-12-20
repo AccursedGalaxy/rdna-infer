@@ -1,0 +1,211 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "slice.glsl"
+
+layout(local_size_x=128,local_size_x_id=2) in;
+layout(binding=4,std430) writeonly buffer RouteIds { uint ids[]; };
+const uint stride = 256u << 10;
+const uint channels = 16896u;
+shared float partial[8];
+shared uint arg[4];
+
+float reduce(float x) {
+    float sum = subgroupAdd(x);
+    if (gl_SubgroupInvocationID == 0) partial[gl_SubgroupID] = sum;
+    barrier();
+    float total = 0;
+    if (gl_NumSubgroups<=4) {
+        for (uint j=0; j<gl_NumSubgroups; ++j) total += partial[j];
+    } else {
+        total = subgroupAdd(gl_SubgroupInvocationID<gl_NumSubgroups ? partial[gl_SubgroupInvocationID] : 0.0);
+    }
+    barrier();
+    return total;
+}
+
+float weight(uint base, uint i) { return uintBitsToFloat(w[base/4 + i]); }
+
+float read_streams(uint at, uint coeff) {
+    precise float x = v[at+6144]*weight(coeff,2);
+    x = fma(v[at+3072],weight(coeff,1),x);
+    return fma(v[at],weight(coeff,0),x);
+}
+
+float half_input(float x) { return unpackHalf2x16(half_rne(x)).x; }
+
+float softplus(float a) {
+    if (a>20.0) return a;
+    float x = exp(a);
+    if (x>1.0) return log(1.0+x);
+    if (x<2.5e-38) return x;
+    // log1p via the odd atanh series used by the reference for small inputs.
+    float y = x/(2.0+x), poly = 1.0/13.0;
+    [[unroll]] for (int k=11; k>0; k-=2) poly = fma(poly,y*y,1.0/float(k));
+    return 2.0*y*poly;
+}
+
+void route(uint src, uint dst, uint lane) {
+    float prob[4], score[4];
+    for (uint j=0; j<4; ++j) {
+        uint id = lane+128*j;
+        prob[j] = sigmoid(v[src+id]);
+        score[j] = prob[j]+weight(p.y,id);
+    }
+    float selected = 0, owned = 0;
+    for (uint r=0; r<10; ++r) {
+        float best = max(max(score[0],score[1]),max(score[2],score[3]));
+        float peak = subgroupMax(best);
+        uint id = 512u;
+        for (uint j=0; j<4; ++j)
+            if (score[j] == peak) id = min(id,lane+128*j);
+        id = subgroupMin(id);
+        if (gl_SubgroupInvocationID==0) {
+            partial[gl_SubgroupID] = peak;
+            arg[gl_SubgroupID] = id;
+        }
+        barrier();
+        peak = partial[0];
+        id = arg[0];
+        for (uint j=1; j<gl_NumSubgroups; ++j) {
+            if (partial[j]>peak || (partial[j]==peak && arg[j]<id)) {
+                peak = partial[j];
+                id = arg[j];
+            }
+        }
+        barrier();
+        // The fused router sums by expert lane before reducing the wave.
+        float prob_id = sigmoid(v[src+id]);
+        if (lane==id%64) owned += prob_id;
+        if (lane==r) {
+            selected = prob_id;
+            if (mode==1) v[dst+r] = uintBitsToFloat(id);
+            else ids[p.z+10*gl_WorkGroupID.z+r] = id;
+        }
+        if (lane==id%128) score[id/128] = -1.0/0.0;
+    }
+    float total = subgroupAdd(owned);
+    if (lane<10) v[dst+10+lane] = 3.16*(selected/max(total,6.103515625e-5));
+}
+
+void main() {
+    uint t = gl_WorkGroupID.z, off = stride*t;
+    uint src = p.x+off, dst = p.dst+off;
+    uint lane = gl_LocalInvocationID.x, i = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    if (op==0) {
+        // RADV starts the unrolled RMS fold at column 512, then 0, 1024, ...
+        float second = read_streams(src+lane+512,p.y);
+        precise float sum = second*second;
+        float first = read_streams(src+lane,p.y);
+        sum = fma(first,first,sum);
+        [[dont_unroll]] for (uint j=lane+1024; j<p.a; j+=gl_WorkGroupSize.x) {
+            float x = read_streams(src+j,p.y);
+            sum = fma(x,x,sum);
+        }
+        float scale = inversesqrt(fma(reduce(sum),1.0/float(p.a),1e-5));
+        [[dont_unroll]] for (uint j=lane; j<p.a; j+=gl_WorkGroupSize.x) {
+            precise float normalized = read_streams(src+j,p.y)*scale;
+            v[dst+j] = normalized*weight(p.z,j);
+        }
+    } else if (op==1) {
+        // The reference uses half inputs for the 3x3 mix and 1x3 write GEMMs.
+        vec3 old = vec3(half_input(v[dst+i]),half_input(v[dst+3072+i]),half_input(v[dst+6144+i]));
+        float update = half_input(v[src+i]);
+        for (uint j=0; j<3; ++j) {
+            uint a = p.y+12*j;
+            vec3 mixRow = vec3(half_input(weight(a,0)),half_input(weight(a,1)),half_input(weight(a,2)));
+            precise float mixed = dot(old,mixRow);
+            v[dst+3072*j+i] = mixed+half_input(weight(p.z,j))*update;
+        }
+    } else if (op==2) {
+        // 0 RMS, 1 LayerNorm, 2 L2, 3 gated head RMS, 4 shifted hidden RMS.
+        if (mode==4) src = t==0 ? p.z : src-stride;
+        uint first = row*p.a;
+        float mean = 0;
+        if (mode==1) {
+            for (uint j=lane; j<p.a; j+=gl_WorkGroupSize.x) mean += v[src+first+j];
+            mean = reduce(mean)/float(p.a);
+        }
+        float sum = 0;
+        if (mode==0 || mode==4) {
+            float second = lane+512<p.a ? v[src+lane+512] : 0.0;
+            float x = v[src+lane];
+            sum = fma(x,x,second*second);
+            for (uint j=lane+1024; j<p.a; j+=512) sum = fma(v[src+j],v[src+j],sum);
+        }
+        for (uint j=lane; mode!=0 && mode!=4 && j<p.a; j+=gl_WorkGroupSize.x) {
+            float x = v[src+first+j]-mean;
+            if (mode==3) x *= silu(v[p.z+off+first+j]);
+            sum = fma(x,x,sum);
+        }
+        sum = reduce(sum);
+        float scale = mode==2 ? inversesqrt(sum/128.0+1e-6/128.0) :
+            inversesqrt(fma(sum,1.0/float(p.a),mode==1 ? 1e-6 : 1e-5));
+        for (uint j=lane; j<p.a; j+=gl_WorkGroupSize.x) {
+            float x = v[src+first+j]-mean;
+            if (mode==3) x *= silu(v[p.z+off+first+j]);
+            if (mode==2) x *= scale*inversesqrt(128.0);
+            else {
+                float normalized = x*scale;
+                x = normalized*weight(p.y,first+j);
+            }
+            if (mode==1) x += weight(p.z,j);
+            v[dst+first+j] = x;
+        }
+    } else if (op==3) {
+        route(src,dst,lane);
+    } else if (op==4) {
+        float x = max(0.0,16.0*(1.0-2.0/(exp(v[src+i]*0.125)+1.0)));
+        v[dst+i] = x*x;
+    } else if (op==5) {
+        precise float sum = 0;
+        for (uint r=0; r<10; ++r) sum += v[src+768*r+i]*v[p.y+off+10+r];
+        v[dst+i] = sum;
+    } else if (op==6) {
+        // Save raw convolution history once per token, outside the three delta steps.
+        uint at = p.z+i;
+        vec3 hist = vec3(v[at],v[at+channels],v[at+2*channels]);
+        vec4 kernel = vec4(weight(p.y,4*i),weight(p.y,4*i+1),weight(p.y,4*i+2),weight(p.y,4*i+3));
+        for (uint j=0; j<p.h; ++j) {
+            float next = v[src+j*stride+i];
+            precise float sum = next*kernel.w;
+            sum = fma(hist.z,kernel.z,sum);
+            sum = fma(hist.y,kernel.y,sum);
+            v[dst+j*stride+i] = silu(fma(hist.x,kernel.x,sum));
+            hist = vec3(hist.yz,next);
+            if (p.a!=0 || j+1==p.h) {
+                uint target = p.b+i+j*p.a;
+                v[target] = hist.x;
+                v[target+channels] = hist.y;
+                v[target+2*channels] = hist.z;
+            }
+        }
+    } else if (op==7 && i<24) {
+        float a = v[src+i]+weight(p.y,i);
+        v[dst+i] = exp(weight(p.z,i)*softplus(a));
+        for (uint j=0; j<3; ++j) v[dst+24+j*24+i] = sigmoid(v[p.a+off+j*24+i]);
+    } else if (op==8) {
+        v[dst+i] = v[src+i]+v[p.y+off+i];
+    } else if (op==9) {
+        v[dst+i] = v[src+i];
+        v[dst+3072+i] = v[src+i];
+        v[dst+6144+i] = v[src+i];
+    } else if (op==10) {
+        v[dst+i] = v[src+i];
+    } else if (op==11) {
+        // Reduce each vocabulary tile to one (score, ID) pair for the host.
+        float score = -1.0/0.0;
+        uint id = 0;
+        for (uint j=i; j<p.a; j+=gl_NumWorkGroups.x*64) {
+            float x = v[src+j];
+            if (isnan(x) || isinf(x)) x = 1.0/0.0;
+            if (x>score) { score=x; id=j; }
+        }
+        float peak = subgroupMax(score);
+        uint best = subgroupMin(score==peak ? id : 0xffffffffu);
+        if (lane==0) {
+            ids[2*row] = floatBitsToUint(peak);
+            ids[2*row+1] = best;
+        }
+    }
+}

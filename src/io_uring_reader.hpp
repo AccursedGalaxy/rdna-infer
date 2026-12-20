@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <liburing.h>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -35,10 +36,14 @@ public:
 
     ~IoUringBankReader() { close_all(); }
 
-    void open_banks(const std::filesystem::path &root, uint32_t layers, uint32_t queue_depth = 64) {
+    void open_banks(const std::filesystem::path &root, uint32_t layers, uint32_t queue_depth = 64,
+                    std::span<const uint32_t> strides = {}) {
+        if (!strides.empty() && strides.size() != layers)
+            throw std::invalid_argument("Invalid bank stride table");
         close_all();
         fds_.resize(layers, -1);
         for (uint32_t l = 0; l < layers; ++l) {
+            if (!strides.empty() && !strides[l]) continue;
             auto path = root / ("bank" + std::to_string(l) + ".slab");
             int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
             if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
@@ -82,7 +87,6 @@ public:
                 std::lock_guard<std::mutex> lk(pool_mu_);
                 pool_queue_.insert(pool_queue_.end(), reqs.begin(), reqs.end());
                 pool_inflight_ += uint32_t(reqs.size());
-                pool_failed_ = false;
             }
             pool_cv_.notify_all();
             return uint32_t(reqs.size());

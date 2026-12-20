@@ -90,7 +90,7 @@ public:
         cooldown_ = acceptance_ < 0.30f ? 4 : 0;
     }
 
-    Tokens propose(Tokens ids, uint32_t remaining, uint32_t max_context) {
+    Tokens propose(Tokens ids, uint32_t remaining, uint32_t max_context, uint32_t min_match = shortest) {
         if (!max_k_ || !remaining || ids.size() + 1 >= max_context) return {};
         if (cooldown_) {
             --cooldown_;
@@ -103,7 +103,7 @@ public:
         const uint32_t top = std::min(length, longest);
         for (uint32_t n = 1; n <= top; ++n)
             hashes[n] = extend(hashes[n - 1], ids[length - n]);
-        for (uint32_t n = top; n >= min_n(); --n) {
+        for (uint32_t n = top; n >= std::max(min_n(), min_match); --n) {
             if (auto end = slot(ids, length, n, hashes[n])) {
                 const uint32_t budget = n == longest ? k() : std::min(k(), n);
                 return ids.subspan(end, std::min({budget, remaining, max_context - 1 - length, length - end}));

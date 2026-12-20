@@ -1,0 +1,41 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "slice.glsl"
+layout(local_size_x=64) in;
+
+float reduce8(float x) {
+    x += subgroupShuffleXor(x,1);
+    x += subgroupShuffleXor(x,2);
+    return x + subgroupShuffleXor(x,4);
+}
+
+// Each Wave64 updates eight 128-element columns. The padded columns stay zero.
+void main() {
+    uint lane = gl_SubgroupInvocationID%8;
+    uint row = gl_WorkGroupID.x*8+gl_SubgroupInvocationID/8, h = row/64;
+    uint at = p.z + 128*row + lane;
+    float state[16];
+    [[unroll]] for (uint r=0; r<16; ++r) state[r] = v[at+8*r];
+    for (uint t=0; t<p.h; ++t) {
+        uint off = t*(256u<<10);
+        uint src = p.x + off;
+        uint coeff = p.y + off;
+        for (uint j=0; j<3; ++j) {
+            uint key = src+3072+3072*j+128*h+lane;
+            float decay = j==0 ? v[coeff+h] : 1.0;
+            float dotK = 0;
+            [[unroll]] for (uint r=0; r<16; ++r) dotK += decay*state[r]*v[key+8*r];
+            float val = v[src+12288+1536*j+row];
+            float delta = (val-reduce8(dotK))*v[coeff+24+24*j+h];
+            [[unroll]] for (uint r=0; r<16; ++r) state[r] = decay*state[r]+v[key+8*r]*delta;
+        }
+        float dotQ = 0;
+        [[unroll]] for (uint r=0; r<16; ++r) dotQ += state[r]*v[src+128*h+lane+8*r];
+        float y = reduce8(dotQ)*inversesqrt(128.0);
+        if (lane==0) v[p.dst+off+row] = y;
+        if (p.a!=0 || t+1==p.h) {
+            uint target = p.b + 128*row + lane + t*p.a;
+            [[unroll]] for (uint r=0; r<16; ++r) v[target+8*r] = state[r];
+        }
+    }
+}

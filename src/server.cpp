@@ -299,7 +299,6 @@ ChatRequest thinking(const Value &v, const ServerConfig &config, std::string &al
         if (opts.enable_thinking == false) opts.reasoning_effort = "off";
         if (opts.enable_thinking == true && opts.reasoning_effort == "off") opts.reasoning_effort = "high";
     }
-    opts.effort();
     return opts;
 }
 
@@ -321,6 +320,7 @@ Completion parse_completion(std::string_view body, const ServerConfig &config, c
         Completion r;
         r.chat = thinking(v, config, r.alias);
         if (!chat_format.empty()) r.chat.format = std::string(chat_format);
+        r.chat.effort();
         if (auto p = field(v, "stream")) r.stream = p->get<bool>();
         if (auto opts = field(v, "stream_options")) {
             if (!opts->is<Object>()) throw BadRequest{"Invalid stream_options"};
@@ -502,7 +502,7 @@ class Output {
 
 public:
     Output(const Tokenizer &t, const Completion &r, Response &response)
-        : decoder_(t), parser_(r.chat.effort() != "off", r.tools), response_(response),
+        : decoder_(t), parser_(r.chat.effort() != "off", r.tools, r.chat.format == "nemochonk"), response_(response),
           stops_(r.sampling.stop_strings) {}
 
     bool push(uint32_t token) { return feed(decoder_.push(token)); }
@@ -563,7 +563,9 @@ void error_response(const Connection &conn, const char *status, const std::strin
 
 Server::Server(Engine &engine, const Tokenizer &tokenizer, PrefixCache &cache, ServerConfig config)
     : engine_(engine), tokenizer_(tokenizer), cache_(cache), config_(std::move(config)) {
-    ChatRequest{config_.default_reasoning_effort}.effort();
+    ChatRequest defaults{config_.default_reasoning_effort};
+    defaults.format = engine_.manifest().chat_format;
+    defaults.effort();
     if (!is_loopback(config_.host) && config_.api_key.empty())
         throw std::invalid_argument("Non-loopback --host requires --api-key");
     if (config_.cors_origin.empty() && is_loopback(config_.host)) config_.cors_origin = "*";
@@ -714,7 +716,8 @@ void Server::handle(int fd) {
             cached = prompt - count;
             bool matched = false;
             bool thinking = r.chat.effort() != "off";
-            auto close_think = thinking && config_.think_loop_breaker ? tokenizer_.encode("</think>", true) : Tokens{};
+            auto end_marker = r.chat.format == "nemochonk" ? "[/THINK]" : "</think>";
+            auto close_think = thinking && config_.think_loop_breaker ? tokenizer_.encode(end_marker, true) : Tokens{};
             const std::optional<uint32_t> close_think_id =
                 close_think.size() == 1 ? std::optional<uint32_t>(close_think.front()) : std::nullopt;
             ThinkLoopDetector loop_detector(config_.think_loop_window, config_.think_loop_gram,
@@ -783,10 +786,17 @@ void Server::handle(int fd) {
                   << " finish_reason=" << reason
                   << (loop_broken ? " think_loop_break=1" : "");
         if (config_.stats) std::cerr << " decode_ms=" << ms;
+        if (config_.stats && after.l3_reads)
+            std::cerr << " l1_hits=" << after.lru_hits - before.lru_hits
+                      << " l2_hits=" << after.l2_hits - before.l2_hits
+                      << " l3_misses=" << after.l3_reads - before.l3_reads
+                      << " expert_read_bytes=" << after.expert_read_bytes - before.expert_read_bytes
+                      << " pf_nvme_wait_ms=" << after.nvme_wait_ms - before.nvme_wait_ms;
         if (config_.stats && after.spec_drafted > before.spec_drafted)
             std::cerr << " spec_steps=" << after.spec_steps - before.spec_steps
                       << " spec_drafted=" << after.spec_drafted - before.spec_drafted
-                      << " spec_accepted=" << after.spec_accepted - before.spec_accepted;
+                      << " spec_accepted=" << after.spec_accepted - before.spec_accepted
+                      << " mtp_ms=" << after.mtp_ms - before.mtp_ms;
         std::cerr << '\n';
     } catch (const BadRequest &e) {
         error_response(conn, e.status, e.message);

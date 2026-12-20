@@ -1,4 +1,4 @@
-"""Pack a GGUF for rdna-infer. Use --full for qwen35moe or --full-lookup LOOKUP for qwen4exp."""
+"""Pack a GGUF for rdna-infer. Use --full for qwen35moe or NemoChonk Nano, --full-lookup LOOKUP for qwen4exp."""
 import argparse
 import hashlib
 import json
@@ -11,6 +11,25 @@ EXPERTS = 256
 BLOCKS = 4096  # 2048 * 512 / 256
 
 
+def nano_banks(params):
+    widths = params["expert_feed_forward_length"]
+    if (params["block_count"] != 40 or len(widths) != 40 or
+            params.get("nextn_predict_layers", 0) or params["embedding_length"] != 3072 or
+            params["expert_count"] != 512 or params["expert_used_count"] != 10 or
+            params["moe_latent_size"] != 768 or params["router_bias_space"] != "score" or
+            widths.count(4096) != 28 or any(w not in (0, 4096) for w in widths)):
+        raise ValueError("Unsupported NemoChonk Nano text geometry")
+    return [i for i, width in enumerate(widths) if width]
+
+
+def tensor_shape(t):
+    # Some converters serialize all four GGML dimensions.
+    dims = list(t.shape)
+    while len(dims) > 1 and dims[-1] == 1:
+        dims.pop()
+    return tuple(dims)
+
+
 def export_metadata(reader, source, directory, verify_only=False):
     def field(key, default=None):
         return reader.fields[key].contents() if key in reader.fields else default
@@ -21,7 +40,7 @@ def export_metadata(reader, source, directory, verify_only=False):
     for key in reader.fields:
         if key.startswith(prefix):
             value = field(key)
-            if isinstance(value, (int, float)) or (
+            if key == "nemochonk.router_bias_space" or isinstance(value, (int, float)) or (
                     isinstance(value, list) and all(isinstance(x, (int, float)) for x in value)):
                 params[key[len(prefix):]] = value
 
@@ -52,7 +71,12 @@ def export_metadata(reader, source, directory, verify_only=False):
         "tool_format": "qwen4_xml" if (qwen4 or qwen35) else "",
         "arch_params": params,
     }
-    if (directory / "mtp.tsv").is_file():
+    if arch == "nemochonk":
+        nano_banks(params)
+        if pre != "tekken-num3" or (bos, eos, pad) != (1, 2, 11) or len(tokens) != 262144:
+            raise ValueError("Unexpected NemoChonk tokenizer")
+        manifest.update(chat_format="nemochonk", tool_format="", stop_token_ids=[eos])
+    elif (directory / "mtp.tsv").is_file():
         manifest["mtp_index"] = "mtp.tsv"
 
     # Stage both files on the same filesystem before replacing existing metadata.
@@ -176,14 +200,21 @@ def reference(path, planes):
 def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, reuse_lookup=None):
     import gguf
     import numpy as np
-    from gguf.quants import IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS
+    from gguf.quants import IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS
 
     tensors = {t.name: t for t in reader.tensors}
     arch = reader.fields["general.architecture"].contents()
     has_ple = (arch == "qwen4exp")
     prefix_arch = arch + "."
     embd = int(reader.fields[prefix_arch + "embedding_length"].contents())
-    ffn_exp = int(reader.fields[prefix_arch + "expert_feed_forward_length"].contents()) if (prefix_arch + "expert_feed_forward_length") in reader.fields else 512
+    nano = arch == "nemochonk"
+    if nano:
+        params = {k[len(prefix_arch):]: v.contents() for k, v in reader.fields.items() if k.startswith(prefix_arch)}
+        if not mtp:
+            banks = nano_banks(params)
+        ffn_exp = 4096
+    else:
+        ffn_exp = int(reader.fields[prefix_arch + "expert_feed_forward_length"].contents()) if (prefix_arch + "expert_feed_forward_length") in reader.fields else 512
     n_exp = int(reader.fields[prefix_arch + "expert_count"].contents()) if (prefix_arch + "expert_count") in reader.fields else EXPERTS
     vocab = len(reader.fields["tokenizer.ggml.tokens"].contents())
     block_count = int(reader.fields[prefix_arch + "block_count"].contents())
@@ -196,7 +227,7 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
             if table is None:
                 raise ValueError("Lookup GGUF is missing per_layer_token_embd.weight")
         output = tensors["output.weight"]
-        if tuple(output.shape) != (embd, vocab) or output.tensor_type.name not in ("Q6_K", "Q5_K", "Q4_K", "Q8_0", "IQ4_XS"):
+        if tensor_shape(output) != (embd, vocab) or output.tensor_type.name not in ("Q6_K", "Q5_K", "Q4_K", "Q8_0", "IQ4_XS"):
             raise ValueError(f"Unexpected projection: {output.shape} {output.tensor_type.name}")
         if table is not None and (table.shape[0] != 128 or table.tensor_type.name != "Q8_0"):
             raise ValueError("Unexpected lookup")
@@ -250,6 +281,47 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
             return t.name, arr.view('u1').reshape(count, -1)
         return t.name, t.data.view('u1').reshape(count, -1)
 
+    if nano and mtp:
+        if (block_count, nextn, embd, vocab, n_exp, params["expert_used_count"],
+                params["moe_latent_size"], params["attention.head_count_kv"][-1]) != (41, 1, 3072, 262144, 512, 10, 768, 1):
+            raise ValueError("Unexpected Nano MTP geometry")
+        expected = {"token_embd.weight": ("Q8_0", (3072, vocab)), "output.weight": ("Q8_0", (3072, vocab))}
+        for key, shape in {
+            "attn_k": (3072, 256), "attn_v": (3072, 256), "attn_q": (3072, 4096),
+            "attn_output": (4096, 3072), "ffn_latent_down": (3072, 768), "ffn_latent_up": (768, 3072),
+            "ffn_up_shexp": (3072, 4096), "ffn_down_shexp": (4096, 3072),
+            "indexer.attn_k": (3072, 128), "indexer.attn_q_b": (3072, 512), "nextn.eh_proj": (6144, 3072)
+        }.items():
+            expected[f"blk.40.{key}.weight"] = ("Q8_0", shape)
+        for key in ("attn_norm", "ffn_norm", "ffn_pre_exp_norm", "nextn.enorm", "nextn.hnorm", "nextn.shared_head_norm"):
+            expected[f"blk.40.{key}.weight"] = ("F32", (3072,))
+        for name, length in (("q", 3072), ("k", 128)):
+            for kind in ("weight", "bias"):
+                expected[f"blk.40.indexer.{name}_norm.{kind}"] = ("F32", (length,))
+        for key, shape in {"ffn_gate_inp.weight": (3072, 512), "exp_probs_b.bias": (512,),
+                           "ffn_routed_norm.weight": (768,), "indexer.proj.weight": (3072, 4)}.items():
+            expected["blk.40." + key] = ("F32", shape)
+        for side, shape in (("up", (768, 4096, 512)), ("down", (4096, 768, 512))):
+            expected[f"blk.40.ffn_{side}_exps.weight"] = ("MXFP4", shape)
+        if len(reader.tensors) != len(expected) or any(
+                (t.tensor_type.name, tensor_shape(t)) != expected.get(t.name) for t in reader.tensors
+        ) or tensors.keys() != expected.keys():
+            raise ValueError("Unexpected Nano MTP tensors")
+        slab("mtp_embedding", [part(tensors["token_embd.weight"])])
+        for side in ("up", "down"):
+            slab("mtp_" + side, [part(tensors[f"blk.40.ffn_{side}_exps.weight"], 512)])
+        slab("mtp_dense", [part(t) for t in tensors.values() if t.name != "token_embd.weight"
+                           and not t.name.endswith("_exps.weight")])
+        index = directory / "mtp.tsv"
+        content = "\n".join(entries) + "\n"
+        if verify_only:
+            if index.read_text() != content:
+                raise ValueError("MTP index differs")
+        else:
+            with index.open("x") as dst:
+                dst.write(content)
+        return
+
     dense = []
     grids = (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S)
     if full:
@@ -261,16 +333,36 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
             gguf.GGMLQuantizationType.Q6_K,
         }
     )
+    if nano:
+        grids = (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S)
+        allowed = {q.qtype for q in grids}
+        expected = {f"blk.{layer}.ffn_{plane}_exps.weight" for layer in banks for plane in ("up", "down")}
+        mx = output.tensor_type.name == "Q8_0"
+        if mx:
+            allowed = {gguf.GGMLQuantizationType.MXFP4}
+            grids = ()
+            if any(k not in expected and t.tensor_type.name not in ("F32", "Q8_0") for k, t in tensors.items()):
+                raise ValueError("Unexpected Nano MXFP4 dense type")
+        elif output.tensor_type.name != "Q5_K":
+            raise ValueError("Expected Nano Q5_K or Q8_0 output")
+        if (len(tensors) != len(reader.tensors) or expected != {k for k in tensors if "_exps." in k}
+                or any(tensors[k].tensor_type not in allowed for k in expected)):
+            raise ValueError("Expected a complete Nano IQ2 or MXFP4 expert set")
     for layer in ([decode_layers] if mtp else range(decode_layers if full else 4)):
         prefix = f"blk.{layer}."
         routed = []
-        for plane in ("gate", "up", "down"):
+        planes = ("up", "down") if nano else ("gate", "up", "down")
+        width = params["moe_latent_size"] if nano else embd
+        for plane in (() if nano and layer not in banks else planes):
             t = tensors[prefix + f"ffn_{plane}_exps.weight"]
-            shape = (ffn_exp, embd) if plane == "down" else (embd, ffn_exp)
-            if tuple(t.shape) != (*shape, n_exp) or t.tensor_type not in allowed:
+            shape = (ffn_exp, width) if plane == "down" else (width, ffn_exp)
+            if tensor_shape(t) != (*shape, n_exp) or t.tensor_type not in allowed:
                 raise ValueError(f"Unexpected expert tensor {t.name}: {t.shape} {t.tensor_type.name}")
             routed.append(part(t, n_exp))
-        slab(f"bank{layer}", routed)
+        if routed:
+            if sum(data.shape[1] for _, data in routed) % 4096:
+                raise ValueError(f"Unaligned expert stride at block {layer}")
+            slab(f"bank{layer}", routed)
         dense.extend(part(t) for k, t in tensors.items()
                      if k.startswith(prefix) and "_exps.weight" not in k)
     if full:
@@ -279,10 +371,12 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
                 dense.append(part(tensors[f"output_hc_{field}.weight"]))
         else:
             dense.append(part(tensors["output_norm.weight"]))
+            if nano:
+                dense.append(part(tensors["hc_head_read.weight"]))
         emb = tensors["token_embd.weight"]
-        if tuple(emb.shape) != (embd, vocab):
+        if tensor_shape(emb) != (embd, vocab) or (nano and emb.tensor_type.name != ("Q8_0" if mx else "Q4_K")):
             raise ValueError("Unexpected token embeddings")
-        if emb.tensor_type.name == "BF16":
+        if nano or emb.tensor_type.name == "BF16":
             slab("embedding", [part(emb)])
         else:
             # Dequantize quantized token embeddings (e.g. Q4_K, Q5_K) to BF16 in chunks at pack time.
@@ -357,6 +451,7 @@ def parse_args():
     parser.add_argument("gguf", type=Path, help="Input model GGUF")
     parser.add_argument("directory", type=Path, help="Output bundle directory")
     parser.add_argument("--verify-only", action="store_true", help="Check an existing pack")
+    parser.add_argument("--second-shard", type=Path, help="Second of two Nano UD-Q4_K_XL GGUF shards")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--meta-only", action="store_true", help="Export only manifest and tokenizer")
     mode.add_argument("--mtp-only", action="store_true", help="Pack only the Block 40 sidecar")
@@ -365,7 +460,7 @@ def parse_args():
     mode.add_argument("--full-lookup", type=Path, metavar="LOOKUP", help="Pack all decode layers with the n-gram lookup GGUF")
     mode.add_argument("--reuse-lookup", type=Path, help="Pack all 40 decode layers and symlink an existing lookup.slab")
     args = parser.parse_args()
-    for path in (args.gguf, args.slice_lookup, args.full_lookup, args.reuse_lookup):
+    for path in (args.gguf, args.slice_lookup, args.full_lookup, args.reuse_lookup, args.second_shard):
         if path and not path.is_file():
             parser.error(f"Input file not found: {path}")
     if args.verify_only and not args.directory.is_dir():
@@ -373,13 +468,33 @@ def parse_args():
     return args
 
 
+def merge_nano_shards(reader, second):
+    shards = (reader, second)
+    for i, shard in enumerate(shards):
+        expected = {"split.count": 2, "split.no": i, "split.tensors.count": 1048}
+        if any(k not in shard.fields or shard.fields[k].contents() != value for k, value in expected.items()):
+            raise ValueError("Invalid Nano split metadata or shard order")
+    tensors = [t for shard in shards for t in shard.tensors]
+    if len(tensors) != 1048 or len({t.name for t in tensors}) != 1048:
+        raise ValueError("Incomplete or duplicate Nano shard tensors")
+    reader.tensors.extend(second.tensors)
+
+
 def main(args):
     import gguf
 
     reader = gguf.GGUFReader(args.gguf)
     arch = reader.fields["general.architecture"].contents()
-    if arch not in ("qwen4exp", "qwen35moe"):
-        raise ValueError(f"Unsupported architecture {arch!r}. Expected qwen35moe or qwen4exp")
+    if args.second_shard:
+        if arch != "nemochonk" or not args.full or any(p.suffix != ".gguf" for p in (args.gguf, args.second_shard)):
+            raise ValueError("Two shards require --full and two Nano GGUFs")
+        merge_nano_shards(reader, gguf.GGUFReader(args.second_shard))
+    elif arch == "nemochonk" and args.full and "split.count" in reader.fields and reader.fields["split.count"].contents() > 1:
+        raise ValueError("Split Nano GGUF requires --second-shard")
+    if arch not in ("qwen4exp", "qwen35moe", "nemochonk"):
+        raise ValueError(f"Unsupported architecture {arch!r}")
+    if arch == "nemochonk" and not (args.full or args.meta_only or args.mtp_only):
+        raise ValueError("Use --full for the NemoChonk Nano trunk")
     if arch == "qwen4exp" and args.full:
         raise ValueError("qwen4exp needs --full-lookup LOOKUP.gguf or --reuse-lookup lookup.slab")
     if arch == "qwen35moe" and (args.full_lookup or args.reuse_lookup):
@@ -396,8 +511,8 @@ def main(args):
         is_full = bool(args.full or args.full_lookup or args.reuse_lookup)
         slice_pack(reader, lreader, args.directory, args.verify_only,
                    is_full, reuse_lookup=args.reuse_lookup)
-        if is_full and not args.verify_only:
-            export_metadata(reader, args.gguf, args.directory)
+        if is_full and (not args.verify_only or arch == "nemochonk"):
+            export_metadata(reader, args.gguf, args.directory, args.verify_only)
         return
     for layer in (0, 37):
         path = args.directory / f"layer{layer}.slab"

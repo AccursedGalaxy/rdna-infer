@@ -263,7 +263,7 @@ struct Compute {
         return buf;
     }
 
-    VkCommandBuffer begin() {
+    VkCommandBuffer begin() const {
         VkCommandBufferAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         ai.commandPool = pool;
@@ -285,7 +285,7 @@ struct Compute {
         vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &memory, 0, nullptr, 0, nullptr);
     }
 
-    void run(VkCommandBuffer cmd) {
+    void run(VkCommandBuffer cmd) const {
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;

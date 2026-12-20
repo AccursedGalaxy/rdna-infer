@@ -1,0 +1,172 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "dot2.glsl"
+#include "slice.glsl"
+layout(local_size_x=128,local_size_x_id=2) in;
+layout(binding=2,std430) buffer History { uint kv[]; };
+const uint stride = 256u << 10;
+shared uint hist[256];
+shared uint prefix, maskBits, left, count;
+shared uint waveCount[4], waveEqual[4];
+
+uint ordered(float x) {
+    uint bits = floatBitsToUint(x);
+    return bits ^ ((bits >> 31) != 0 ? 0xffffffffu : 0x80000000u);
+}
+
+// Find the 2048th highest score by radix and break ties in position order.
+void select_rows(uint src, uint dst, uint n, uint lane) {
+    if (lane==0) { prefix = 0; maskBits = 0; left = 2048; count = 0; }
+    barrier();
+    for (int shift=24; shift>=0; shift-=8) {
+        hist[lane] = 0;
+        hist[lane+128] = 0;
+        barrier();
+        for (uint j=lane; j<n; j+=128) {
+            uint x = ordered(v[src+j]);
+            if ((x&maskBits)==prefix) atomicAdd(hist[(x>>shift)&255],1);
+        }
+        barrier();
+        uint b = 254-2*lane;
+        uint hi = hist[b+1], both = hi+hist[b];
+        uint before = subgroupExclusiveAdd(both);
+        if (gl_SubgroupInvocationID==31) waveCount[gl_SubgroupID] = before+both;
+        uint rank = left;
+        barrier();
+        for (uint s=0; s<gl_SubgroupID; ++s) before += waveCount[s];
+        if (before<rank && rank<=before+both) {
+            bool upper = rank<=before+hi;
+            left = rank-before-(upper ? 0u : hi);
+            prefix |= (b+uint(upper))<<shift;
+            maskBits |= 255u<<shift;
+        }
+        barrier();
+    }
+    // Stable compaction preserves attention order even when scores tie at the cutoff.
+    for (uint start=0; start<n; start+=128) {
+        uint j = start+lane;
+        uint x = j<n ? ordered(v[src+j]) : 0;
+        uint gt = uint(j<n && x>prefix), eq = uint(j<n && x==prefix);
+        uvec2 flags = uvec2(gt,eq);
+        uvec2 before = subgroupExclusiveAdd(flags);
+        if (gl_SubgroupInvocationID==31) {
+            waveCount[gl_SubgroupID] = before.x+gt;
+            waveEqual[gl_SubgroupID] = before.y+eq;
+        }
+        barrier();
+        uvec2 total = uvec2(0);
+        for (uint s=0; s<4; ++s) {
+            uvec2 wave = uvec2(waveCount[s],waveEqual[s]);
+            if (s<gl_SubgroupID) before += wave;
+            total += wave;
+        }
+        uint base = count, remaining = left;
+        barrier();
+        if (gt!=0 || (eq!=0 && before.y<remaining))
+            v[dst+base+before.x+min(before.y,remaining)] = uintBitsToFloat(j);
+        if (lane==0) {
+            count = base+total.x+min(total.y,remaining);
+            left = remaining-min(total.y,remaining);
+        }
+        barrier();
+    }
+}
+
+f16vec4 load4(uint at) {
+    return f16vec4(unpackHalf2x16(kv[at]),unpackHalf2x16(kv[at+1]));
+}
+
+// Eight groups of eight lanes. Each group handles four keys per 32-key tile.
+void attend(uint src, uint dst, uint first, uint list, uint n, uint dots) {
+    const float log2e = 1.4426950408889634;
+    const float shift = (3.0*0.6931)*log2e;
+    uint lane = gl_SubgroupInvocationID, col = lane%8;
+    uint limit = min(2048u,n);
+    f16vec4 query[8], outv[8];
+    [[unroll]] for (uint d=0; d<8; ++d) {
+        uint at = src+4*col+32*d;
+        query[d] = f16vec4(vec4(v[at],v[at+1],v[at+2],v[at+3])*(0.0625*log2e));
+        outv[d] = f16vec4(0);
+    }
+    float peak = -1e30, sum = 0;
+    // Decode can distribute the independent QK tiles across the device. Keep the
+    // value accumulation in position order for identical half rounding.
+    uint start = op==4 ? 32*gl_WorkGroupID.y : 0;
+    for (uint j=start; j<limit; j+=32) {
+        float scores[4];
+        uint addr[4];
+        float high = -1e30;
+        [[unroll]] for (uint k=0; k<4; ++k) {
+            uint id = j+lane/8+8*k;
+            uint pos = id>=limit ? 0 : n<=2048 ? id : floatBitsToUint(v[list+id]);
+            addr[k] = first+pos*320+2*col;
+            float s = 0;
+            if (mode==1) {
+                if (id<limit) s = v[dots+id];
+            } else {
+                [[unroll]] for (uint d=0; d<8; ++d) {
+                    f16vec4 key = load4(addr[k]+16*d);
+                    s = dot2(query[d].xy,key.xy,s);
+                    s = dot2(query[d].zw,key.zw,s);
+                }
+                s += subgroupShuffleXor(s,4);
+                s += subgroupShuffleXor(s,2);
+                s += subgroupShuffleXor(s,1);
+            }
+            if (op==4 && col==0 && id<limit) v[dots+id] = s;
+            scores[k] = id<limit ? s : -1.0/0.0;
+            high = max(high,scores[k]);
+        }
+        if (op==4) return;
+        float next = max(peak,high+shift);
+        float adjust = exp2(peak-next);
+        sum *= adjust;
+        peak = next;
+        [[unroll]] for (uint d=0; d<8; ++d) outv[d] *= float16_t(adjust);
+        [[unroll]] for (uint k=0; k<4; ++k) {
+            float weight = exp2(scores[k]-peak);
+            sum += weight;
+            [[unroll]] for (uint d=0; d<8; ++d)
+                outv[d] = fma(f16vec4(weight),load4(addr[k]+128+16*d),outv[d]);
+        }
+    }
+    float adjust = exp2(peak-subgroupMax(peak));
+    sum *= adjust;
+    for (uint i=8; i<64; i*=2) sum += subgroupShuffleXor(sum,i);
+    [[unroll]] for (uint d=0; d<8; ++d) {
+        f16vec4 a = outv[d]*float16_t(adjust);
+        for (uint i=8; i<64; i*=2) a += f16vec4(subgroupShuffleXor(vec4(a),i));
+        if (lane<8) for (uint i=0; i<4; ++i) v[dst+4*col+32*d+i] = float(a[i])/sum;
+    }
+}
+
+void main() {
+    uint t = gl_WorkGroupID.z, off = stride*t;
+    uint lane = gl_LocalInvocationID.x, sub = gl_SubgroupInvocationID;
+    uint first = p.a, n = p.b+t+1;
+    uint src = p.x+off, dst = p.dst+off;
+    if (op==0) {
+        uint at = first+(n-1)*320+lane;
+        kv[at] = half_rne(v[src+2*lane]) | (half_rne(v[src+2*lane+1])<<16);
+        kv[at+128] = half_rne(v[p.y+off+2*lane]) | (half_rne(v[p.y+off+2*lane+1])<<16);
+        if (lane<64) kv[at+256] = half_rne(v[p.z+off+2*lane]) | (half_rne(v[p.z+off+2*lane+1])<<16);
+    } else if (op==1) {
+        uint pos = gl_WorkGroupID.x*4+gl_SubgroupID;
+        if (pos>=n || n<=2048) return;
+        uint at = first+pos*320+256+2*sub;
+        vec4 k = vec4(unpackHalf2x16(kv[at]),unpackHalf2x16(kv[at+1]));
+        float score = 0;
+        for (uint h=0; h<4; ++h) {
+            uint q = src+128*h+4*sub;
+            float s = subgroupAdd(dot(k,vec4(v[q],v[q+1],v[q+2],v[q+3])));
+            score += max(s,0.0)*(v[p.y+off+h]*inversesqrt(512.0));
+        }
+        if (sub==0) v[dst+pos] = score;
+    } else if (op==2) {
+        if (n>2048) select_rows(src,dst,n,lane);
+    } else {
+        uint h = gl_WorkGroupID.x;
+        if (op==4 && 32*gl_WorkGroupID.y>=min(2048u,n)) return;
+        attend(src+256*h,dst+256*h,first,p.y+off,n,p.z+off+2048*h);
+    }
+}

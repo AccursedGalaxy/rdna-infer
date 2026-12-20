@@ -84,7 +84,7 @@ if(IS_SYMLINK "${CMAKE_CURRENT_BINARY_DIR}/rdna-infer")
 endif()
 target_link_libraries(vk_slice PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_slice PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-foreach(kernel projection dense block norm router routed verify_routed qsa nextn
+foreach(kernel projection dense block norm router routed verify_routed qsa nextn nano nano_gdp nano_attention nano_routed
                prefill_projection prefill_dense prefill_block prefill_norm prefill_router
                prefill_routed prefill_qsa prefill_select prefill_group prefill_mmq prefill_mmq4 prefill_mmq64 prefill_moe prefill_moe_gu
                prefill_gdn_prepare prefill_gdn_apply)
@@ -92,6 +92,9 @@ foreach(kernel projection dense block norm router routed verify_routed qsa nextn
     set(flags)
     if(kernel MATCHES "^prefill_")
         set(flags -DPREFILL=1)
+    elseif(kernel STREQUAL "nano_routed")
+        set(source routed)
+        set(flags -DNANO=1)
     elseif(kernel STREQUAL "verify_routed")
         set(source routed)
         set(flags -DVERIFY=1)
@@ -104,7 +107,9 @@ foreach(kernel projection dense block norm router routed verify_routed qsa nextn
     if(source MATCHES "^mmq(64)?$")
         set(tile_source shaders/mmq_tile.glsl)
     elseif(source MATCHES "^moe(_gu)?$")
-        set(tile_source shaders/moe_tile.glsl)
+        set(tile_source shaders/moe_tile.glsl shaders/iq1.glsl)
+    elseif(source STREQUAL "routed")
+        set(tile_source shaders/iq1.glsl shaders/moe_tile.glsl)
     elseif(source STREQUAL "dense")
         set(tile_source shaders/q5_accumulate.glsl shaders/q8_accumulate.glsl)
     endif()
@@ -136,7 +141,7 @@ add_executable(vk_qsa_stress probes/vk_qsa_stress.cpp ${selection} ${CMAKE_CURRE
 target_link_libraries(vk_qsa_stress PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_qsa_stress PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 
-add_library(rdna_engine STATIC src/vk_engine.cpp ${engine_shaders} ${selection})
+add_library(rdna_engine STATIC src/vk_engine.cpp src/nano_engine.cpp ${engine_shaders} ${selection})
 add_dependencies(rdna_engine expert_shader live_shader)
 target_include_directories(rdna_engine PRIVATE probes ${URING_INCLUDE_DIR})
 target_link_libraries(rdna_engine PUBLIC rdna_core PRIVATE Vulkan::Vulkan ${URING_LIB})
@@ -150,4 +155,17 @@ install(FILES LICENSE README.md STATUS.md DESTINATION .)
 install(DIRECTORY docs benchmarks DESTINATION . FILES_MATCHING
         PATTERN "*.md" PATTERN "*.png" PATTERN "*.json")
 add_executable(test_prefill EXCLUDE_FROM_ALL tests/test_prefill.cpp)
+add_executable(test_nano EXCLUDE_FROM_ALL tests/test_nano.cpp)
+target_link_libraries(test_nano PRIVATE rdna_engine)
+add_executable(test_iq1_s EXCLUDE_FROM_ALL tests/test_iq1_s.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/routed.spv ${CMAKE_CURRENT_BINARY_DIR}/verify_routed.spv
+    ${CMAKE_CURRENT_BINARY_DIR}/prefill_moe.spv ${CMAKE_CURRENT_BINARY_DIR}/nano_routed.spv)
+target_include_directories(test_iq1_s PRIVATE probes)
+target_compile_definitions(test_iq1_s PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(test_iq1_s PRIVATE Vulkan::Vulkan)
+add_executable(test_mxfp4 EXCLUDE_FROM_ALL tests/test_mxfp4.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/verify_routed.spv ${CMAKE_CURRENT_BINARY_DIR}/nano_routed.spv)
+target_include_directories(test_mxfp4 PRIVATE probes src ${URING_INCLUDE_DIR})
+target_compile_definitions(test_mxfp4 PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(test_mxfp4 PRIVATE Vulkan::Vulkan ${URING_LIB} Threads::Threads)
 target_link_libraries(test_prefill PRIVATE rdna_engine)

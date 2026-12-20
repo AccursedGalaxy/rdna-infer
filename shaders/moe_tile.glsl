@@ -1,3 +1,62 @@
+#ifdef NANO_MX_TILE
+// E2M1 magnitudes doubled to absorb the half step into the E8M0 scale.
+float mx_value(uint code) {
+    uint mag = code&7u;
+    float x = float(mag<4 ? mag : (2u+(mag&1u))<<((mag>>1)-1u));
+    return (code&8u)!=0 ? -x : x;
+}
+
+// Each lane owns four low/high nibble pairs. Share the 17-byte blocks
+// across routes for this expert without changing the order of the dot product.
+void mx_tile() {
+    uint row = gl_WorkGroupID.x, job = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    uint base, list = 0, count = 1;
+    if (p.c==0) {
+        uint id = floatBitsToUint(v[p.d+job]);
+        bank = 5+mode;
+        base = id*p.b*(p.a/32)*17;
+    } else {
+        uint header = p.d+3*job;
+        uint slot = floatBitsToUint(v[header]);
+        list = floatBitsToUint(v[header+1]);
+        count = floatBitsToUint(v[header+2]);
+        bank = slot%8;
+        base = (slot/8)*4096+p.y;
+    }
+    base += row*(p.a/32)*17;
+    uint group = (lane%4)*4;
+    uint src[batch], dst[batch];
+    float acc[batch];
+    for (uint t=0; t<batch; ++t) {
+        uint route = p.c==0 ? job : floatBitsToUint(v[list+min(t,count-1)]);
+        uint off = (route/10)*(256u<<10);
+        src[t] = off+p.x+(mode==0 ? 0 : (route%10)*4096);
+        dst[t] = off+p.dst+(route%10)*p.b+row;
+        acc[t] = 0;
+    }
+    for (uint b=lane/4; b<p.a/32; b+=16) {
+        uint q = base+17*b;
+        float scale = exp2(float(read8(q))-128.0);
+        uint at = q+1+group, shift = 8*(at%4);
+        uint word = pool[bank].words[at/4] >> shift;
+        if (shift!=0) word |= pool[bank].words[at/4+1] << (32-shift);
+        for (uint t=0; t<batch; ++t) {
+            uint x = src[t]+32*b+group;
+            precise float sum = 0;
+            for (int j=3; j>=0; --j) {
+                uint pair = word>>(8*j);
+                sum = fma(mx_value(pair>>4),v[x+16+j],sum);
+                sum = fma(mx_value(pair),v[x+j],sum);
+            }
+            acc[t] = fma(scale,sum,acc[t]);
+        }
+    }
+    for (uint t=0; t<batch; ++t) {
+        float result = subgroupAdd(acc[t]);
+        if (lane==0 && t<count) v[dst[t]] = result;
+    }
+}
+#else
 layout(local_size_x=256) in;
 
 layout(binding=3, std430) readonly buffer Experts { uint words[]; } pool[8];
@@ -8,6 +67,8 @@ uint bank;
 const uint xBlocks = gateUp ? 1u : 2u;
 // Fixed eight-lane reductions need only eight routes in shared memory.
 const bool fixedOrder = (mode & 2u) != 0u;
+const uint topK = (mode & 4u) != 0u ? 10u : 8u;
+const bool sharedInput = gateUp || (mode & 8u) != 0u;
 const uint routes = fixedOrder ? 8u : 32u;
 shared ivec4 X[xBlocks * routes * 16u];
 shared float scales[xBlocks * routes];
@@ -52,10 +113,7 @@ uint signed_grid(uint mag, uint signs) {
     return (mag ^ (flip * 255u)) + flip;
 }
 
-uint fold_iq1m(uint mag, bool neg) {
-    uint b = ((mag & 0x1f1f1f1fu) << 3) ^ 0x80808080u;
-    return (neg ? (b - 0x01010101u) : (b + 0x01010101u)) ^ 0x80808080u;
-}
+#include "iq1.glsl"
 
 const uint IQ4_LUT[16] = uint[16](
     0x81u, 0x98u, 0xadu, 0xbfu, 0xcfu, 0xddu, 0xeau, 0xf6u,
@@ -66,6 +124,7 @@ ivec4 unpack16_folded(uint q, uint group, out uint level, out uint mn) {
     uint g = group >> 1, side = group & 1u;
     uint codes, signs = 0u, negative = 0u;
     mn = 0u;
+    if (op == 19u) return iq1_s(q, group, level);
     if (op == 14u) {
         uint side = group >> 3u;
         uint sub = group & 7u;
@@ -155,7 +214,7 @@ ivec4 unpack16_folded(uint q, uint group, out uint level, out uint mn) {
         uint mag = gridSize!=0 ? grid[index] : w[p.z / 4u + index];
         if (op == 29u) {
             bool neg = (negative & (8u << (4u * (j >> 1)))) != 0u;
-            result[j] = int(fold_iq1m(mag, neg));
+            result[j] = int(fold_iq1(mag, neg));
         } else {
             result[j] = int(signed_grid(mag, signs >> (4u * j)));
         }
@@ -204,7 +263,7 @@ void main() {
             for (uint b = 0u; b < blocks; ++b) {
                 for (uint t = gl_LocalInvocationID.x / 16u; t < cnt; t += 16u) {
                     uint route = R[t];
-                    uint src = p.x + (route >> 3) * tokenStride + (route & 7u) * (blocks * 65u) + 65u * b;
+                    uint src = p.x + (route / topK) * tokenStride + (route % topK) * (blocks * 65u) + 65u * b;
                     uint g = gl_LocalInvocationID.x % 16u, at = src + 1u + 4u * g;
                     X[b * (routes * 16u) + x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
                     if (g == 0u) scales[b * routes + t] = v[src];
@@ -235,8 +294,8 @@ void main() {
                 if (!preload_x) {
                     for (uint t = gl_LocalInvocationID.x / 16u; t < cnt; t += 16u) {
                         uint route = R[t];
-                        uint src = p.x + (route >> 3) * tokenStride
-                                 + (gateUp ? 0u : (route & 7u) * (blocks * 65u)) + 65u * b;
+                        uint src = p.x + (route / topK) * tokenStride
+                                 + (sharedInput ? 0u : (route % topK) * (blocks * 65u)) + 65u * b;
                         uint g = gl_LocalInvocationID.x % 16u, at = src + 1u + 4u * g;
                         X[x_index(t, g)] = floatBitsToInt(vec4(v[at], v[at + 1u], v[at + 2u], v[at + 3u]));
                         if (g == 0u) scales[t] = v[src];
@@ -321,7 +380,7 @@ void main() {
                     sum1 += subgroupShuffleXor(sum1, 1u);
                     if (s == 0u && tok < cnt) {
                         uint route = R[tok];
-                        uint out_at = dst_base + (route >> 3) * tokenStride + (route & 7u) * rows;
+                        uint out_at = dst_base + (route / topK) * tokenStride + (route % topK) * rows;
                         v[out_at + row0] = sum0;
                         v[out_at + row1] = sum1;
                     }
@@ -331,3 +390,4 @@ void main() {
         barrier();
     }
 }
+#endif

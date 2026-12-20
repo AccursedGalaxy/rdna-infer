@@ -5,6 +5,7 @@
 #include <bit>
 #include <fstream>
 #include <iterator>
+#include <locale>
 #include <queue>
 
 namespace rdna {
@@ -93,7 +94,7 @@ Tokenizer::Tokenizer(const std::filesystem::path &file) {
     Reader r{buffer};
     if (r.take(8) != "RDNATOK1" || r.u32() != 1) throw std::invalid_argument("Unsupported tokenizer format");
     pre_ = r.string();
-    if (pre_ != "qwen4" && pre_ != "qwen35" && pre_ != "qwen2" && pre_ != "gpt2")
+    if (pre_ != "qwen4" && pre_ != "qwen35" && pre_ != "qwen2" && pre_ != "gpt2" && pre_ != "tekken-num3")
         throw std::invalid_argument("Unsupported pre-tokenizer: " + pre_);
     uint32_t count = r.u32(), pairs = r.u32();
     auto id = [&] {
@@ -145,7 +146,7 @@ void Tokenizer::bpe(std::string_view word, std::vector<uint32_t> &out) const {
         out.push_back(bytes_[uint8_t(word.front())]);
         return;
     }
-    if (pre_ == "qwen4") {
+    if (pre_ == "qwen4" || pre_ == "tekken-num3") {
         auto it = normal_.find(word);
         if (it != normal_.end()) {
             out.push_back(it->second);
@@ -194,8 +195,9 @@ void Tokenizer::bpe(std::string_view word, std::vector<uint32_t> &out) const {
 }
 
 void Tokenizer::literal(std::string_view text, std::vector<uint32_t> &out) const {
-    const bool qwen = pre_ != "gpt2";
-    const bool marks = pre_ == "qwen4" || pre_ == "qwen35";
+    const bool tekken = pre_ == "tekken-num3";
+    const bool extended = pre_ != "gpt2";
+    const bool marks = pre_ == "qwen4" || pre_ == "qwen35" || tekken;
     auto kind = [&](std::string_view s) {
         if (s.empty()) return other;
         auto c = category(utf8::take(s));
@@ -203,7 +205,7 @@ void Tokenizer::literal(std::string_view text, std::vector<uint32_t> &out) const
     };
     while (!text.empty()) {
         auto rest = text;
-        if (size_t n = contraction(text, qwen)) {
+        if (size_t n = tekken ? 0 : contraction(text, extended)) {
             rest.remove_prefix(n);
         } else {
             auto first = kind(text);
@@ -212,14 +214,42 @@ void Tokenizer::literal(std::string_view text, std::vector<uint32_t> &out) const
             auto run = [&](Category c) {
                 while (!rest.empty() && kind(rest) == c) utf8::take(rest);
             };
-            const bool prefix = qwen ? first != newline && first != number : text[0] == ' ';
-            if (first == letter || (prefix && second == letter)) {
+            const bool prefix = extended ? first != newline && first != number : text[0] == ' ';
+            if (tekken && first == number) {
+                size_t digits = 1;
+                while (!rest.empty() && kind(rest) == number) {
+                    utf8::take(rest);
+                    ++digits;
+                }
+                // Split from the right, including non-ASCII digits.
+                while (digits) {
+                    auto start = text;
+                    size_t take = (digits - 1) % 3 + 1;
+                    digits -= take;
+                    while (take--) utf8::take(text);
+                    bpe(start.substr(0, start.size() - text.size()), out);
+                }
+                continue;
+            } else if (tekken && (first == letter || (prefix && second == letter))) {
+                static const std::locale unicode("C.UTF-8");
+                if (first == letter) rest = text;
+                bool lower = false;
+                while (!rest.empty() && kind(rest) == letter) {
+                    auto next = rest;
+                    wchar_t cp = utf8::take(next);
+                    if (lower && std::isupper(cp, unicode)) break;
+                    lower |= std::islower(cp, unicode);
+                    rest = next;
+                }
+            } else if (first == letter || (prefix && second == letter)) {
                 run(letter);
-            } else if (first == number || (!qwen && text[0] == ' ' && second == number)) {
-                if (!qwen) run(number);
+            } else if (first == number || (!extended && text[0] == ' ' && second == number)) {
+                if (!extended) run(number);
             } else if (first == other || (text[0] == ' ' && !rest.empty() && second == other)) {
                 run(other);
-                if (qwen) run(newline);
+                if (tekken) {
+                    while (!rest.empty() && (kind(rest) == newline || rest.front() == '/')) utf8::take(rest);
+                } else if (extended) run(newline);
             } else {
                 // Prefer through the last newline, otherwise leave one space before text.
                 auto last = text;
@@ -231,7 +261,7 @@ void Tokenizer::literal(std::string_view text, std::vector<uint32_t> &out) const
                     utf8::take(rest);
                     if (c == newline) after_lf = rest;
                 }
-                if (qwen && after_lf.size() != text.size())
+                if (extended && after_lf.size() != text.size())
                     rest = after_lf;
                 else if (!rest.empty() && last.size() != text.size())
                     rest = last;
