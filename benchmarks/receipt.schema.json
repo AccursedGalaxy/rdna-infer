@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rdna-infer benchmark receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "workload", "hardware", "runs"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "workload": {"$ref": "#/$defs/text"},
+    "hardware": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gpu", "vram_mib", "mesa", "cpu", "ram_gib", "nvme", "mclk_mhz"],
+      "properties": {
+        "gpu": {"$ref": "#/$defs/text"},
+        "vram_mib": {"$ref": "#/$defs/positive"},
+        "mesa": {"$ref": "#/$defs/text"},
+        "cpu": {"$ref": "#/$defs/text"},
+        "ram_gib": {"$ref": "#/$defs/positive"},
+        "nvme": {"$ref": "#/$defs/text"},
+        "mclk_mhz": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "runs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/run"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "positive": {"type": "integer", "minimum": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "number": {"type": "number", "minimum": 0},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine", "commit_sha", "command", "power_profile", "model", "quant",
+                   "context_tokens", "min_free_vram_mib", "peak_vram_mib", "peak_junction_c",
+                   "peak_cpu_c", "source_sha256", "turns"],
+      "properties": {
+        "engine": {"$ref": "#/$defs/text"},
+        "commit_sha": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+        "binary_sha256": {"$ref": "#/$defs/sha256"},
+        "command": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "environment": {"type": "object", "additionalProperties": {"type": "string"}},
+        "power_profile": {"enum": ["auto", "COMPUTE", null]},
+        "model": {"$ref": "#/$defs/text"},
+        "quant": {"$ref": "#/$defs/text"},
+        "context_tokens": {"$ref": "#/$defs/positive"},
+        "min_free_vram_mib": {"$ref": "#/$defs/number"},
+        "peak_vram_mib": {"$ref": "#/$defs/number"},
+        "peak_junction_c": {"type": "number"},
+        "peak_cpu_c": {"type": "number"},
+        "source_sha256": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/sha256"}},
+        "case": {"$ref": "#/$defs/text"},
+        "startup_s": {"$ref": "#/$defs/number"},
+        "task": {"$ref": "#/$defs/text"},
+        "task_commit_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "public_tests_passed": {"$ref": "#/$defs/count"},
+        "hidden_tests_passed": {"$ref": "#/$defs/count"},
+        "status": {"$ref": "#/$defs/text"},
+        "checks_passed": {"$ref": "#/$defs/count"},
+        "checks_total": {"$ref": "#/$defs/positive"},
+        "limit_seconds": {"$ref": "#/$defs/number"},
+        "agent_seconds": {"$ref": "#/$defs/number"},
+        "avg_decode_tok_s": {"$ref": "#/$defs/number"},
+        "turns": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/turn"}}
+      }
+    },
+    "turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [{"required": ["prefill_ms"]}, {"required": ["decode_ms", "decode_tok_s"]}],
+      "properties": {
+        "prompt_tokens": {"$ref": "#/$defs/count"},
+        "cached_prefix_tokens": {"$ref": "#/$defs/count"},
+        "prefill_tokens": {"$ref": "#/$defs/count"},
+        "prefill_ms": {"$ref": "#/$defs/number"},
+        "prefill_tok_s": {"$ref": "#/$defs/number"},
+        "generated_tokens": {"$ref": "#/$defs/count"},
+        "decode_tokens": {"$ref": "#/$defs/count"},
+        "decode_ms": {"type": ["number", "null"], "minimum": 0},
+        "decode_tok_s": {"$ref": "#/$defs/number"},
+        "completion_tokens": {"$ref": "#/$defs/count"},
+        "client_ttft_s": {"$ref": "#/$defs/number"},
+        "client_decode_s": {"$ref": "#/$defs/number"},
+        "client_decode_tok_s": {"$ref": "#/$defs/number"},
+        "client_total_s": {"$ref": "#/$defs/number"},
+        "load_ms": {"$ref": "#/$defs/number"},
+        "ttft_ms": {"$ref": "#/$defs/number"},
+        "step_ms": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/number"}}
+      }
+    }
+  }
+}

@@ -782,6 +782,7 @@ void Server::handle(int fd) {
                   << " decode_tok_s=" << (ms > 0 ? 1000 * (after.decode_tokens - before.decode_tokens) / ms : 0)
                   << " finish_reason=" << reason
                   << (loop_broken ? " think_loop_break=1" : "");
+        if (config_.stats) std::cerr << " decode_ms=" << ms;
         if (config_.stats && after.spec_drafted > before.spec_drafted)
             std::cerr << " spec_steps=" << after.spec_steps - before.spec_steps
                       << " spec_drafted=" << after.spec_drafted - before.spec_drafted

@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "workload": "Two-turn coding prompt, 121829 input tokens",
+  "hardware": {
+    "gpu": "AMD Radeon RX 6800 XT",
+    "vram_mib": 16368,
+    "mesa": "26.2.5-arch1.1",
+    "cpu": "AMD Ryzen 7 5800X",
+    "ram_gib": 32,
+    "nvme": "Samsung 980 PRO 1 TB",
+    "mclk_mhz": 1000
+  },
+  "runs": [
+    {
+      "engine": "rdna-infer",
+      "commit_sha": "9ebc26a43e35cee3e61f33d3d4492870fc0f6339",
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1600",
+        "--max-junction",
+        "105",
+        "--cooldown",
+        "5",
+        "--",
+        "bash",
+        "-c",
+        "exec \"$@\" <\"$0\"",
+        "$PROMPTS",
+        "./build/rdna-infer",
+        "run",
+        "runs/models/qwen35-122b-iq2xxs",
+        "-i",
+        "--ctx",
+        "147456",
+        "--chunk",
+        "512",
+        "--vram-reserve-mb",
+        "2304",
+        "--temp",
+        "0",
+        "--stats",
+        "--max-tokens",
+        "1536",
+        "--no-think"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json",
+        "SAFE_GPU_RUN_PROFILE": "terminal-bench",
+        "SAFE_GPU_RUN_MARGIN_C": "5"
+      },
+      "model": "Qwen3.5-122B-A10B",
+      "quant": "IQ2_XXS",
+      "context_tokens": 147456,
+      "power_profile": "COMPUTE",
+      "min_free_vram_mib": 2426.703125,
+      "peak_vram_mib": 13941.296875,
+      "peak_junction_c": 96,
+      "peak_cpu_c": 68.625,
+      "source_sha256": {
+        "daily.log": "cdca656b72d4f9f74a47a57b844a38ccc6609530c33da2dcea0cd917948cc374",
+        "commands.txt": "1257253eecd2ca650470672a011076de44c4cc5f3475446dc6a470e241baabfa"
+      },
+      "turns": [
+        {"prefill_tokens": 121829, "cached_prefix_tokens": 0, "decode_tokens": 942, "prefill_ms": 874162.0, "decode_ms": 57907.8, "prefill_tok_s": 139.367, "decode_tok_s": 16.2672},
+        {"prefill_tokens": 65, "cached_prefix_tokens": 122771, "decode_tokens": 1138, "prefill_ms": 1873.61, "decode_ms": 64288.8, "prefill_tok_s": 34.6924, "decode_tok_s": 17.7014}
+      ],
+      "binary_sha256": "6fccffe5ce648aede18d91818777891250af338fb2eae5f301cd23502c731ae8"
+    }
+  ]
+}

@@ -1,0 +1,70 @@
+name: Linux release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends liburing-dev libvulkan-dev
+          # Use newer shader tools and headers with the distribution's loader and libc.
+          sdk=1.4.370.0
+          curl -fLSs --retry 3 "https://sdk.lunarg.com/sdk/download/$sdk/linux/vulkansdk-linux-x86_64-$sdk.tar.xz" -o "$RUNNER_TEMP/sdk.tar.xz"
+          cd "$RUNNER_TEMP"
+          echo 'bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  sdk.tar.xz' | sha256sum --check
+          tar -xJf sdk.tar.xz "$sdk/x86_64/include" "$sdk/x86_64/bin/glslc" "$sdk/x86_64/bin/spirv-val"
+          echo "SDK=$RUNNER_TEMP/$sdk/x86_64" >> "$GITHUB_ENV"
+
+      - name: Build and test offline
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DVulkan_INCLUDE_DIR="$SDK/include" -DGLSLC="$SDK/bin/glslc" -DSPIRV_VAL="$SDK/bin/spirv-val"
+          cmake --build build --target rdna-infer test_phase4_cpu -j 2
+          ./build/test_phase4_cpu
+          python3 -m unittest discover -s tests -p "test_*.py"
+
+      - name: Package and check runtime dependencies
+        run: |
+          bash scripts/package_release.sh build dist
+          cd dist
+          sha256sum --check SHA256SUMS
+          tar -xzf rdna-infer-linux-x86_64.tar.gz
+          cd rdna-infer-linux-x86_64
+          sha256sum --check SHA256SUMS
+          python3 -S tools/pack_slab.py --help
+          for image in archlinux:base fedora:latest; do
+            docker run --rm -v "$PWD:/app:ro" "$image" bash -ec '
+              if command -v pacman >/dev/null; then
+                pacman -Syu --noconfirm --needed vulkan-icd-loader liburing gcc-libs
+              else
+                dnf install -y vulkan-loader liburing libstdc++
+              fi
+              deps=$(ldd -r /app/build/rdna-infer)
+              echo "$deps"
+              if grep -Eq "not found|undefined symbol" <<<"$deps"; then exit 1; fi'
+          done
+
+      - name: Publish checked assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/{rdna-infer-linux-x86_64.tar.gz,SHA256SUMS}
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes "Linux x86_64 with bundled Vulkan shaders. See the README for setup and hardware requirements." \
+              dist/{rdna-infer-linux-x86_64.tar.gz,SHA256SUMS}
+          fi

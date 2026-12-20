@@ -138,10 +138,16 @@ target_compile_definitions(vk_qsa_stress PRIVATE SHADER_DIR="${CMAKE_CURRENT_BIN
 
 add_library(rdna_engine STATIC src/vk_engine.cpp ${engine_shaders} ${selection})
 add_dependencies(rdna_engine expert_shader live_shader)
-target_compile_definitions(rdna_engine PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(rdna_engine PRIVATE probes ${URING_INCLUDE_DIR})
 target_link_libraries(rdna_engine PUBLIC rdna_core PRIVATE Vulkan::Vulkan ${URING_LIB})
 add_executable(rdna-infer src/main.cpp)
 target_link_libraries(rdna-infer PRIVATE rdna_core rdna_engine Vulkan::Vulkan ${URING_LIB})
+install(TARGETS rdna-infer RUNTIME DESTINATION build)
+install(FILES ${engine_shaders} ${selection} DESTINATION build)
+install(PROGRAMS scripts/safe_gpu_run.sh scripts/opencode_rdna.py DESTINATION scripts)
+install(FILES tools/pack_slab.py tools/benchmark_receipt.py DESTINATION tools)
+install(FILES LICENSE README.md STATUS.md DESTINATION .)
+install(DIRECTORY docs benchmarks DESTINATION . FILES_MATCHING
+        PATTERN "*.md" PATTERN "*.png" PATTERN "*.json")
 add_executable(test_prefill EXCLUDE_FROM_ALL tests/test_prefill.cpp)
 target_link_libraries(test_prefill PRIVATE rdna_engine)

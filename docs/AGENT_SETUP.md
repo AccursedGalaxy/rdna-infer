@@ -2,7 +2,7 @@
 
 > Read this guide and set up rdna-infer on my machine. Check what I already have, build it and run the CPU tests. Ask before changing system packages or downloading weights. If my hardware is compatible, help me run a short guarded prompt and give me the exact command to use next time.
 
-Run commands from the repository root. Start with a full Git clone if possible. No model or GPU is needed to compile and run the CPU tests. Inference has been verified on one RX 6800 XT with Mesa RADV and 32 GiB of RAM. Other cards are tracked in [Issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1).
+Run commands from the repository root or extracted release directory. Start with a full Git clone if possible. No model or GPU is needed to compile and run the CPU tests. Inference has been verified on one RX 6800 XT with Mesa RADV and 32 GiB of RAM. Other cards are tracked in [Issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1).
 
 ## Check the host
 
@@ -14,7 +14,7 @@ df -h .
 command -v cmake c++ glslc spirv-val python3
 ```
 
-The build requires Linux. Use the host's package manager to find the missing tools and development files. Show the user the proposed changes before installing. Leave system drivers, clocks and power settings alone.
+The build requires Linux. If using the binary archive, skip the build tools and CPU tests. Check `ldd -r build/rdna-infer` for missing libraries. Use the host's package manager to find the missing dependencies. Show the user the proposed changes before installing. Leave system drivers, clocks and power settings alone.
 
 | Step | What to look for |
 | --- | --- |
@@ -24,6 +24,8 @@ The build requires Linux. Use the host's package manager to find the missing too
 | Run the first prompt | Mesa RADV, `vulkaninfo`, Khronos Vulkan validation layers, CPU Tctl and GPU junction sensors, amdgpu VRAM counters |
 
 ## Build and test on CPU
+
+If you installed the [Linux binary archive](../README.md#quick-start), skip compilation and CPU tests. Keep the `.spv` files next to `build/rdna-infer` and continue with the guarded GPU check. The runtime needs no shader compiler.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

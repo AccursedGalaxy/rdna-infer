@@ -9,7 +9,7 @@ Build a small, bare-metal Vulkan inference engine in C++20 and GLSL (no `ggml`, 
 
 ## Architecture Pillars
 1. **Offline GPU-aligned weight slabs (`tools/pack_slab.py`):** Pack dense and per-layer routed experts (`bank0..bankN.slab`) into 4 KiB-aligned, Wave32-coalesced stripes so startup skips GGUF parsing and repacking.
-2. **Automatic GTT streaming & Zero-D2H 3-tier SLRU (`src/tiered_cache.hpp`, `src/io_uring_reader.hpp`):** Stream directly from `HOST_CACHED` GTT when banks fit, auto-pin overflow layers when slightly over Linux's 15.62 GiB GTT cap, or switch to an exclusive `VRAM L1 -> RAM/GTT L2 -> NVMe L3 (io_uring)` cache with zero device-to-host evictions (`d2h=0`).
+2. **Automatic GTT streaming & Zero-D2H 3-tier SLRU (`src/tiered_cache.hpp`, `src/io_uring_reader.hpp`):** Stream directly from `HOST_CACHED` GTT when banks fit, auto-pin overflow layers when slightly over Linux's 15.62 GiB GTT cap, or switch to a `VRAM L1 -> RAM/GTT L2 -> NVMe L3 (io_uring)` cache with zero device-to-host evictions (`d2h=0`).
 3. **Dual-horizon residual-guided prefetch (`src/route_prefetch.hpp`):** Run a side-effect-free router pass (`router` op 2) to prefetch `L+1` experts over PCIe and `L+2` experts from NVMe ahead of execution.
 4. **Adaptive-K exact n-gram self-speculation (`src/ngram_draft.hpp`, `src/spec_decode.hpp`):** Draft from prompt/history suffixes with zero extra weights, verify in one batched pass, and roll back GDN/QSA state without extra forward passes.
 5. **Host-resident KV & ACO-verified shaders (`shaders/`):** Keep KV history in host RAM, borrow expanded-KV VRAM during 122B long-context prefill, and verify every GLSL kernel against `VK_LAYER_KHRONOS_validation` and Mesa RADV ACO disassembly (`0` spills, `0` scratch bytes).

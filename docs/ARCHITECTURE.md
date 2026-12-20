@@ -2,7 +2,7 @@
 
 `rdna-infer` is a ~10K-line C++20 and GLSL Vulkan inference engine for running 35B to 122B Mixture-of-Experts coding models at 16K to 256K context on a single 16 GB AMD GPU and 32 GB of system RAM, with no ROCm stack and no kernel boot tweaks.
 
-On an RX 6800 XT (16 GB VRAM) with 32 GB DDR4, it reaches **97–104 tok/s** on 35B MoEs at 16K context (~3.3x faster than `llama.cpp` Vulkan) and **22.6–30.4 tok/s** on `Qwen3.5-122B-A10B` (~1.8–2.2x faster than `llama.cpp` Vulkan `moe-cache`), while keeping at least 2,048 MiB of device-wide VRAM free. Full measurements live in [BENCHMARKS.md](BENCHMARKS.md).
+On one RX 6800 XT with 32 GiB DDR4, the warm 16K Swift probe reached **97.6 tok/s**. The three-turn Qwen3.5-122B coding chat reached **22.6–25.1 tok/s** with speculation off. Both kept at least 2,048 MiB of device-wide VRAM free. See the [measurements and receipts](BENCHMARKS.md).
 
 ## 1. The bottleneck with large MoEs on consumer hardware
 
@@ -12,7 +12,7 @@ Common workarounds leave hardware idle:
 - **Static whole-layer offload (`-ncmoe`):** keeps entire layers on CPU, turning decode into a DDR4-bound CPU matvec (~4.6 tok/s on 122B).
 - **Naive GPU expert caching:** duplicates VRAM experts in host RAM (wasting half the host pool), stalls on demand misses, and copies evicted weights back over PCIe (D2H) even though read-only weights already sit on disk.
 
-`rdna-infer` uses an exclusive, zero-D2H memory hierarchy driven by lookahead routing hints and hand-tuned Vulkan compute shaders.
+`rdna-infer` uses a three-tier expert cache driven by lookahead routing hints and hand-tuned Vulkan compute shaders.
 
 ```mermaid
 flowchart LR
@@ -55,12 +55,12 @@ The engine selects its residency mode automatically from the model size, availab
 
 1. **Direct `HOST_CACHED` GTT streaming (35B `IQ3_XXS`):** When all expert banks fit inside host GTT, banks live in `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory and stream directly over PCIe on cache misses (~33 us submit overhead per chunk).
 2. **VRAM-pinned overflow (35B `IQ4_XS`):** `Swift-IQ4_XS` banks are 16.25 GiB, slightly above stock Linux's 15.62 GiB GTT cap on 32 GB RAM. The engine automatically pins the overflow layers in VRAM so the remaining banks fit in GTT without kernel boot parameters.
-3. **Exclusive 3-tier Zero-D2H SLRU (122B `IQ2_XXS`):** When banks exceed GTT + VRAM (30.09 GiB on 122B), [src/tiered_cache.hpp](../src/tiered_cache.hpp) switches to an exclusive three-tier hierarchy:
+3. **Three-tier expert cache (122B `IQ2_XXS`)** — The 30.09 GiB of expert weights exceed the available GTT and VRAM cache budget. [The planner](../src/tiered_cache.hpp) manages three tiers.
    - **L1 (VRAM):** O(1) Segmented LRU split 70% protected / 30% probationary. Promoting a slot is a pointer relink.
-   - **L2 (Host RAM + GTT):** Holds experts not currently in L1, fed by a persistent 4-thread AVX2 `CopyPool` (`stream_copy_4k`) to saturate DDR4 bandwidth.
+   - **L2 (Host RAM + GTT):** An expert occupies at most one of the two host pools. A copy can remain in RAM while the GPU uses it. Four AVX2 workers handle host copies.
    - **L3 (NVMe):** Read-only backing slabs accessed asynchronously via `io_uring` ([src/io_uring_reader.hpp](../src/io_uring_reader.hpp)), with a persistent 4-thread `pread` fallback when `io_uring` is unavailable.
 
-Because model weights are immutable, L1 evictions never copy data back over PCIe to host RAM (`d2h=0`). Either a copy still sits on NVMe (L3) or L2 already tracks it, leaving all PCIe bandwidth for incoming experts.
+Because model weights are immutable, L1 evictions never copy data back over PCIe to host RAM (`d2h=0`). The original stays on NVMe, so the GPU can reuse the slot immediately.
 
 ## 4. Dual-horizon zero-weight speculative prefetch
 
@@ -79,7 +79,7 @@ On the 3-turn 122B coding benchmark, dual-horizon prefetch cut CPU-side decode s
 ## 5. Host-resident KV and expanded-KV slot borrowing
 
 Long-context KV caches quickly crowd out expert cache slots on a 16 GB GPU. `rdna-infer` keeps KV history in host RAM and adapts per architecture:
-- **Sparse attention (`qwen4exp`):** Gathers only the top-K selected rows per step into GPU memory, freeing ~1.8 GiB of VRAM at 256K context and keeping decode at **91–94 tok/s at 128K**.
+- **Sparse attention (`qwen4exp`):** Gathers only the top-K selected rows per step into GPU memory, freeing ~1.8 GiB of VRAM at 256K context and keeping decode at **90.8–90.9 tok/s in the saved warm 128K probe**.
 - **Dense GQA (`qwen35moe`):** Prefill tiles dense attention in 4,096-row blocks sharing softmax probabilities across lanes. During decode, expanded KV stays in VRAM when it fits (cutting single-step KV expansion from `51.78 ms` to `0.04 ms`).
 - **Expanded-KV borrowing during 122K prefill:** During long-context prefill on 122B (`--ctx 147456`), the engine borrows **905 expert cache slots** from the expanded-KV VRAM buffer, cutting disk misses across a 122K coding prompt from `361,843` to `268,605` and speeding cold prefill from `943.6 s` to `874.2 s` (`139.4 tok/s`). Before decode begins, those slots are released and attention history is rebuilt cleanly.
 

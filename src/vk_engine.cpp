@@ -1094,7 +1094,8 @@ struct VkEngine::Impl : Compute {
             shader = "engine_" + shader;
         auto &pipeline = kernels[{shader, op, mode, columns, tile}];
         if (!pipeline) {
-            auto path = fs::path(SHADER_DIR) / (shader + ".spv");
+            static const auto shader_dir = fs::read_symlink("/proc/self/exe").parent_path();
+            auto path = shader_dir / (shader + ".spv");
             bool wave32 = name == "routed" || name == "moe" || name == "moe_gu" || name == "mmq" || name == "mmq4" ||
                           name == "mmq64" || name == "gdn_prepare" || name == "gdn_apply" ||
                           (name == "dense" && mode == 32);

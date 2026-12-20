@@ -1,0 +1,467 @@
+{
+  "schema_version": 1,
+  "workload": "Swift 16K cold prefill, cached edit and 16K/128K decode passes",
+  "hardware": {
+    "gpu": "AMD Radeon RX 6800 XT",
+    "vram_mib": 16368,
+    "mesa": "26.2.5-arch1.1",
+    "cpu": "AMD Ryzen 7 5800X",
+    "ram_gib": 32,
+    "nvme": "Samsung 980 PRO 1 TB",
+    "mclk_mhz": 1000
+  },
+  "runs": [
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "prefill",
+        "runs/phase1b",
+        "runs/phase2-deep-context/16.txt",
+        "--chunk",
+        "256",
+        "--timed",
+        "--logits",
+        "runs/phase3-prefill-sprint1/bench-256.uMB06g/cold.bin"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 16384,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2226.8046875,
+      "peak_vram_mib": 14141.1953125,
+      "peak_junction_c": 86,
+      "peak_cpu_c": 71.125,
+      "case": "cold",
+      "source_sha256": {
+        "cold.log": "714fec876c80b0dc8394a050c4d1c6d8753d035d891ba1fcead4f16560730988",
+        "cold.aco": "e3d2d55019ad7a2b22adbdfeca4f720015fc769548c3041e042d534ab3ab7a69",
+        "cold.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"prefill_ms": 12384.570226, "ttft_ms": 12384.570226, "prefill_tok_s": 1322.9365, "load_ms": 0.0, "prefill_tokens": 16384, "cached_prefix_tokens": 0}
+      ]
+    },
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "prefill",
+        "runs/phase1b",
+        "../vk-evolve/runs/local-daily/evidence/deep-nodraft/late-tokens.json",
+        "--load-ckpt",
+        "/tmp/prefix16",
+        "--chunk",
+        "256",
+        "--timed",
+        "--logits",
+        "runs/phase3-prefill-sprint1/bench-256.uMB06g/edit.bin"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 16384,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2240.7109375,
+      "peak_vram_mib": 14127.2890625,
+      "peak_junction_c": 85,
+      "peak_cpu_c": 70.125,
+      "case": "edit",
+      "source_sha256": {
+        "edit.log": "649487d9df4f35ca1650433818097daa5158324409bf9d59b23e8159d1e66f66",
+        "edit.aco": "6cb3da1134ec1c8cec949eed03b4544e605b07ab1d2eed93867c8f2cb7ba9d9b",
+        "edit.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"prefill_ms": 3442.571249, "ttft_ms": 3490.351718, "prefill_tok_s": 1186.0321, "load_ms": 47.780469, "prefill_tokens": 4083, "cached_prefix_tokens": 12301}
+      ]
+    },
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "prefill",
+        "runs/phase1b",
+        "runs/phase2-deep-context/16.txt",
+        "--chunk",
+        "256",
+        "--timed",
+        "--logits",
+        "runs/phase3-prefill-sprint1/bench-256.koXeaW/cold.bin"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 16384,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2244.19140625,
+      "peak_vram_mib": 14123.80859375,
+      "peak_junction_c": 89,
+      "peak_cpu_c": 76.125,
+      "case": "cold",
+      "source_sha256": {
+        "cold.log": "7430aa08125579cb4f3874ad2dfdb5262f239968a9fc1c86bddd560a2f46a9c6",
+        "cold.aco": "b6862974d76f0a3404706ad6d59e8ca5eeb7a02db66a6b6586a3a55bc8e9ed1c",
+        "cold.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"prefill_ms": 12288.447686, "ttft_ms": 12288.447686, "prefill_tok_s": 1333.2848, "load_ms": 0.0, "prefill_tokens": 16384, "cached_prefix_tokens": 0}
+      ]
+    },
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "prefill",
+        "runs/phase1b",
+        "../vk-evolve/runs/local-daily/evidence/deep-nodraft/late-tokens.json",
+        "--load-ckpt",
+        "/tmp/prefix16",
+        "--chunk",
+        "256",
+        "--timed",
+        "--logits",
+        "runs/phase3-prefill-sprint1/bench-256.koXeaW/edit.bin"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 16384,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2241.50390625,
+      "peak_vram_mib": 14126.49609375,
+      "peak_junction_c": 86,
+      "peak_cpu_c": 78.75,
+      "case": "edit",
+      "source_sha256": {
+        "edit.log": "f387b64186139a1a8dce563a2f713be635047619cd9ca36d90065ab404f49df9",
+        "edit.aco": "c33da40e30dd66fe1bd7f1f8dc9d0a364288e0e831bfeb22250af2ff7603ef68",
+        "edit.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"prefill_ms": 3457.884874, "ttft_ms": 3510.393301, "prefill_tok_s": 1180.7796, "load_ms": 52.508427, "prefill_tokens": 4083, "cached_prefix_tokens": 12301}
+      ]
+    },
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "prefill",
+        "runs/phase1b",
+        "runs/phase2-deep-context/16.txt",
+        "--chunk",
+        "256",
+        "--timed",
+        "--logits",
+        "runs/phase3-prefill-sprint1/bench-256.cWARWm/cold.bin"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 16384,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2244.79296875,
+      "peak_vram_mib": 14123.20703125,
+      "peak_junction_c": 89,
+      "peak_cpu_c": 73.875,
+      "case": "cold",
+      "source_sha256": {
+        "cold.log": "49a67682373c38f214cacd44d64ceaafe24f4fe709457f9e7bab6e6da624192c",
+        "cold.aco": "682bdaa85cdaf7e5674014ffe09d5ada430f26687c01a1ab64f42080c622ca55",
+        "cold.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"prefill_ms": 12315.516076, "ttft_ms": 12315.516076, "prefill_tok_s": 1330.3543, "load_ms": 0.0, "prefill_tokens": 16384, "cached_prefix_tokens": 0}
+      ]
+    },
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "prefill",
+        "runs/phase1b",
+        "../vk-evolve/runs/local-daily/evidence/deep-nodraft/late-tokens.json",
+        "--load-ckpt",
+        "/tmp/prefix16",
+        "--chunk",
+        "256",
+        "--timed",
+        "--logits",
+        "runs/phase3-prefill-sprint1/bench-256.cWARWm/edit.bin"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 16384,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2240.79296875,
+      "peak_vram_mib": 14127.20703125,
+      "peak_junction_c": 88,
+      "peak_cpu_c": 71.5,
+      "case": "edit",
+      "source_sha256": {
+        "edit.log": "dfadb7580fa143ea624f37678dfb95d9e0b8217247f9638e6558e9dbee061615",
+        "edit.aco": "50396d702cff80195b141567128d4ee5c9df6461b3560668602f13908306d68d",
+        "edit.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"prefill_ms": 3429.883922, "ttft_ms": 3479.208882, "prefill_tok_s": 1190.4193, "load_ms": 49.32496, "prefill_tokens": 4083, "cached_prefix_tokens": 12301}
+      ]
+    },
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "bench",
+        "runs/phase1b",
+        "runs/phase2-deep-context/c16",
+        "runs/phase2-deep-context/c16",
+        "79"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 16384,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2559.34375,
+      "peak_vram_mib": 13808.65625,
+      "peak_junction_c": 73,
+      "peak_cpu_c": 84.0,
+      "case": "decode",
+      "source_sha256": {
+        "decode16.log": "4399f426f0f48186f311d0f53335d2ca926a01fa22c7a1a04bf11e302a7e7a82",
+        "decode16.aco": "bfcdab4aa366d0edf50daa7e61baedad33cd4cc5f346a1c174e1a6efa0f71358",
+        "decode16.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"decode_tokens": 79, "step_ms": [25.266517, 21.421765, 15.763386, 15.457292, 15.818747, 16.840502, 15.32104, 15.430502, 13.180842, 12.787795, 15.007056, 14.040603, 13.872901, 12.083236, 13.438365, 13.304993, 13.015698, 14.309577, 12.622133, 12.951727, 12.611953, 11.551209, 12.172768, 11.972094, 12.39242, 12.796536, 12.37553, 12.37653, 12.151337, 12.100787, 11.609939, 10.907019, 11.259765, 11.599549, 11.936994, 12.722715, 11.025331, 12.524642, 10.827028, 11.484588, 12.250508, 10.86099, 11.094442, 11.539388, 11.266624, 11.710541, 11.143213, 10.597256, 11.855733, 11.069432, 10.638066, 11.569869, 10.725928, 10.27787, 10.984132, 12.949808, 21.833089, 12.556592, 12.642084, 11.714821, 10.8945, 11.845413, 12.816935, 12.239969, 11.282535, 11.603639, 11.438767, 12.40606, 11.098583, 10.626616, 11.285905, 11.876902, 11.350005, 11.897453, 10.844538, 10.98722, 21.573447, 11.129123, 11.139103], "decode_ms": 1007.95051, "decode_tok_s": 78.37686395932276},
+        {"decode_tokens": 79, "step_ms": [12.794876, 11.328776, 10.367922, 10.505424, 9.901226, 10.345092, 10.425163, 9.898926, 10.341912, 9.976197, 10.129629, 10.371623, 9.859635, 10.312352, 10.492244, 9.806635, 10.421703, 9.939567, 10.396342, 10.441073, 9.895096, 10.417223, 9.949087, 10.410932, 10.288871, 9.731875, 10.496004, 10.23625, 10.120439, 10.323212, 9.906626, 10.410313, 10.442803, 9.895956, 10.417413, 9.902277, 10.436203, 10.380092, 9.926546, 10.397313, 9.922126, 10.365862, 10.347322, 9.930436, 10.426813, 10.555784, 9.919486, 10.363122, 9.907276, 10.20942, 10.479343, 9.908956, 10.366963, 9.918496, 10.321662, 10.420603, 9.910356, 10.321142, 10.17919, 10.127579, 10.414033, 9.929546, 10.308702, 10.427464, 9.870735, 10.337762, 9.925326, 10.359653, 10.322962, 9.915546, 10.26687, 9.916686, 10.349252, 10.324402, 9.754184, 10.456624, 10.17567, 10.116178, 10.394423], "decode_ms": 809.508803, "decode_tok_s": 97.59004436669481},
+        {"decode_tokens": 79, "step_ms": [11.720211, 11.163103, 10.829749, 10.017858, 10.428562, 10.416314, 9.914166, 10.401743, 9.928486, 10.370423, 10.414552, 9.921507, 10.413073, 10.559195, 9.857185, 10.338141, 9.887736, 10.313472, 10.415003, 9.876606, 10.361582, 9.923156, 10.331402, 10.398172, 9.923627, 10.300541, 10.19164, 10.15834, 10.348072, 9.939216, 10.399563, 10.467614, 9.907016, 10.416443, 9.945556, 10.372772, 10.449423, 9.943376, 10.415243, 9.924447, 10.210609, 10.415893, 9.956547, 10.412572, 10.592566, 9.878736, 10.374952, 9.938756, 10.365973, 10.356372, 9.885646, 10.334752, 9.927836, 10.312942, 10.445043, 9.920986, 10.331942, 10.261051, 10.030227, 10.334312, 9.915286, 10.343912, 10.427143, 9.876735, 10.366702, 9.886066, 10.465203, 10.410183, 9.906986, 10.381332, 9.943277, 10.351452, 10.374603, 9.915496, 10.415323, 10.550475, 9.920076, 10.360842, 9.927567], "decode_ms": 809.330658, "decode_tok_s": 97.61152530070102}
+      ]
+    },
+    {
+      "engine": "vk_slice",
+      "commit_sha": null,
+      "command": [
+        "./scripts/safe_gpu_run.sh",
+        "--timeout",
+        "1200",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "3",
+        "--",
+        "build/rdna-infer",
+        "bench",
+        "runs/phase1b",
+        "runs/phase2-deep-context/c128",
+        "runs/phase2-deep-context/c128",
+        "64"
+      ],
+      "environment": {
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 131008,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2550.9921875,
+      "peak_vram_mib": 13817.0078125,
+      "peak_junction_c": 72,
+      "peak_cpu_c": 73.25,
+      "case": "decode",
+      "source_sha256": {
+        "decode128.log": "053efda0dd0e91d18aea8e833d905e3e4e5eddbca3b5dc507f8a470687abe6a5",
+        "decode128.aco": "f544c1a3cf53da085cab81111ab469aacdba4ebd1442081c821eb79a547c6c57",
+        "decode128.clock": "e66d1020b349b4fb01d43d9821ecbceb864697bdf9fa8264b1f2b3776e777465",
+        "check.sh": "e539a15bebc0eea6146b87aef0ec0dc08c47b970ba20cb540a7c270fc5de4b78"
+      },
+      "turns": [
+        {"decode_tokens": 64, "step_ms": [26.450283, 20.587671, 18.656936, 16.969642, 17.789794, 18.016457, 16.403254, 16.331924, 16.249022, 16.613088, 16.316303, 14.637571, 16.525596, 18.27083, 17.620341, 15.498523, 17.692462, 14.536479, 14.928805, 15.38603, 14.769522, 15.921628, 14.980825, 13.859909, 13.971322, 16.217662, 14.234935, 15.830467, 13.766978, 15.278829, 13.17383, 17.691532, 14.054963, 13.407943, 15.775326, 13.798229, 13.83395, 15.491252, 14.228375, 12.817385, 11.964014, 12.684364, 12.42176, 13.645297, 12.699304, 11.848342, 12.161826, 11.770302, 12.44048, 11.763421, 11.947823, 12.46739, 13.87198, 13.93619, 12.589183, 12.945457, 12.031615, 12.110446, 11.835082, 11.442327, 12.580312, 11.604609, 11.587449, 10.959539], "decode_ms": 933.894385, "decode_tok_s": 68.53023321261323},
+        {"decode_tokens": 64, "step_ms": [13.492474, 11.851331, 11.453016, 10.717397, 11.174363, 11.122673, 10.655845, 11.016521, 11.132493, 10.622765, 11.095152, 11.155763, 10.610525, 10.9971, 11.159633, 10.618476, 11.130902, 11.239354, 10.595245, 11.014341, 11.168703, 10.751597, 11.151213, 10.906279, 10.94209, 11.041971, 10.598685, 11.128533, 11.134082, 10.720397, 11.101092, 11.128802, 10.658826, 11.124462, 11.0198, 10.611355, 11.085662, 11.151413, 10.613464, 11.104062, 11.024661, 10.630235, 11.00763, 11.135142, 10.709486, 11.157283, 11.050711, 10.650356, 11.097872, 11.206103, 10.672766, 11.069102, 11.130403, 10.687076, 11.170552, 11.261004, 10.642846, 11.054131, 11.199323, 10.705526, 11.089322, 10.95705, 10.821908, 11.068772], "decode_ms": 705.197117, "decode_tok_s": 90.7547669398654},
+        {"decode_tokens": 64, "step_ms": [13.321643, 11.967333, 11.047761, 11.158873, 11.093612, 10.516113, 11.054142, 10.99446, 10.656506, 11.160502, 11.288545, 10.557134, 11.085522, 11.205003, 10.709917, 11.110152, 11.161843, 10.696216, 11.164863, 10.817798, 10.91263, 11.02087, 10.624966, 11.108742, 11.155753, 10.629445, 11.118012, 11.0105, 10.620295, 11.088721, 11.083962, 10.638645, 11.118192, 11.094981, 10.667146, 10.94498, 11.138092, 10.660836, 11.142153, 11.105891, 10.634706, 11.122782, 11.197454, 10.610915, 11.058631, 11.147372, 10.611875, 11.068471, 11.253164, 10.591285, 11.133982, 11.164263, 10.691747, 11.107381, 10.799988, 10.865409, 11.024951, 10.613435, 11.141143, 11.141662, 10.703597, 11.073612, 11.01233, 10.635186], "decode_ms": 704.058091, "decode_tok_s": 90.90159010756969}
+      ]
+    },
+    {
+      "engine": "llama.cpp",
+      "commit_sha": "9a0a0c97b0614a1ac773eb3f7a5e36392bb3fea5",
+      "command": [
+        "./benchmarks/safe_gpu_run.sh",
+        "--timeout",
+        "240",
+        "--max-junction",
+        "95",
+        "--cooldown",
+        "6",
+        "--",
+        "$REFERENCE/runs/local-daily/bin/llama-server",
+        "-m",
+        "$REFERENCE/models/qwen4-lab/iq3/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "--ple",
+        "$REFERENCE/models/qwen4-lab/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "60669",
+        "--api-key-file",
+        "$KEY_FILE",
+        "--alias",
+        "coding",
+        "-c",
+        "262144",
+        "-ncmoe",
+        "12",
+        "-dev",
+        "Vulkan0",
+        "-ngl",
+        "99",
+        "-lzm",
+        "on",
+        "-fit",
+        "off",
+        "-np",
+        "1",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-ctxcp",
+        "14",
+        "-cms",
+        "6144",
+        "-cram",
+        "0",
+        "--cache-prompt",
+        "-b",
+        "1024",
+        "-ub",
+        "1024",
+        "-tb",
+        "2",
+        "-t",
+        "2",
+        "--poll",
+        "0",
+        "--offline",
+        "--no-webui",
+        "--no-mmproj",
+        "--jinja",
+        "--no-context-shift",
+        "--no-warmup",
+        "-lv",
+        "4"
+      ],
+      "environment": {
+        "VK_QSA_HISTORY": "1",
+        "LLAMA_SERVER_MID_CHECKPOINTS": "1",
+        "LD_LIBRARY_PATH": "$REFERENCE/runs/local-daily/lib"
+      },
+      "model": "Swift-Qwen4-35B-A3B",
+      "quant": "IQ3_XXS",
+      "context_tokens": 262144,
+      "power_profile": "auto",
+      "min_free_vram_mib": 2219.23046875,
+      "peak_vram_mib": 14148.76953125,
+      "peak_junction_c": 79.0,
+      "peak_cpu_c": 76.25,
+      "source_sha256": {
+        "cold.json": "89ae1aed56aecc74cd62bc0643de8ee3d2faf6dc94c5f428ee3da306ebecb9e2",
+        "late.json": "0d4bc48f34bd3dafeaf6782825957d083331434fc66137dfeca8f7e7d8c70a77",
+        "server.log": "f20ace32e7194bac3b5568d4775b538d27aa621ed4147e7d53864d999489d06c",
+        "start.json": "96906b46aff51d8e7e2db78c6bdc852a2fb290a9c8885bdfcf65804c5fff783d",
+        "samples.jsonl": "0316b0a04dbe244c7efa11df83f28b75aea7dd3a15ce1a7d9194afbb86055021"
+      },
+      "turns": [
+        {"prefill_tokens": 16384, "cached_prefix_tokens": 0, "prefill_ms": 17781.738, "decode_tokens": 80, "decode_ms": 2715.662, "decode_tok_s": 29.090512736857534},
+        {"prefill_tokens": 4083, "cached_prefix_tokens": 12301, "prefill_ms": 4376.271, "decode_tokens": 58, "decode_ms": 1939.138, "decode_tok_s": 29.39450415597033}
+      ]
+    }
+  ]
+}

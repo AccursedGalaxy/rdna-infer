@@ -1,31 +1,40 @@
 # rdna-infer
 
-Bare-metal C++20 Vulkan inference engine for running large Mixture-of-Experts coding models (35B to 122B) at long context (16K to 256K) on a single 16 GB AMD GPU.
+**One 16 GB RX 6800 XT and 32 GB of system RAM** ran Qwen3.5-122B MoE (`IQ2_XXS`) at **24.1 tokens/s** and Swift-35B MoE (`IQ3_XXS`) at **102.3 tokens/s** median decode. Pure Vulkan on Mesa RADV, with no ROCm or kernel boot tweaks.
+
+For 122B, a three-tier VRAM/RAM/NVMe cache uses segmented LRU (SLRU) in VRAM, router prefetch two layers ahead and zero GPU-to-host eviction traffic (`d2h=0`).
+
+[![Median decode on one RX 6800 XT, in tokens per second. Swift 35B reached 102.3 with rdna-infer and 33.6 with llama.cpp. Qwen3.5 122B reached 24.1 and 12.1 respectively.](docs/decode-speed.png)](docs/BENCHMARKS.md)
+
+| Hardware | Memory | Status |
+| --- | --- | --- |
+| RX 6800 XT (RDNA 2) | 16 GB VRAM + 32 GB RAM + NVMe | Verified on one Linux machine |
+| Other RDNA 2, RDNA 3 and RDNA 4 cards | Minimums unknown | Unverified · [Testers wanted in issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1) |
+
+The [122B coding chat](benchmarks/receipts/qwen35-122b-chat.json) started with 4,407 tokens in a 16K context. The [Swift OpenCode bug fix](benchmarks/receipts/swift-opencode.json) used a 262K limit. Each bar is a median across turns. See [benchmark methods](docs/BENCHMARKS.md#reading-the-chart), [receipt coverage](benchmarks/README.md) and [how the cache works](docs/ARCHITECTURE.md).
 
 **Give your coding agent this prompt**
 
 > Set up https://github.com/AccursedGalaxy/rdna-infer on this machine. Follow [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md), check my hardware, build and run the CPU tests. Ask before installing packages or downloading weights. If the GPU is compatible, help me run a short guarded prompt.
 
-You can build and run the offline tests on Linux without a GPU. Inference requires AMD Mesa RADV. The RX 6800 XT is the verified card. See [Issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1) for other GPUs.
+You can build and run the offline tests on Linux without a GPU. Inference requires AMD Mesa RADV.
 
 ## Benchmarks
 
-[![Median decode on one RX 6800 XT, in tokens per second. Swift 35B reached 102.3 with rdna-infer and 33.6 with llama.cpp. Qwen3.5 122B reached 24.1 and 12.1 respectively.](docs/decode-speed.png)](docs/BENCHMARKS.md)
-
-Each pair used the same weights and task. The chart shows [median decode speed across all turns](docs/BENCHMARKS.md#reading-the-chart). The 35B task was an OpenCode bug fix. The 122B task was a three-turn coding chat with `--no-spec` on rdna-infer and a 6,144 MiB MoE cache on llama.cpp.
-
 All results come from one RX 6800 XT (`gfx1030`, 16,368 MiB VRAM, PCIe 4.0 x16) with a Ryzen 7 5800X, 32 GiB DDR4, NVMe SSD and Mesa 26.2.5-arch1.1 (1,000 MHz MCLK). The system used the stock 15.62 GiB GTT cap and kept at least 2,048 MiB of VRAM free.
 
-| Model & Workload | Decode | Code-Edit Decode | Prefill | `llama.cpp` Baseline | Min Free VRAM |
-| --- | ---: | ---: | ---: | --- | ---: |
-| `Qwen3.5-122B` (`IQ2_XXS`, 4.4K 3-turn) | **22.6–25.1 tok/s** | **30.4 tok/s** | 169 tok/s | 11.4–12.7 tok/s (**1.82x** total) | 2,359 MiB |
-| `Qwen3.5-122B` (`IQ2_XXS`, 122K ctx) | **16.3–17.7 tok/s** | — | 139 tok/s | — | 2,426 MiB |
-| `Swift-35B` (`IQ3_XXS`, OpenCode 262K limit) | **98.6–103.6 tok/s** | — | 10.7K in 8.26 s | 32.9–33.9 tok/s (**3.0×** median decode) | 2,690 MiB |
-| `Swift-35B` (`IQ4_XS`, OpenCode 262K limit) | **77.6–86.9 tok/s** | **170.5 tok/s** | 10.7K in 12.2 s | 32.9–33.9 tok/s (`IQ3_XXS`, **1.89x** wall) | 2,686 MiB |
-| `Swift-35B` (`IQ3_XXS`, 16K / 128K) | **97–101** / **91–94 tok/s** | — | 1,330 tok/s | 29.4 tok/s at 16K (**~3.3x** decode) | 2,227 MiB |
-| `Ornith-1.5-35B` (`Q4_K_M`, 4K / edit) | **95–98 tok/s** | **130.4 tok/s** | 1,287 tok/s | — | 2,226 MiB |
+| Model & workload | Decode (tokens/s) | Prompt processing | `llama.cpp` decode | Min free VRAM | Evidence |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Qwen3.5-122B `IQ2_XXS`, three turns, speculation off | **22.6–25.1** | 26.02 s to first token | 11.4–12.7 | 2,359 MiB | [JSON](benchmarks/receipts/qwen35-122b-chat.json) |
+| Qwen3.5-122B `IQ2_XXS`, 122K | **16.3–17.7** | 139 tokens/s | — | 2,426 MiB | [JSON](benchmarks/receipts/qwen35-122b-122k.json) |
+| Swift-35B `IQ3_XXS`, OpenCode | **98.6–103.6** | 10.7K file read, 8.26 s to first token | 32.9–33.9 | 2,690 MiB | [JSON](benchmarks/receipts/swift-opencode.json) |
+| Swift-35B `IQ4_XS`, OpenCode | **77.6–86.9** | 10.7K file read, 12.20 s to first token | — | 2,686 MiB | [JSON](benchmarks/receipts/swift-opencode.json) |
+| Swift-35B `IQ3_XXS`, 16K / 128K warm probes | **97.6 / 90.8–90.9** | 1,330 tokens/s at 16K | 29.4 at 16K | 2,227 MiB | [JSON](benchmarks/receipts/swift-probes.json) |
+| Ornith-1.5-35B `Q4_K_M`, 4K | **95.0** | 1,287 tokens/s | — | 2,226 MiB | [Historical only](benchmarks/README.md#missing-runs) |
 
-- **Agentic coding (Terminal-Bench 2.1, 5 uncapped tasks, OpenCode 2.5.1):** 4-bit `Swift-35B (IQ4_XS)` solved **4/5** tasks (14/21 checks) in **3.4 min** avg (85.5 tok/s weighted, 120.7 peak). `Qwen3.5-122B (IQ2_XXS)` solved **3/5** tasks with the highest check count (**17/21**) in **15.3 min** avg (22.4 tok/s). `Ornith-1.5-35B (Q4_K_M)` solved **3/5** tasks (16/21 checks) in **4.3 min** avg.
+See the [three-turn code-edit results](docs/BENCHMARKS.md#3-adaptive-k-n-gram-self-speculation-on-code-edits-3-turn-refactor-temp0) separately. Their raw logs are incomplete.
+
+- **[Terminal-Bench 2.1](benchmarks/receipts/terminal-bench.json)** (five tasks, OpenCode 2.5.1) — 4-bit `Swift-35B (IQ4_XS)` solved **4/5** tasks (14/21 checks) in **3.4 min** avg (85.5 tok/s weighted, 120.7 peak). `Qwen3.5-122B (IQ2_XXS)` solved **3/5** tasks with the highest check count (**17/21**) in **15.3 min** avg (22.4 tok/s). `Ornith-1.5-35B (Q4_K_M)` solved **3/5** tasks (16/21 checks) in **4.3 min** avg.
 - **Verification:** Every kernel and model path passed `VK_LAYER_KHRONOS_validation` (`val_errors=0`, `non_finite=0`), Mesa RADV ACO checks (`0` spilled SGPRs/VGPRs, `0` scratch bytes), and bit-exact greedy parity against pinned references.
 - Full methodology, per-turn breakdowns, thermals, and all 6 benchmark tables live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -37,11 +46,31 @@ All results come from one RX 6800 XT (`gfx1030`, 16,368 MiB VRAM, PCIe 4.0 x16) 
 
 ## Quick start
 
-### 1. Build and run offline tests
+### 1a. Install the Linux x86_64 build
+
+Check the [latest release](https://github.com/AccursedGalaxy/rdna-infer/releases/latest) for `rdna-infer-linux-x86_64.tar.gz`. **v0.1.1 is source only.** If the archive is missing, use step 1b.
+
+Use an empty directory on an AVX2-capable Linux host. The release targets Ubuntu 24.04 or newer and current Arch and Fedora. It needs the Vulkan loader, a recent Mesa RADV driver, liburing 2, glibc and the standard C++ runtime. The guard uses Bash 5+, `flock`, `setsid`, CPU Tctl and GPU junction sensors. The compiled SPIR-V files ship beside the executable. Keep them together when moving the directory.
+
+```sh
+base=https://github.com/AccursedGalaxy/rdna-infer/releases/latest/download && curl -fsSL "$base/rdna-infer-linux-x86_64.tar.gz" -o rdna-infer-linux-x86_64.tar.gz && curl -fsSL "$base/SHA256SUMS" -o SHA256SUMS && sha256sum -c SHA256SUMS && tar -xzf rdna-infer-linux-x86_64.tar.gz && cd rdna-infer-linux-x86_64
+```
+
+With a compatible packed model, set `BUNDLE` to its directory. [Check the GPU and sensors](docs/AGENT_SETUP.md#check-the-gpu-before-packing) first and install the Khronos validation layer for this check. For a GGUF, go to step 2.
+
+```sh
+./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
+  ./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
+  -p "Write a C function that returns the larger of two integers." --max-tokens 64 --no-think --stats --validate
+```
+
+### 1b. Build from source instead
 
 Use a full Git clone for the benchmark tests. You need Linux, CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, `liburing` development files, `glslc`, `spirv-val` and Python 3. See the [setup guide](docs/AGENT_SETUP.md) for shader tool versions and driver checks.
 
 ```sh
+git clone https://github.com/AccursedGalaxy/rdna-infer.git
+cd rdna-infer
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target rdna-infer test_phase4_cpu -j 2
 ./build/test_phase4_cpu
@@ -101,7 +130,7 @@ Use `--effort high` for more reasoning or `--no-daemon` to release VRAM on exit.
 The engine uses the Vulkan C API directly. It needs no `ggml`, runtime GGUF loader, ROCm stack or kernel boot tweaks.
 
 - **Offline packed slabs (`tools/pack_slab.py`):** Converts GGUF tensors into 4 KiB-aligned, Wave32-coalesced dense and per-layer expert slabs so startup skips GGUF parsing and repacking.
-- **Zero-D2H 3-tier cache (`src/tiered_cache.hpp`, `src/io_uring_reader.hpp`):** Models that fit in GTT stream directly over PCIe; larger models use an exclusive `VRAM L1 (SLRU) -> RAM/GTT L2 (AVX2 CopyPool) -> NVMe L3 (io_uring)` hierarchy with zero device-to-host evictions (`d2h=0`).
+- **Zero-D2H 3-tier cache (`src/tiered_cache.hpp`, `src/io_uring_reader.hpp`):** Models that fit in GTT stream directly over PCIe; larger models use a `VRAM L1 (SLRU) -> RAM/GTT L2 (AVX2 CopyPool) -> NVMe L3 (io_uring)` hierarchy with zero device-to-host evictions (`d2h=0`).
 - **Dual-horizon prefetch (`src/route_prefetch.hpp`):** Runs a side-effect-free router pass on the current residual to prefetch `L+1` experts over PCIe (~80% recall) and `L+2` experts from NVMe (~72% recall) ahead of execution.
 - **Adaptive-K n-gram self-speculation (`src/ngram_draft.hpp`, `src/spec_decode.hpp`):** Enabled by default (`--spec-max-k 8`, disable with `--no-spec`). Drafts from prompt and history suffixes with zero extra weights, verifies batches in one pass, and rolls back GDN state without extra forward passes. Greedy output is byte-identical to `--no-spec`.
 - **Host-resident KV & ACO-verified shaders (`shaders/`):** Keeps KV history in host RAM, borrows expanded-KV VRAM as extra expert cache during 122B long-context prefill, and compiles every GLSL kernel to SPIR-V checked against Mesa RADV ACO disassembly.

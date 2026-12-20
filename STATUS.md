@@ -1,7 +1,7 @@
 # Status: `rdna-infer`
 
 - **state:** v0.1 launch-ready on `main`. Verified 35B (`Swift-Qwen4-35B-A3B`, `Ornith-1.5-35B`) and 122B (`Qwen3.5-122B-A10B`) MoE inference on a 16 GB RX 6800 XT + 32 GiB RAM (`val_errors=0`, `0` ACO spills, bit-exact greedy parity, `>= 2,048 MiB` free VRAM). Full numbers in `docs/BENCHMARKS.md`.
-- **next:** Add support for more MoE architectures beyond `qwen4exp` and `qwen35moe`.
+- **next:** Review the Linux x86_64 release archive and benchmark receipts. Recover missing measurements before extending model support.
 - **backlog:**
   - **Priority 1 — More model support:** Add popular MoE architectures beyond `qwen4exp` / `qwen35moe` so users can drop in their preferred open-weight models.
   - **Priority 2 — More GPU support (community-tested):** Verify RDNA3/4 and add Wave32 fallback in `qsa.comp` for NVIDIA/Intel Vulkan once testers with those GPUs are available.
