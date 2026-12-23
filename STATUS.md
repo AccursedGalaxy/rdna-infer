@@ -1,8 +1,8 @@
 # Status: `rdna-infer`
 
-- **state:** v0.1 launch-ready on `main`. Verified 35B (`Swift-Qwen4-35B-A3B`, `Ornith-1.5-35B`) and 122B (`Qwen3.5-122B-A10B`) MoE inference on a 16 GB RX 6800 XT + 32 GiB RAM (`val_errors=0`, `0` ACO spills, bit-exact greedy parity, `>= 2,048 MiB` free VRAM). Full numbers in `docs/BENCHMARKS.md`.
+- **state:** v0.2.0 shipped on `main` (including prebuilt Linux x86_64 tarball). Verified 35B (`Swift-Qwen4-35B-A3B`, `Ornith-1.5-35B`), 95B (`NemoChonk-Nano-95B` `UD-IQ2_XXS` and streamed `UD-Q4_K_XL` MXFP4 + optional MTP), and 122B (`Qwen3.5-122B-A10B`) MoE inference on a 16 GB RX 6800 XT + 32 GiB RAM (`val_errors=0`, `0` ACO spills, bit-exact greedy parity, `>= 2,048 MiB` free VRAM). `scripts/safe_gpu_run.sh` is now opt-in rather than a hard C++ runtime gate. Full numbers in `docs/BENCHMARKS.md`.
 - **Nano:** NemoChonk Nano supports text inference with UD-IQ2_XXS and UD-Q4_K_XL, including the optional MTP companion. The Q4 pack streams MXFP4 experts from NVMe when they miss both memory caches.
-- **next:** Review the Linux x86_64 release archive and Nano benchmark receipts. Document the 512-token case where the Vulkan reference chose different tokens in serial and batched decode.
+- **next:** Add NemoChonk Nano JSON receipts under `benchmarks/receipts/` and document the 512-token case where the Vulkan reference chose different tokens in serial and batched decode.
 - **backlog:**
   - **Priority 1 — More model support:** Add popular MoE architectures beyond `qwen4exp`, `qwen35moe` and `nemochonk`.
   - **Priority 2 — More GPU support (community-tested):** Verify RDNA3/4 and add Wave32 fallback in `qsa.comp` for NVIDIA/Intel Vulkan once testers with those GPUs are available.

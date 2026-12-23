@@ -15,7 +15,7 @@ The [122B coding chat](benchmarks/receipts/qwen35-122b-chat.json) started with 4
 
 **Give your coding agent this prompt**
 
-> Set up https://github.com/AccursedGalaxy/rdna-infer on this machine. Follow [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md), check my hardware, build and run the CPU tests. Ask before installing packages or downloading weights. If the GPU is compatible, help me run a short guarded prompt.
+> Set up https://github.com/AccursedGalaxy/rdna-infer on this machine. Follow [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md), check my hardware, build and run the CPU tests. Ask before installing packages or downloading weights. If the GPU is compatible, help me run a short prompt.
 
 You can build and run the offline tests on Linux without a GPU. Inference requires AMD Mesa RADV.
 
@@ -50,19 +50,18 @@ See the [three-turn code-edit results](docs/BENCHMARKS.md#3-adaptive-k-n-gram-se
 
 ### 1a. Install the Linux x86_64 build
 
-Check the [latest release](https://github.com/AccursedGalaxy/rdna-infer/releases/latest) for `rdna-infer-linux-x86_64.tar.gz`. **v0.1.1 is source only.** If the archive is missing, use step 1b.
+Download `rdna-infer-linux-x86_64.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/AccursedGalaxy/rdna-infer/releases/latest) (v0.2.0+).
 
-Use an empty directory on an AVX2-capable Linux host. The release targets Ubuntu 24.04 or newer and current Arch and Fedora. It needs the Vulkan loader, a recent Mesa RADV driver, liburing 2, glibc and the standard C++ runtime. The guard uses Bash 5+, `flock`, `setsid`, CPU Tctl and GPU junction sensors. The compiled SPIR-V files ship beside the executable. Keep them together when moving the directory.
+Use an empty directory on an AVX2-capable Linux host. The release targets Ubuntu 24.04 or newer and current Arch and Fedora. It needs the Vulkan loader, a recent Mesa RADV driver, liburing 2, glibc and the standard C++ runtime. The compiled SPIR-V files ship beside the executable. Keep them together when moving the directory.
 
 ```sh
 base=https://github.com/AccursedGalaxy/rdna-infer/releases/latest/download && curl -fsSL "$base/rdna-infer-linux-x86_64.tar.gz" -o rdna-infer-linux-x86_64.tar.gz && curl -fsSL "$base/SHA256SUMS" -o SHA256SUMS && sha256sum -c SHA256SUMS && tar -xzf rdna-infer-linux-x86_64.tar.gz && cd rdna-infer-linux-x86_64
 ```
 
-With a compatible packed model, set `BUNDLE` to its directory. [Check the GPU and sensors](docs/AGENT_SETUP.md#check-the-gpu-before-packing) first and install the Khronos validation layer for this check. For a GGUF, go to step 2.
+With a compatible packed model, set `BUNDLE` to its directory. [Check the GPU](docs/AGENT_SETUP.md#check-the-gpu-before-packing) first and install the Khronos validation layer for this check. For a GGUF, go to step 2.
 
 ```sh
-./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
-  ./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
+./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
   -p "Write a C function that returns the larger of two integers." --max-tokens 64 --no-think --stats --validate
 ```
 
@@ -103,11 +102,10 @@ If you already have a packed bundle, set `BUNDLE` to that directory. Use `--meta
 
 ### 3. Run from the CLI
 
-Run GPU binaries through `scripts/safe_gpu_run.sh`. The guard requires CPU Tctl and GPU junction sensors and at least 2,048 MiB free VRAM. Install the Khronos validation layer for this first check. Use `-i` for an interactive session and `--raw` to skip the chat template.
+Install the Khronos validation layer for your first check. Use `-i` for an interactive session and `--raw` to skip the chat template. For long or unattended runs on AMD CPU + AMD GPU Linux hosts, you can optionally wrap commands with `scripts/safe_gpu_run.sh` to enforce timeout, temperature and VRAM reserve limits.
 
 ```sh
-./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- \
-  ./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
+./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
   -p "Write a C function that returns the larger of two integers." \
   --max-tokens 64 --no-think --stats --validate
 ```
@@ -117,8 +115,7 @@ Run GPU binaries through `scripts/safe_gpu_run.sh`. The guard requires CPU Tctl 
 `rdna-infer serve` exposes `/v1/chat/completions` (streaming SSE and JSON), `/v1/models`, and `/health`. Defaults match Swift's sampling metadata (`temperature=1.0`, `top_p=0.95`, `top_k=20`), with OpenAI penalty controls, a repetition-only `<think>` loop-breaker (`--no-think-loop-breaker` to disable), automatic cache sizing, and host-RAM prefix caching across turns. Non-loopback `--host` bindings require `--api-key`. Leave `--validate` off for normal speed.
 
 ```sh
-./scripts/safe_gpu_run.sh --timeout 14400 --max-junction 95 --cooldown 3 -- \
-  ./build/rdna-infer serve "$BUNDLE" --host 127.0.0.1 --port 8080 \
+./build/rdna-infer serve "$BUNDLE" --host 127.0.0.1 --port 8080 \
   --ctx 4096 --vram-reserve-mb 2500 --chunk 512 --reasoning-effort low
 ```
 

@@ -14,7 +14,7 @@ Build a small, bare-metal Vulkan inference engine in C++20 and GLSL (no `ggml`, 
 4. **Adaptive-K exact n-gram self-speculation (`src/ngram_draft.hpp`, `src/spec_decode.hpp`):** Draft from prompt/history suffixes with zero extra weights, verify in one batched pass, and roll back GDN/QSA state without extra forward passes.
 5. **Host-resident KV & ACO-verified shaders (`shaders/`):** Keep KV history in host RAM, borrow expanded-KV VRAM during 122B long-context prefill, and verify every GLSL kernel against `VK_LAYER_KHRONOS_validation` and Mesa RADV ACO disassembly (`0` spills, `0` scratch bytes).
 
-## Current Scope & Post-v0.1 Focus
-- **Shipped (v0.1):** `qwen4exp` (`Swift-Qwen4-35B-A3B`) and `qwen35moe` (`Ornith-1.5-35B`, `Qwen3.5-122B-A10B`), routed expert quants `IQ2_XXS`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`Q4_K`/`Q6_K`, CLI (`rdna-infer run`), OpenAI HTTP/SSE server (`rdna-infer serve`), and OpenCode launcher (`scripts/opencode_rdna.py`).
-- **Priority 1:** Add more open-weight MoE architectures beyond `qwen4exp` and `qwen35moe`.
+## Current Scope & Post-v0.2 Focus
+- **Shipped (v0.2.0):** `nemochonk` (`NemoChonk-Nano-95B-A7B-Preview`, `UD-IQ2_XXS` and streamed `UD-Q4_K_XL` MXFP4 + optional Block 40 MTP), `qwen4exp` (`Swift-Qwen4-35B-A3B`), and `qwen35moe` (`Ornith-1.5-35B`, `Qwen3.5-122B-A10B`); routed expert quants `IQ1_S`/`IQ2_XXS`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`Q4_K`/`Q6_K`/`MXFP4`; CLI (`rdna-infer run`), OpenAI HTTP/SSE server (`rdna-infer serve`), OpenCode launcher (`scripts/opencode_rdna.py`), and prebuilt Linux x86_64 release archive.
+- **Priority 1:** Add more open-weight MoE architectures beyond `nemochonk`, `qwen4exp`, and `qwen35moe`.
 - **Priority 2:** Expand GPU support (RDNA3/4 verification + Wave32 fallback in `qsa.comp` for NVIDIA/Intel Vulkan) once community testers are available.
