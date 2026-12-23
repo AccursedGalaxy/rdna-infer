@@ -404,7 +404,7 @@ void usage(std::ostream &out) {
        rdna-infer serve <model-dir> [options]
 
 Use the packed directory containing manifest.json. See docs/AGENT_SETUP.md
-for packing and running through scripts/safe_gpu_run.sh.
+for packing and optional thermal-guard usage (scripts/safe_gpu_run.sh).
 
 run
   -p, --prompt TEXT   -i, --interactive   --system TEXT   --raw

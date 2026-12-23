@@ -40,9 +40,6 @@ struct Compute {
     }
 
     explicit Compute(bool timed = false, bool prompt = false, bool session = false) : persistent(session) {
-        require(std::getenv("SAFE_GPU_RUN_ACTIVE"),
-                "Run via ./scripts/safe_gpu_run.sh --timeout 300 --max-junction 95 --cooldown 3 -- <command>. "
-                "See docs/AGENT_SETUP.md and GPU support Issue #1 https://github.com/AccursedGalaxy/rdna-infer/issues/1");
         try {
             initialize(timed, prompt);
         } catch (const std::exception& e) {

@@ -30,14 +30,6 @@ double elapsed(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
 
-uint64_t sensor(const char *file) {
-    auto root = std::getenv("RDNA_GUARDED_DEVICE");
-    uint64_t value;
-    if (!root || !(std::ifstream(fs::path(root) / file) >> value))
-        throw std::runtime_error("Missing GPU memory counters");
-    return value;
-}
-
 uint64_t remaining(uint64_t a, uint64_t b) {
     return a > b ? a - b : 0;
 }
@@ -127,6 +119,7 @@ struct Nano final : Engine, Compute {
     std::vector<VkCommandBuffer> submitted;
     u32 n{}, layer{}, pending{}, winner{}, state_at{}, jobs{}, lut{}, out_at{};
     uint64_t reserve{}, transferred{};
+    fs::path drm;
     bool valid = false, profile = std::getenv("RDNA_NANO_PROFILE") != nullptr;
     double plan_ms = 0, cpu_ms = 0, decode_cpu_ms = 0;
     VkQueryPool queries{};
@@ -169,6 +162,25 @@ struct Nano final : Engine, Compute {
     explicit Nano(const ModelManifest &m, const EngineConfig &cfg)
         : Compute(!cfg.validation, true, true), model(m), config(cfg),
           reserve(uint64_t(std::max(cfg.vram_reserve_mb, 2048u)) * mib) {
+        if (auto *root = std::getenv("RDNA_GUARDED_DEVICE"); root && *root) {
+            drm = root;
+        } else {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(physical, &props);
+            std::error_code ec;
+            for (const auto &card : fs::directory_iterator("/sys/class/drm", ec)) {
+                auto file = card.path().filename().string();
+                if (!file.starts_with("card") || file.find('-') != file.npos) continue;
+                auto dir = card.path() / "device";
+                u32 vendor, id;
+                if ((std::ifstream(dir / "vendor") >> std::hex >> vendor) &&
+                    (std::ifstream(dir / "device") >> std::hex >> id) &&
+                    vendor == props.vendorID && id == props.deviceID) {
+                    drm = dir;
+                    break;
+                }
+            }
+        }
         if (has_mtp() && !config.mtp_ngram)
             config.spec_max_k = std::min(config.spec_max_k, 3u);
     }
@@ -199,6 +211,13 @@ struct Nano final : Engine, Compute {
         release(stage);
         release(history);
         release(output);
+    }
+
+    uint64_t sensor(const char *file) const {
+        uint64_t value;
+        if (drm.empty() || !(std::ifstream(drm / file) >> value))
+            throw std::runtime_error("Missing GPU memory counters");
+        return value;
     }
 
     uint64_t free_bytes() const { return remaining(sensor("mem_info_vram_total"), sensor("mem_info_vram_used")); }

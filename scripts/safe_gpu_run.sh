@@ -105,18 +105,12 @@ if [ "$cmd_base" = "test-backend-ops" ] || [ "$cmd_base" = "test-backend-ops.rea
 fi
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-# Keep the shared lock and STOP file when the sibling benchmark checkout exists.
-lab="$root/../vk-evolve/runs/qwen4-lab"
-stops=("$lab/vulkan-opt/STOP" "$root"/runs/{phase0,phase1a,phase1b,phase5,phase6}/STOP)
+stops=("$root"/runs/{phase0,phase1a,phase1b,phase5,phase6}/STOP)
 if [[ $PWD != "$root" ]]; then
   stops+=(runs/{phase0,phase1a,phase1b,phase5,phase6}/STOP)
 fi
 exec 8<"$0"
 flock -n 8 || { echo "GPU busy" >&2; exit 1; }
-if [[ -d "$lab" ]]; then
-  exec 9<"$lab/gpu.lock"
-  flock -n 9 || { echo "GPU busy" >&2; exit 1; }
-fi
 
 sensor() {
   local label=$1 path

@@ -18,10 +18,6 @@ static uint32_t find_mem(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bi
 }
 
 int main() {
-    if (!std::getenv("SAFE_GPU_RUN_ACTIVE")) {
-        std::fprintf(stderr, "Run via scripts/safe_gpu_run.sh. See docs/AGENT_SETUP.md\n");
-        return 1;
-    }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};

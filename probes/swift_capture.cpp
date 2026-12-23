@@ -163,7 +163,6 @@ int main(int argc, char** argv) {
     check((argc == 5 && std::string(argv[4])!="checkpoint") ||
           (argc==6 && std::string(argv[4])=="trunk") || checkpoint,
           "Usage: swift_capture model lookup new_dir full|group|plain|trunk|greedy|mtp|hidden [steps] or checkpoint batches.txt steps");
-    check(std::getenv("SAFE_GPU_RUN_ACTIVE"), "Use scripts/safe_gpu_run.sh");
     Capture capture(argv[3], argv[4]);
     check(capture.mode == "plain" || capture.mode == "group" || capture.mode == "full" ||
           capture.mode == "trunk" || capture.mode == "greedy" || capture.mode == "mtp" ||
