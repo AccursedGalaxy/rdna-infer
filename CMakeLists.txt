@@ -151,7 +151,7 @@ foreach(vkernel vit_ops vit_attn vit_gemm)
     add_custom_command(OUTPUT ${vspv}
         COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${vkernel}.comp -o ${vspv}
         COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${vspv}
-        DEPENDS shaders/${vkernel}.comp VERBATIM)
+        DEPENDS shaders/${vkernel}.comp shaders/dot2.glsl VERBATIM)
     list(APPEND vision_shaders ${vspv})
 endforeach()
 add_executable(vk_qsa_stress probes/vk_qsa_stress.cpp ${selection} ${CMAKE_CURRENT_BINARY_DIR}/qsa.spv)

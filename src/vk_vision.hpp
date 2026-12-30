@@ -5,10 +5,13 @@
 #include "vk_compute.hpp"
 
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -74,7 +77,8 @@ public:
         const auto slab_size = std::filesystem::file_size(slab_path);
         constexpr auto host_cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        weights_ = vk_->allocate(slab_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_cached);
+        weights_ = vk_->allocate(slab_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                 host_cached);
         void *mapped = nullptr;
         VK_CHECK(vkMapMemory(vk_->device, weights_.memory, 0, slab_size, 0, &mapped));
         std::ifstream slab_in(slab_path, std::ios::binary);
@@ -138,6 +142,8 @@ public:
     // Encode a preprocessed image into [img.n_tokens * proj_dim] FP32 embeddings.
     std::vector<float> encode(const PreparedImage &img) {
         if (!loaded_) throw std::runtime_error("Vision encoder is not loaded");
+        const bool prof = std::getenv("RDNA_VISION_PROFILE") != nullptr;
+        const auto t_start = std::chrono::steady_clock::now();
         const uint32_t n_pos = img.n_patches;
         const uint32_t n_tok = img.n_tokens;
         const uint32_t patch_in = 3u * patch_size_ * patch_size_;
@@ -155,6 +161,26 @@ public:
         const uint32_t out_off = off; off = align16(off + n_tok * proj_dim_);
         const VkDeviceSize arena_bytes = VkDeviceSize(off) * sizeof(float);
 
+        // Compute max contiguous stage slice in vision.slab so we DMA each stage once into transient VRAM.
+        auto stage_span = [&](const std::string &first_k, const std::string &last_k) -> std::pair<uint32_t, uint32_t> {
+            const auto &a = index_.at(first_k);
+            const auto &b = index_.at(last_k);
+            const uint32_t end = (b.offset + b.size + 4095u) & ~4095u;
+            return {a.offset, end - a.offset};
+        };
+        const auto patch_span = stage_span("v.patch_embd_still.weight",
+                                           index_.contains("v.pre_ln.bias") ? "v.pre_ln.bias" : "v.position_embd.weight");
+        std::vector<std::pair<uint32_t, uint32_t>> layer_spans(n_layers_);
+        uint32_t max_stage_bytes = patch_span.second;
+        for (uint32_t l = 0; l < n_layers_; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            layer_spans[l] = stage_span(p + "ln1.weight", p + "ffn_down.bias");
+            max_stage_bytes = std::max(max_stage_bytes, layer_spans[l].second);
+        }
+        const auto merger_span = stage_span(index_.contains("v.post_ln.weight") ? "v.post_ln.weight" : "mm.0.weight",
+                                            "mm.2.bias");
+        max_stage_bytes = std::max(max_stage_bytes, merger_span.second);
+
         constexpr auto host_cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         const VkDeviceSize io_bytes = std::max<VkDeviceSize>(img.patches.size() * sizeof(float),
@@ -162,17 +188,21 @@ public:
         Buffer arena = vk_->allocate(arena_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        Buffer vram_w = vk_->allocate(max_stage_bytes,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         Buffer stage = vk_->allocate(io_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                      host_cached);
 
         struct Guard {
             Compute *vk;
-            Buffer a, s;
+            Buffer a, w, s;
             ~Guard() {
                 if (s.handle) { vkDestroyBuffer(vk->device, s.handle, nullptr); vkFreeMemory(vk->device, s.memory, nullptr); }
+                if (w.handle) { vkDestroyBuffer(vk->device, w.handle, nullptr); vkFreeMemory(vk->device, w.memory, nullptr); }
                 if (a.handle) { vkDestroyBuffer(vk->device, a.handle, nullptr); vkFreeMemory(vk->device, a.memory, nullptr); }
             }
-        } guard{vk_, arena, stage};
+        } guard{vk_, arena, vram_w, stage};
 
         void *mapped = nullptr;
         VK_CHECK(vkMapMemory(vk_->device, stage.memory, 0, img.patches.size() * sizeof(float), 0, &mapped));
@@ -180,7 +210,7 @@ public:
         vkUnmapMemory(vk_->device, stage.memory);
 
         VkDescriptorBufferInfo bi[2] = {
-            {weights_.handle, 0, weights_.size},
+            {vram_w.handle, 0, vram_w.size},
             {arena.handle, 0, arena.size},
         };
         VkWriteDescriptorSet wd[2]{};
@@ -223,51 +253,95 @@ public:
 
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &dset_, 0, nullptr);
 
+        VkQueryPool qpool = VK_NULL_HANDLE;
+        std::vector<uint32_t> qkind; // 0=copy, 1=gemm, 2=attn, 3=ops
+        if (prof) {
+            VkQueryPoolCreateInfo qi{};
+            qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = 1024;
+            VK_CHECK(vkCreateQueryPool(vk_->device, &qi, nullptr, &qpool));
+            vkCmdResetQueryPool(cmd, qpool, 0, 1024);
+        }
+        auto stamp = [&](uint32_t kind) {
+            if (!qpool || qkind.size() * 2 + 2 > 1024) return uint32_t(UINT32_MAX);
+            uint32_t slot = uint32_t(qkind.size());
+            qkind.push_back(kind);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, slot * 2u);
+            return slot;
+        };
+        auto end_stamp = [&](uint32_t slot) {
+            if (slot != UINT32_MAX)
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, slot * 2u + 1u);
+        };
+
+        uint32_t stage_base = 0;
+        auto load_stage = [&](std::pair<uint32_t, uint32_t> sp) {
+            barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            uint32_t st = stamp(0);
+            VkBufferCopy copy{sp.first, 0, sp.second};
+            vkCmdCopyBuffer(cmd, weights_.handle, vram_w.handle, 1, &copy);
+            end_stamp(st);
+            barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            stage_base = sp.first;
+        };
+        auto woff = [&](const std::string &k) -> uint32_t { return index_.at(k).offset - stage_base; };
+
         auto dispatch_gemm = [&](uint32_t mode, uint32_t dst, uint32_t x, const std::string &w_key,
                                  const std::string &b_key, uint32_t M, uint32_t N, uint32_t K) {
-            uint32_t pc[8] = {dst, x, index_.at(w_key).offset,
-                              b_key.empty() ? 0xffffffffu : index_.at(b_key).offset, M, N, K, 0};
+            uint32_t pc[8] = {dst, x, woff(w_key),
+                              b_key.empty() ? 0xffffffffu : woff(b_key), M, N, K, 0};
+            uint32_t st = stamp(1);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe_[mode]);
             vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pc);
-            vkCmdDispatch(cmd, (M + 31u) / 32u, (N + 31u) / 32u, 1);
+            vkCmdDispatch(cmd, (M + 63u) / 64u, (N + 63u) / 64u, 1);
+            end_stamp(st);
             comp_barrier();
         };
         auto dispatch_op = [&](uint32_t op, uint32_t pc0, uint32_t pc1, uint32_t pc2, uint32_t pc3,
                                uint32_t pc4, uint32_t pc5, uint32_t pc6, uint32_t pc7,
                                uint32_t gx, uint32_t gy = 1) {
             uint32_t pc[8] = {pc0, pc1, pc2, pc3, pc4, pc5, pc6, pc7};
+            uint32_t st = stamp(3);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ops_pipe_[op]);
             vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pc);
             vkCmdDispatch(cmd, gx, gy, 1);
+            end_stamp(st);
             comp_barrier();
         };
 
         // 1. Patch projection + bias + bilinear position embeddings.
+        load_stage(patch_span);
         dispatch_gemm(1, tmp_off, patch_off, "v.patch_embd_still.weight", "", hidden_, n_pos, patch_in);
-        dispatch_op(4, hidden_off, tmp_off, index_.at("v.position_embd.weight").offset,
-                    index_.at("v.patch_embd.bias").offset, hidden_, img.grid_w, img.grid_h, pos_side_, n_pos);
+        dispatch_op(4, hidden_off, tmp_off, woff("v.position_embd.weight"),
+                    woff("v.patch_embd.bias"), hidden_, img.grid_w, img.grid_h, pos_side_, n_pos);
 
         const uint32_t eps_bits = std::bit_cast<uint32_t>(eps_);
         if (index_.contains("v.pre_ln.weight")) {
-            dispatch_op(0, hidden_off, hidden_off, index_.at("v.pre_ln.weight").offset,
-                        index_.at("v.pre_ln.bias").offset, hidden_, n_pos, 0, eps_bits, n_pos);
+            dispatch_op(0, hidden_off, hidden_off, woff("v.pre_ln.weight"),
+                        woff("v.pre_ln.bias"), hidden_, n_pos, 0, eps_bits, n_pos);
         }
 
-        // 2. ViT transformer layers.
+        // 2. ViT transformer layers (one PCIe DMA per layer into transient VRAM).
         const uint32_t scale_bits = std::bit_cast<uint32_t>(1.0f / std::sqrt(float(head_dim_)));
         for (uint32_t l = 0; l < n_layers_; ++l) {
+            load_stage(layer_spans[l]);
             const std::string p = "v.blk." + std::to_string(l) + ".";
-            dispatch_op(0, norm_off, hidden_off, index_.at(p + "ln1.weight").offset,
-                        index_.at(p + "ln1.bias").offset, hidden_, n_pos, 0, eps_bits, n_pos);
+            dispatch_op(0, norm_off, hidden_off, woff(p + "ln1.weight"),
+                        woff(p + "ln1.bias"), hidden_, n_pos, 0, eps_bits, n_pos);
             dispatch_gemm(0, qkv_off, norm_off, p + "attn_qkv.weight", p + "attn_qkv.bias",
                           3u * hidden_, n_pos, hidden_);
             dispatch_op(1, qkv_off, qkv_off, 0, 0, n_heads_, head_dim_, img.grid_w, merge_size_,
                         n_pos, 2u * n_heads_);
             {
                 uint32_t pc[8] = {attn_off, qkv_off, n_pos, n_heads_, head_dim_, scale_bits, 0, 0};
+                uint32_t st = stamp(2);
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, attn_pipe_);
                 vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pc);
-                vkCmdDispatch(cmd, (n_pos + 1u) / 2u, n_heads_, 1);
+                vkCmdDispatch(cmd, (n_pos + 31u) / 32u, n_heads_, 1);
+                end_stamp(st);
                 comp_barrier();
             }
             dispatch_gemm(0, tmp_off, attn_off, p + "attn_out.weight", p + "attn_out.bias",
@@ -275,8 +349,8 @@ public:
             dispatch_op(3, hidden_off, hidden_off, tmp_off, 0, n_pos * hidden_, 0, 0, 0,
                         (n_pos * hidden_ + 63u) / 64u);
 
-            dispatch_op(0, norm_off, hidden_off, index_.at(p + "ln2.weight").offset,
-                        index_.at(p + "ln2.bias").offset, hidden_, n_pos, 0, eps_bits, n_pos);
+            dispatch_op(0, norm_off, hidden_off, woff(p + "ln2.weight"),
+                        woff(p + "ln2.bias"), hidden_, n_pos, 0, eps_bits, n_pos);
             dispatch_gemm(0, ffn_off, norm_off, p + "ffn_up.weight", p + "ffn_up.bias",
                           ffn_dim_, n_pos, hidden_);
             dispatch_op(2, ffn_off, ffn_off, 0, 0, n_pos * ffn_dim_, 0, 0, 0,
@@ -288,9 +362,10 @@ public:
         }
 
         // 3. Post-LayerNorm + 2x2 spatial merger MLP (zero-copy [n_tok, 4 * hidden_]).
+        load_stage(merger_span);
         if (index_.contains("v.post_ln.weight")) {
-            dispatch_op(0, hidden_off, hidden_off, index_.at("v.post_ln.weight").offset,
-                        index_.at("v.post_ln.bias").offset, hidden_, n_pos, 0, eps_bits, n_pos);
+            dispatch_op(0, hidden_off, hidden_off, woff("v.post_ln.weight"),
+                        woff("v.post_ln.bias"), hidden_, n_pos, 0, eps_bits, n_pos);
         }
         const uint32_t merged_dim = 4u * hidden_;
         dispatch_gemm(0, ffn_off, hidden_off, "mm.0.weight", "mm.0.bias", merged_dim, n_tok, merged_dim);
@@ -311,6 +386,21 @@ public:
         si.pCommandBuffers = &cmd;
         VK_CHECK(vkQueueSubmit(vk_->compute, 1, &si, fence_));
         VK_CHECK(vkWaitForFences(vk_->device, 1, &fence_, VK_TRUE, UINT64_MAX));
+        if (qpool) {
+            std::vector<uint64_t> ts(qkind.size() * 2u);
+            VK_CHECK(vkGetQueryPoolResults(vk_->device, qpool, 0, uint32_t(ts.size()),
+                                           ts.size() * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+            double ms[4]{};
+            for (size_t i = 0; i < qkind.size(); ++i)
+                ms[qkind[i]] += double(ts[i * 2u + 1u] - ts[i * 2u]) * double(vk_->timestamp_ns) * 1e-6;
+            double total_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_start)
+                                  .count();
+            std::cerr << "vit_profile total_ms=" << total_ms << " copy_ms=" << ms[0]
+                      << " gemm_ms=" << ms[1] << " attn_ms=" << ms[2] << " ops_ms=" << ms[3] << '\n';
+            vkDestroyQueryPool(vk_->device, qpool, nullptr);
+        }
         vkFreeCommandBuffers(vk_->device, vk_->pool, 1, &cmd);
 
         std::vector<float> result(size_t(n_tok) * proj_dim_);

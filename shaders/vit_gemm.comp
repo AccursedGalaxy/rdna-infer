@@ -1,11 +1,12 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#include "dot2.glsl"
 
-// Tiled GEMM for Vision Transformer linear layers:
+// 64x64 Tiled GEMM using v_dot2_f32_f16 (2x FP16 rate with FP32 accumulation):
 //   Y[N, M] = X[N, K] * W[M, K]^T + bias[M]
 // mode == 0: W is F16 (type 1); mode == 1: W is F32 (type 0, e.g., patch_embd_still).
-// Dispatch: x = ceil(M / 32), y = ceil(N / 32), z = 1.
+// Dispatch: x = ceil(M / 64), y = ceil(N / 64), z = 1.
 layout(constant_id = 0) const uint mode = 0;
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -19,24 +20,16 @@ layout(push_constant) uniform Args {
     uint b_off;    // bias byte offset [M] (0xffffffffu = no bias)
     uint M;        // output features
     uint N;        // sequence length (n_pos or n_tokens)
-    uint K;        // input features
+    uint K;        // input features (even for mode==0)
 } p;
 
-const uint TM = 32u;
-const uint TN = 32u;
-const uint TK = 16u;
+const uint TM = 64u;
+const uint TN = 64u;
+const uint TK_PAIRS = 16u; // TK = 32 elements = 16 f16vec2 pairs
 
-shared float sX[TN][TK + 1u];
-shared float sW[TM][TK + 1u];
-
-float load_w(uint row, uint col) {
-    uint idx = row * p.K + col;
-    if (mode == 1u) {
-        return uintBitsToFloat(w[p.w_off / 4u + idx]);
-    }
-    uint word = w[p.w_off / 4u + idx / 2u];
-    return unpackHalf2x16(word)[idx & 1u];
-}
+// 2 * 64 * 17 * 4 bytes = 8.7 KiB LDS, 2x K per barrier vs FP32.
+shared f16vec2 sX[TN][TK_PAIRS + 1u];
+shared f16vec2 sW[TM][TK_PAIRS + 1u];
 
 void main() {
     uint lx = gl_LocalInvocationID.x; // 0..15
@@ -44,43 +37,75 @@ void main() {
     uint m0 = gl_WorkGroupID.x * TM;
     uint n0 = gl_WorkGroupID.y * TN;
 
-    // Each thread computes a 2x2 output micro-tile: (n0 + 2*ly + rn, m0 + 2*lx + rm).
-    float acc[2][2];
-    acc[0][0] = 0.0; acc[0][1] = 0.0;
-    acc[1][0] = 0.0; acc[1][1] = 0.0;
+    float acc[4][4];
+    [[unroll]] for (uint rn = 0u; rn < 4u; ++rn) {
+        [[unroll]] for (uint rm = 0u; rm < 4u; ++rm) acc[rn][rm] = 0.0;
+    }
 
-    for (uint k0 = 0u; k0 < p.K; k0 += TK) {
-        // Load 32x16 tile of X and 32x16 tile of W (2 loads per thread).
-        [[unroll]] for (uint r = 0u; r < 2u; ++r) {
-            uint row_n = n0 + ly * 2u + r;
-            uint col_k = k0 + lx;
-            sX[ly * 2u + r][lx] = (row_n < p.N && col_k < p.K) ? v[p.x + row_n * p.K + col_k] : 0.0;
+    const uint w_base = p.w_off >> 2u;
 
-            uint row_m = m0 + ly * 2u + r;
-            sW[ly * 2u + r][lx] = (row_m < p.M && col_k < p.K) ? load_w(row_m, col_k) : 0.0;
+    for (uint k0 = 0u; k0 < p.K; k0 += 2u * TK_PAIRS) {
+        uint col_k = k0 + lx * 2u;
+
+        // Load 64x32 tile of X as 64x16 f16vec2 pairs (4 rows per thread).
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            uint row_n = n0 + ly * 4u + r;
+            f16vec2 pair = f16vec2(0.0);
+            if (row_n < p.N && col_k + 1u < p.K) {
+                uint at = p.x + row_n * p.K + col_k;
+                pair = f16vec2(v[at], v[at + 1u]);
+            } else if (row_n < p.N && col_k < p.K) {
+                pair = f16vec2(v[p.x + row_n * p.K + col_k], 0.0);
+            }
+            sX[ly * 4u + r][lx] = pair;
+        }
+
+        // Load 64x32 tile of W as 64x16 f16vec2 pairs (4 rows per thread).
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            uint row_m = m0 + ly * 4u + r;
+            f16vec2 pair = f16vec2(0.0);
+            if (row_m < p.M && col_k + 1u < p.K) {
+                if (mode == 1u) {
+                    uint idx = row_m * p.K + col_k;
+                    pair = f16vec2(uintBitsToFloat(w[w_base + idx]), uintBitsToFloat(w[w_base + idx + 1u]));
+                } else {
+                    uint word = w[w_base + (row_m * p.K + col_k) / 2u];
+                    pair = f16vec2(unpackHalf2x16(word));
+                }
+            } else if (row_m < p.M && col_k < p.K) {
+                uint idx = row_m * p.K + col_k;
+                float val = (mode == 1u) ? uintBitsToFloat(w[w_base + idx])
+                                         : unpackHalf2x16(w[w_base + idx / 2u])[idx & 1u];
+                pair = f16vec2(val, 0.0);
+            }
+            sW[ly * 4u + r][lx] = pair;
         }
         barrier();
 
-        [[unroll]] for (uint k = 0u; k < TK; ++k) {
-            float x0 = sX[ly * 2u + 0u][k];
-            float x1 = sX[ly * 2u + 1u][k];
-            float w0 = sW[lx * 2u + 0u][k];
-            float w1 = sW[lx * 2u + 1u][k];
-            acc[0][0] = fma(x0, w0, acc[0][0]);
-            acc[0][1] = fma(x0, w1, acc[0][1]);
-            acc[1][0] = fma(x1, w0, acc[1][0]);
-            acc[1][1] = fma(x1, w1, acc[1][1]);
+        [[unroll]] for (uint kp = 0u; kp < TK_PAIRS; ++kp) {
+            f16vec2 xr[4];
+            f16vec2 wr[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                xr[i] = sX[ly * 4u + i][kp];
+                wr[i] = sW[lx * 4u + i][kp];
+            }
+            [[unroll]] for (uint rn = 0u; rn < 4u; ++rn) {
+                [[unroll]] for (uint rm = 0u; rm < 4u; ++rm) {
+                    acc[rn][rm] = dot2(xr[rn], wr[rm], acc[rn][rm]);
+                }
+            }
         }
         barrier();
     }
 
-    [[unroll]] for (uint rn = 0u; rn < 2u; ++rn) {
-        uint row_n = n0 + ly * 2u + rn;
+    const uint b_base = p.b_off >> 2u;
+    [[unroll]] for (uint rn = 0u; rn < 4u; ++rn) {
+        uint row_n = n0 + ly * 4u + rn;
         if (row_n >= p.N) continue;
-        [[unroll]] for (uint rm = 0u; rm < 2u; ++rm) {
-            uint row_m = m0 + lx * 2u + rm;
+        [[unroll]] for (uint rm = 0u; rm < 4u; ++rm) {
+            uint row_m = m0 + lx * 4u + rm;
             if (row_m >= p.M) continue;
-            float bias = p.b_off != 0xffffffffu ? uintBitsToFloat(w[p.b_off / 4u + row_m]) : 0.0;
+            float bias = p.b_off != 0xffffffffu ? uintBitsToFloat(w[b_base + row_m]) : 0.0;
             v[p.dst + row_n * p.M + row_m] = acc[rn][rm] + bias;
         }
     }

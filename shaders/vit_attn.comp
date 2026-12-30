@@ -2,11 +2,13 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#include "dot2.glsl"
 
-// Bidirectional FlashAttention-2 for Vision Transformers (Wave32 & Wave64 safe).
-// Natively supports head_dim = 64, 72 (Qwen3.5/Qwen4), and 128 (Pixtral) with zero spills.
-// Dispatch: x = ceil(n_pos / 2), y = n_head, z = 1 (2 queries per 64-thread workgroup).
-layout(local_size_x = 64) in;
+// High-throughput Bidirectional FlashAttention-2 for Vision Transformers (Wave32 & Wave64 safe).
+// 4 lanes per query (dot2 f16->f32), 32 queries per 128-thread workgroup, block-level online softmax.
+// Natively supports head_dim <= 128 (e.g., 64, 72 for Qwen3.5/Qwen4, 128 for Pixtral).
+// Dispatch: x = ceil(n_pos / 32), y = n_head, z = 1.
+layout(local_size_x = 128) in;
 
 layout(binding = 1, std430) buffer Act { float v[]; };
 
@@ -14,47 +16,50 @@ layout(push_constant) uniform Args {
     uint dst;     // output float offset [n_pos, n_head * d_head]
     uint qkv;     // fused QKV float offset [n_pos, 3 * n_head * d_head]
     uint n_pos;   // number of visual patches
-    uint n_head;  // attention head count (e.g., 16)
-    uint d_head;  // head dimension (<= 128, e.g., 72 or 128)
+    uint n_head;  // attention head count
+    uint d_head;  // head dimension (even, <= 128)
     uint scale_u; // floatBitsToUint(1.0 / sqrt(d_head))
 } p;
 
-const uint TILE_K = 32u;
-const uint MAX_D = 128u;
+const uint TILE_Q = 32u;
+const uint TILE_K = 16u;
+const uint MAX_PAIRS = 64u; // up to d_head = 128 (64 f16vec2 pairs)
 
-shared float16_t kTile[TILE_K][MAX_D];
-shared float16_t vTile[TILE_K][MAX_D];
+// 2 * 16 * 64 * 4 bytes = 8 KiB LDS.
+shared f16vec2 kTile[TILE_K][MAX_PAIRS];
+shared f16vec2 vTile[TILE_K][MAX_PAIRS];
 
-// Reduce across a 32-lane half-group; works identically on Wave32 and Wave64.
-float reduce32(float x) {
-    x += subgroupShuffleXor(x, 16u);
-    x += subgroupShuffleXor(x, 8u);
-    x += subgroupShuffleXor(x, 4u);
+float reduce4(float x) {
     x += subgroupShuffleXor(x, 2u);
     x += subgroupShuffleXor(x, 1u);
     return x;
 }
 
 void main() {
-    uint lid = gl_LocalInvocationID.x; // 0..63
-    uint sub = lid >> 5u;              // 0 or 1 (explicit 32-lane half-group)
-    uint lane = lid & 31u;             // 0..31
-    uint q_pos = gl_WorkGroupID.x * 2u + sub;
+    uint lid = gl_LocalInvocationID.x; // 0..127
+    uint q_local = lid >> 2u;          // 0..31 (32 queries per workgroup)
+    uint lane = lid & 3u;              // 0..3 (4 lanes per query)
+    uint q_pos = gl_WorkGroupID.x * TILE_Q + q_local;
     uint head = gl_WorkGroupID.y;
 
     uint embd = p.n_head * p.d_head;
     uint qkv_stride = 3u * embd;
+    uint n_pairs = p.d_head >> 1u;     // e.g. 36 for d_head=72, 64 for d_head=128
     float scale = uintBitsToFloat(p.scale_u);
     const float log2e = 1.4426950408889634;
 
-    float q_reg[4];
-    float o_reg[4];
-    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
-        uint d = lane + 32u * c;
-        q_reg[c] = (q_pos < p.n_pos && d < p.d_head)
-                       ? v[p.qkv + q_pos * qkv_stride + head * p.d_head + d] * scale
-                       : 0.0;
-        o_reg[c] = 0.0;
+    // Each of the 4 lanes holds up to 16 f16vec2 pairs (32 dims) -> covers d_head <= 128.
+    f16vec2 q_reg[16];
+    vec2 o_reg[16];
+    [[unroll]] for (uint c = 0u; c < 16u; ++c) {
+        uint pair = lane + 4u * c;
+        if (q_pos < p.n_pos && pair < n_pairs) {
+            uint at = p.qkv + q_pos * qkv_stride + head * p.d_head + pair * 2u;
+            q_reg[c] = f16vec2(v[at] * scale, v[at + 1u] * scale);
+        } else {
+            q_reg[c] = f16vec2(0.0);
+        }
+        o_reg[c] = vec2(0.0);
     }
 
     float m_i = -1e30;
@@ -63,39 +68,53 @@ void main() {
     for (uint k_base = 0u; k_base < p.n_pos; k_base += TILE_K) {
         uint k_count = min(TILE_K, p.n_pos - k_base);
 
-        // Cooperatively load K and V tile into LDS across all 64 threads.
-        for (uint idx = lid; idx < TILE_K * p.d_head; idx += 64u) {
-            uint tk = idx / p.d_head;
-            uint td = idx % p.d_head;
+        // Cooperatively load TILE_K x n_pairs of K and V into LDS across 128 threads.
+        uint total_pairs = TILE_K * n_pairs;
+        for (uint idx = lid; idx < total_pairs; idx += 128u) {
+            uint tk = idx / n_pairs;
+            uint tp = idx % n_pairs;
             if (tk < k_count) {
-                uint base = p.qkv + (k_base + tk) * qkv_stride + head * p.d_head + td;
-                kTile[tk][td] = float16_t(v[base + embd]);
-                vTile[tk][td] = float16_t(v[base + 2u * embd]);
+                uint at = p.qkv + (k_base + tk) * qkv_stride + head * p.d_head + tp * 2u;
+                kTile[tk][tp] = f16vec2(v[at + embd], v[at + embd + 1u]);
+                vTile[tk][tp] = f16vec2(v[at + 2u * embd], v[at + 2u * embd + 1u]);
             } else {
-                kTile[tk][td] = float16_t(0.0);
-                vTile[tk][td] = float16_t(0.0);
+                kTile[tk][tp] = f16vec2(0.0);
+                vTile[tk][tp] = f16vec2(0.0);
             }
         }
         barrier();
 
         if (q_pos < p.n_pos) {
+            float scores[TILE_K];
+            float m_block = -1e30;
             for (uint tk = 0u; tk < k_count; ++tk) {
                 float dot = 0.0;
-                [[unroll]] for (uint c = 0u; c < 4u; ++c) {
-                    uint d = lane + 32u * c;
-                    if (d < p.d_head) dot = fma(q_reg[c], float(kTile[tk][d]), dot);
+                for (uint c = 0u; c < 16u; ++c) {
+                    uint pair = lane + 4u * c;
+                    if (pair >= n_pairs) break;
+                    dot = dot2(q_reg[c], kTile[tk][pair], dot);
                 }
-                float score = reduce32(dot);
+                float s = reduce4(dot);
+                scores[tk] = s;
+                m_block = max(m_block, s);
+            }
 
-                float m_new = max(m_i, score);
-                float alpha = exp2((m_i - m_new) * log2e);
-                float beta = exp2((score - m_new) * log2e);
-                l_i = fma(l_i, alpha, beta);
-                m_i = m_new;
+            float m_new = max(m_i, m_block);
+            float alpha = exp2((m_i - m_new) * log2e);
+            l_i *= alpha;
+            for (uint c = 0u; c < 16u; ++c) {
+                if (lane + 4u * c >= n_pairs) break;
+                o_reg[c] *= alpha;
+            }
+            m_i = m_new;
 
-                [[unroll]] for (uint c = 0u; c < 4u; ++c) {
-                    uint d = lane + 32u * c;
-                    if (d < p.d_head) o_reg[c] = fma(o_reg[c], alpha, beta * float(vTile[tk][d]));
+            for (uint tk = 0u; tk < k_count; ++tk) {
+                float w = exp2((scores[tk] - m_i) * log2e);
+                l_i += w;
+                for (uint c = 0u; c < 16u; ++c) {
+                    uint pair = lane + 4u * c;
+                    if (pair >= n_pairs) break;
+                    o_reg[c] = fma(vec2(w), vec2(vTile[tk][pair]), o_reg[c]);
                 }
             }
         }
@@ -105,9 +124,11 @@ void main() {
     if (q_pos < p.n_pos) {
         float inv_l = l_i > 0.0 ? (1.0 / l_i) : 0.0;
         uint out_base = p.dst + q_pos * embd + head * p.d_head;
-        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
-            uint d = lane + 32u * c;
-            if (d < p.d_head) v[out_base + d] = o_reg[c] * inv_l;
+        for (uint c = 0u; c < 16u; ++c) {
+            uint pair = lane + 4u * c;
+            if (pair >= n_pairs) break;
+            v[out_base + pair * 2u + 0u] = o_reg[c].x * inv_l;
+            v[out_base + pair * 2u + 1u] = o_reg[c].y * inv_l;
         }
     }
 }
