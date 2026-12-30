@@ -41,9 +41,13 @@ struct StateSnapshot {
     std::vector<uint32_t> token_history;
     // Engine-private recurrent state, key rings, pooled keys and live KV planes.
     std::vector<std::byte> state;
+    // Multimodal metadata for prefix-cache matching and M-RoPE position continuity.
+    std::vector<ImageSpan> images{};
+    int32_t mrope_delta = 0;
 
     size_t byte_size() const {
-        return sizeof(*this) + token_history.capacity() * sizeof(uint32_t) + state.capacity();
+        return sizeof(*this) + token_history.capacity() * sizeof(uint32_t) + state.capacity() +
+               images.capacity() * sizeof(ImageSpan);
     }
 };
 

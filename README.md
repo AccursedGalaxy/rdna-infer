@@ -43,8 +43,9 @@ See the [three-turn code-edit results](docs/BENCHMARKS.md#3-adaptive-k-n-gram-se
 ## Supported models & formats
 
 - **Architectures:** `nemochonk` (`NemoChonk-Nano-95B-A7B-Preview`, 32 Gated DeltaProduct + 8 sparse 1-KV-head attention + 28 shortcut MoE banks, optional Block 40 MTP draft sidecar), `qwen4exp` (30 GDN + 10 sparse QSA layers with n-gram lookup, e.g. `Swift-Qwen4-35B-A3B`) and `qwen35moe` (3 GDN + 1 dense gated GQA repeating, e.g. `Ornith-1.5-35B`, `Qwen3.5-122B-A10B`).
+- **Native vision (`qwen4exp` & `qwen35moe`):** Packs `qwen3vl_merger` `mmproj` GGUFs into `vision.slab` (`--mmproj-only`). Weights stay in `HOST_CACHED` GTT (0 MiB permanent VRAM cost) and stream per-layer into transient VRAM during encoding using `dot2` GEMM and FlashAttention-2 shaders (`302 ms` at `640×480` / 300 tokens, `1,185 ms` at `1184×896` / 1,036 tokens on RX 6800 XT, `val_errors=0`, `0` ACO spills). Multi-turn API chats cache visual embeddings and KV prefixes (`0 ms` ViT on follow-up turns).
 - **Routed expert quants:** `IQ1_S`, `IQ2_XXS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`, `Q6_K`, `MXFP4`.
-- **Interfaces:** Standalone CLI (`rdna-infer run`), OpenAI-compatible HTTP/SSE server (`rdna-infer serve`) with tool calling and `<think>` reasoning separation, and an OpenCode launcher (`scripts/opencode_rdna.py`).
+- **Interfaces:** Standalone CLI (`rdna-infer run`, including `--image FILE` and `--image-detail low|auto|high`), OpenAI-compatible HTTP/SSE server (`rdna-infer serve`) with `image_url` base64 vision inputs, tool calling, and `<think>` reasoning separation, and an OpenCode launcher (`scripts/opencode_rdna.py`).
 
 ## Quick start
 
@@ -96,6 +97,9 @@ python3 tools/pack_slab.py "$MODEL" "$BUNDLE" --full
 
 # qwen4exp (Swift 35B with external n-gram lookup)
 python3 tools/pack_slab.py "$MODEL" "$BUNDLE" --full-lookup "$LOOKUP"
+
+# Optional native vision sidecar (qwen4exp / qwen35moe mmproj GGUF)
+python3 tools/pack_slab.py "$MMPROJ" "$BUNDLE" --mmproj-only
 ```
 
 If you already have a packed bundle, set `BUNDLE` to that directory. Use `--meta-only` to refresh just the manifest and tokenizer.
@@ -152,6 +156,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical deep-div
 
 - [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) — agent-assisted setup runbook for Linux + AMD RADV hosts
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — technical deep-dive (3-tier cache, dual-horizon prefetch, self-speculation, shaders)
+- [docs/VISION_PLAN.md](docs/VISION_PLAN.md) — native Vulkan ViT (`qwen3vl_merger`), 3D M-RoPE, and transient-VRAM streaming design
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark tables, methodology, and Terminal-Bench 2.1 breakdown
 - [docs/daily-coding.md](docs/daily-coding.md) — 122B daily coding notes, GPU ownership rules, and competitor limits
 - [docs/FRONTIER_122B_PLAN.md](docs/FRONTIER_122B_PLAN.md) — original 122B 3-tier design plan (Phases A–E implemented on `main`)

@@ -2711,7 +2711,7 @@ struct VkEngine::Impl : Compute {
 
     StateSnapshot snapshot() {
         if (pending_rows) throw std::logic_error("Uncommitted verification");
-        StateSnapshot snap{u32(tokens.size()), tokens, {}};
+        StateSnapshot snap{u32(tokens.size()), tokens, {}, {}, mrope_delta};
         auto ranges = state_ranges(snap.pos);
         const size_t bytes = ranges.empty() ? 0 : ranges.back().dstOffset + ranges.back().size;
         const size_t plane = size_t(snap.pos) * 272;
@@ -2758,6 +2758,7 @@ struct VkEngine::Impl : Compute {
         route_prefetcher.reset();
         tokens = snap.token_history;
         pending_rows = 0;
+        mrope_delta = snap.mrope_delta;
         mirror_valid = false;
         have_logits = false;
         counters.cached_prefix_tokens = snap.pos;

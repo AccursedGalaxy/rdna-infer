@@ -2049,6 +2049,55 @@ void test_vision_cpu() {
     auto *p1 = vcache.put(std::move(e1));
     CHECK(p1 != nullptr && vcache.size() == 1);
     CHECK(vcache.find(prep.key_hash) == p1);
+
+    // Multimodal PrefixCache: same image hash reuses KV prefix; different image hash forces re-prefill.
+    struct VisionMockEngine final : Engine {
+        ModelManifest m{};
+        std::vector<uint32_t> hist;
+        std::vector<float> logits{1.0f, 2.0f};
+        uint32_t last_start = 0;
+        const ModelManifest &manifest() const override { return m; }
+        uint32_t max_context() const override { return 128; }
+        uint32_t current_pos() const override { return uint32_t(hist.size()); }
+        std::span<const float> prefill(std::span<const uint32_t> ids, uint32_t start, const CheckCancel &) override {
+            last_start = start;
+            hist.assign(ids.begin(), ids.end());
+            return logits;
+        }
+        std::span<const float> prefill_multimodal(std::span<const uint32_t> ids, std::span<const ImageSpan>,
+                                                  uint32_t start, const CheckCancel &c) override {
+            return prefill(ids, start, c);
+        }
+        std::span<const float> decode(std::span<const uint32_t> ids) override {
+            hist.assign(ids.begin(), ids.end());
+            return logits;
+        }
+        uint32_t greedy_token() const override { return 1; }
+        size_t snapshot_bytes(uint32_t) const override { return 64; }
+        StateSnapshot snapshot() const override { return {uint32_t(hist.size()), hist, {}}; }
+        void restore(const StateSnapshot &s) override { hist = s.token_history; }
+        void reset() override { hist.clear(); }
+        EngineStats stats() const override { return {}; }
+        uint32_t validation_errors() const override { return 0; }
+    } vmock;
+
+    PrefixCache pcache(1 << 20);
+    std::vector<uint32_t> turn1{1, 2, 99, 99, 99, 99, 3, 4};
+    std::vector<ImageSpan> img_a{{2, 4, 2, 2, prep.key_hash, nullptr}};
+    pcache.prefill_multimodal(vmock, turn1, img_a);
+    CHECK(vmock.last_start == 0);
+
+    // Turn 2 with same image hash -> reuses all 8 tokens of Turn 1!
+    std::vector<uint32_t> turn2{1, 2, 99, 99, 99, 99, 3, 4, 5, 6};
+    pcache.prefill_multimodal(vmock, turn2, img_a);
+    CHECK(vmock.last_start == 8);
+
+    // Turn 2b with a DIFFERENT image hash at the exact same token positions -> cache miss!
+    auto diff_hash = prep.key_hash;
+    diff_hash[0] ^= 0xffu;
+    std::vector<ImageSpan> img_b{{2, 4, 2, 2, diff_hash, nullptr}};
+    pcache.prefill_multimodal(vmock, turn2, img_b);
+    CHECK(vmock.last_start == 0);
 }
 
 int main(int argc, char **argv) {

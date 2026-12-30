@@ -781,29 +781,22 @@ void Server::handle(int fd) {
         bool loop_broken = false;
         bool prefilled = false;
         try {
-            std::span<const float> logits;
-            if (r.images.empty()) {
-                logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride, r.system_tokens,
-                                        [&] { conn.check(); });
-            } else {
-                // Encode any uncached images into host-RAM LRU cache and run multimodal prefill.
-                for (size_t idx = 0; idx < r.images.size(); ++idx) {
-                    auto &span = r.images[idx];
-                    const auto *hit = vision_cache_.find(span.key_hash);
-                    if (!hit) {
-                        auto emb = engine_.encode_image(r.prepared_images[idx]);
-                        const uint32_t embd_dim = span.n_tokens ? uint32_t(emb.size() / span.n_tokens) : 0;
-                        hit = vision_cache_.put(VisionEmbeddingCache::Entry{
-                            span.key_hash, span.grid_w, span.grid_h, span.n_tokens, embd_dim, std::move(emb),
-                        });
-                    }
-                    if (!hit) throw std::runtime_error("Image embedding exceeds vision cache capacity");
-                    span.embeddings = hit->data.data();
+            // Encode any uncached images into host-RAM LRU cache; PrefixCache handles KV reuse.
+            for (size_t idx = 0; idx < r.images.size(); ++idx) {
+                auto &span = r.images[idx];
+                const auto *hit = vision_cache_.find(span.key_hash);
+                if (!hit) {
+                    auto emb = engine_.encode_image(r.prepared_images[idx]);
+                    const uint32_t embd_dim = span.n_tokens ? uint32_t(emb.size() / span.n_tokens) : 0;
+                    hit = vision_cache_.put(VisionEmbeddingCache::Entry{
+                        span.key_hash, span.grid_w, span.grid_h, span.n_tokens, embd_dim, std::move(emb),
+                    });
                 }
-                if (engine_.current_pos()) engine_.reset();
-                logits = engine_.prefill_multimodal(ids, r.images, 0, [&] { conn.check(); });
-                cache_.record_live(ids);
+                if (!hit) throw std::runtime_error("Image embedding exceeds vision cache capacity");
+                span.embeddings = hit->data.data();
             }
+            auto logits = cache_.prefill_multimodal(engine_, ids, r.images, config_.prefix_checkpoint_stride,
+                                                    r.system_tokens, [&] { conn.check(); });
             prefilled = true;
             auto count = engine_.stats().prefill_tokens - before.prefill_tokens;
             cached = prompt - count;
