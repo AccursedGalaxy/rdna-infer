@@ -68,7 +68,7 @@ With a compatible packed model, set `BUNDLE` to its directory. [Check the GPU](d
 
 ### 1b. Build from source instead
 
-Use a full Git clone for the benchmark tests. You need Linux, CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, `liburing` development files, `glslc`, `spirv-val` and Python 3. See the [setup guide](docs/AGENT_SETUP.md) for shader tool versions and driver checks.
+Use a full Git clone for the benchmark tests. You need Linux, CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, `liburing`, `libpng`, and `libjpeg` development files (plus optional `libwebp`), `glslc`, `spirv-val` and Python 3. See the [setup guide](docs/AGENT_SETUP.md) for shader tool versions and driver checks.
 
 ```sh
 git clone https://github.com/AccursedGalaxy/rdna-infer.git

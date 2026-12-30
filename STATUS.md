@@ -1,8 +1,8 @@
 # Status: `rdna-infer`
 
-- **state:** `feat/vision-qwen` ready for v0.3.0 (built on v0.2.1 `main`). Native Vulkan vision (`qwen3vl_merger` ViT + 3D interleaved M-RoPE + multimodal `PrefixCache` + `VisionEmbeddingCache`) verified on RX 6800 XT with `Swift-Qwen4-35B-A3B-IQ4_XS` + `mmproj-BF16.gguf` (`302 ms` ViT at `640×480` / 300 tokens, `1,185 ms` at `1184×896` / 1,036 tokens, `0 ms` ViT + `344/372` cached tokens on Turn 2 over OpenAI `/v1/chat/completions`, `val_errors=0`, `0` ACO spills, `>= 2,550 MiB` free VRAM).
+- **state:** Native Vulkan vision (`qwen3vl_merger` ViT + 3D interleaved M-RoPE + multimodal `PrefixCache` + `VisionEmbeddingCache`) merged into `main`. Verified on RX 6800 XT with `Swift-Qwen4-35B-A3B-IQ4_XS` + `mmproj-BF16.gguf` (`302 ms` ViT at `640×480` / 300 tokens, `1,185 ms` at `1184×896` / 1,036 tokens, `0 ms` ViT + `344/372` cached tokens on Turn 2 over OpenAI `/v1/chat/completions`, `val_errors=0`, `0` ACO spills, `>= 2,550 MiB` free VRAM).
 - **Nano:** NemoChonk Nano supports text inference with UD-IQ2_XXS and UD-Q4_K_XL, including the optional MTP companion. The Q4 pack streams MXFP4 experts from NVMe when they miss both memory caches.
-- **next:** Merge `feat/vision-qwen` into `main` for v0.3.0, add Pixtral ViT support for `nemochonk`, and add NemoChonk Nano JSON receipts under `benchmarks/receipts/`.
+- **next:** Push CI/release packaging fix, verify green CPU CI, and tag `v0.3.0` (when approved); then add Pixtral ViT support for `nemochonk` and NemoChonk Nano JSON receipts under `benchmarks/receipts/`.
 - **backlog:**
   - **Priority 1 — More model support:** Add popular MoE architectures beyond `qwen4exp`, `qwen35moe` and `nemochonk`.
   - **Priority 2 — More GPU support (community-tested):** Verify RDNA3/4 and add Wave32 fallback in `qsa.comp` for NVIDIA/Intel Vulkan once testers with those GPUs are available.

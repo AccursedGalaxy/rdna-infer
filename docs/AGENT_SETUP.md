@@ -18,7 +18,7 @@ The build requires Linux. If using the binary archive, skip the build tools and 
 
 | Step | What to look for |
 | --- | --- |
-| Compile | CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, liburing headers and library |
+| Compile | CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, `liburing`, `libpng`, and `libjpeg` headers/libraries (optional `libwebp`) |
 | Compile and validate shaders | `glslc` from shaderc and `spirv-val` from SPIRV-Tools, both with `SPV_VALVE_mixed_float_dot_product` support |
 | Run offline tests | Python 3, Bash 5+, `flock`, `setsid`, Git for the historical benchmark tests, local loopback sockets |
 | Run the first prompt | Mesa RADV, `vulkaninfo`, Khronos Vulkan validation layers, amdgpu VRAM counters |

@@ -19,7 +19,8 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends liburing-dev libvulkan-dev
+          sudo apt-get install -y --no-install-recommends \
+            liburing-dev libvulkan-dev libpng-dev libjpeg-dev libwebp-dev zlib1g-dev
           # Use newer shader tools and headers with the distribution's loader and libc.
           sdk=1.4.370.0
           curl -fLSs --retry 3 "https://sdk.lunarg.com/sdk/download/$sdk/linux/vulkansdk-linux-x86_64-$sdk.tar.xz" -o "$RUNNER_TEMP/sdk.tar.xz"
@@ -31,6 +32,7 @@ jobs:
       - name: Build and test offline
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DRDNA_STATIC_IMAGE_LIBS=ON \
             -DVulkan_INCLUDE_DIR="$SDK/include" -DGLSLC="$SDK/bin/glslc" -DSPIRV_VAL="$SDK/bin/spirv-val"
           cmake --build build --target rdna-infer test_phase4_cpu -j 2
           ./build/test_phase4_cpu

@@ -14,6 +14,7 @@ jobs:
       - name: Install build and test dependencies
         run: |
           pacman -Syu --noconfirm --needed git cmake ninja gcc liburing \
+            libpng libjpeg-turbo libwebp \
             vulkan-headers vulkan-icd-loader shaderc spirv-tools python util-linux
           glslc --version
           spirv-val --version
