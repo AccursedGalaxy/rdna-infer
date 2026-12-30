@@ -4,6 +4,7 @@
 #include "io_uring_reader.hpp"
 #include "route_prefetch.hpp"
 #include "tiered_cache.hpp"
+#include "vk_vision.hpp"
 
 #include "vk_compute.hpp"
 #include "prefill.hpp"
@@ -141,7 +142,13 @@ struct VkEngine::Impl : Compute {
     u32 suffix_winner{};
     u32 layer = 0, cursor = 0, batch = 1, winner = 0;
     bool prompt = false, sparse = false, decoding = false, have_logits = false;
-    u32 iq4_pairs, table, links, counts, position, group_at;
+    u32 iq4_pairs, table, links, counts, position, mrope_pos_at, group_at;
+    VkVision vision;
+    u32 mrope_sections_packed = 11u | (11u << 8) | (10u << 16);
+    bool mrope_active = false;
+    int32_t mrope_delta = 0;
+    std::vector<MRopePos> active_mrope;
+    std::span<const ImageSpan> active_images;
     u32 ple_history, state_end, gather_at, tiles_at, initial, scratch, logits_at, winner_at, prompt_depth;
     std::vector<u32> strides, layer_slots, layer_page;
     std::vector<u32> recurrent, history_at, pools, raw_keys;
@@ -744,6 +751,7 @@ struct VkEngine::Impl : Compute {
         links = alloc(link_stride * layers);
         counts = alloc(layers + 1);
         position = alloc(width);
+        mrope_pos_at = alloc(3 * width);
         group_at = alloc(9 + 512 + 3 * 256 + 8 * width);
         // Keep the large checkpoint upload page-aligned across prompt widths.
         alloc((-cursor) & 1023u);
@@ -851,6 +859,13 @@ struct VkEngine::Impl : Compute {
             suffix = record_prefill(1, prompt_depth > 2048, true);
             suffix_winner = winner_at;
         }
+        if (auto sec = model.arch_params.find("rope.dimension_sections");
+            sec && sec->is<json::Value::Array>() && sec->get<json::Value::Array>().size() >= 3) {
+            const auto &a = sec->get<json::Value::Array>();
+            u32 s0 = u32(a[0].get<int64_t>()), s1 = u32(a[1].get<int64_t>()), s2 = u32(a[2].get<int64_t>());
+            mrope_sections_packed = (s0 & 255u) | ((s1 & 255u) << 8) | ((s2 & 255u) << 16);
+        }
+        vision.init(*this, root, model);
         check_reserve();
     }
 
@@ -1392,8 +1407,10 @@ struct VkEngine::Impl : Compute {
                           u32 token = 0) {
             args[9] = position + token;
             args[10] = back;
-            args[7] = base;
-            args[8] = depth;
+            if (!(op == 0 && (extra_mode & 2u))) {
+                args[7] = base;
+                args[8] = depth;
+            }
             // Score and selection write disjoint outputs in the short decode.
             bool do_sync = sync && (prompt || op != 3);
             bool mirror = !prompt && mirror_depth && (op == 4 || op == 5);
@@ -1406,7 +1423,12 @@ struct VkEngine::Impl : Compute {
         auto apply = [&](u32 op, u32 n, u32 src, u32 width, u32 other = 0, bool sync = true) {
             u32 out = alloc(n);
             const auto theta = std::bit_cast<u32>(std::pow(1e7f, -2.0f / 64));
-            launch(op, {out, src, other, 0, width, theta}, op == 1 ? n : n / 64, 0, sync);
+            if (op == 0 && (mrope_active || (!prompt && vision.loaded()))) {
+                launch(op, {out, src, other, 0, width, theta, 0, mrope_sections_packed, mrope_pos_at},
+                       n / 64, 0, sync, 2u);
+            } else {
+                launch(op, {out, src, other, 0, width, theta}, op == 1 ? n : n / 64, 0, sync);
+            }
             return out;
         };
         u32 iq = (kv_only || !has_sparse_attn) ? 0 : matrix("indexer.q_proj", x, embd, 512, false);
@@ -2237,7 +2259,15 @@ struct VkEngine::Impl : Compute {
         }
         std::memcpy(dense + dense_size + (has_ple ? width * 2176 : 0), src, rows * embd * 2);
         put(counts + layers, 0);
-        for (u32 t = 0; t < rows; ++t) put(position + t, first + t + 1);
+        for (u32 t = 0; t < rows; ++t) {
+            put(position + t, first + t + 1);
+            if (vision.loaded()) {
+                u32 lp = u32(int64_t(first + t) + mrope_delta);
+                put(mrope_pos_at + 3 * t + 0, lp);
+                put(mrope_pos_at + 3 * t + 1, lp);
+                put(mrope_pos_at + 3 * t + 2, lp);
+            }
+        }
         const double before = ver.gpu_ms;
         if (tiered_mode)
             verify_tiered(pass, rows);
@@ -2301,6 +2331,12 @@ struct VkEngine::Impl : Compute {
         }
         tokens.push_back(ids.back());
         put(position, tokens.size());
+        if (vision.loaded()) {
+            u32 lp = u32(int64_t(tokens.size() - 1) + mrope_delta);
+            put(mrope_pos_at + 0, lp);
+            put(mrope_pos_at + 1, lp);
+            put(mrope_pos_at + 2, lp);
+        }
         uint64_t offsets[16]{};
         if (has_ple) {
             // Queue the independent n-gram reads before faulting in any one row.
@@ -2493,6 +2529,7 @@ struct VkEngine::Impl : Compute {
             } else {
                 std::memcpy(dense + dense_size, src, count * embd_bytes);
             }
+            stage_multimodal_chunk(first, end);
             prompt_depth = (end + 7) & ~7u;
             auto tp = record_tiered_prefill(count, has_sparse_attn && end > 2048, is_last);
             try {
@@ -2509,6 +2546,61 @@ struct VkEngine::Impl : Compute {
         counters.prefill_tokens += total - prefix;
         counters.prefill_ms += elapsed(start);
         return {logits, vocab};
+    }
+
+    static uint16_t bf16_rne(float x) {
+        u32 bits = std::bit_cast<u32>(x);
+        if ((bits & 0x7fffffffu) > 0x7f800000u) return uint16_t((bits >> 16) | 0x0040u);
+        u32 lsb = (bits >> 16) & 1u;
+        return uint16_t((bits + 0x7fffu + lsb) >> 16);
+    }
+
+    void stage_multimodal_chunk(u32 first, u32 end) {
+        if (!mrope_active) return;
+        for (u32 i = first; i < end; ++i) {
+            const auto &mp = active_mrope[i];
+            const u32 local = i - first;
+            put(mrope_pos_at + 3 * local + 0, mp.t);
+            put(mrope_pos_at + 3 * local + 1, mp.h);
+            put(mrope_pos_at + 3 * local + 2, mp.w);
+        }
+        if (active_images.empty()) return;
+        auto *embd_dst = reinterpret_cast<uint16_t *>(dense + dense_size + (has_ple ? width * 2176 : 0));
+        for (const auto &img : active_images) {
+            if (!img.embeddings) continue;
+            const u32 lo = std::max(first, img.token_offset);
+            const u32 hi = std::min(end, img.token_offset + img.n_tokens);
+            for (u32 i = lo; i < hi; ++i) {
+                const float *src = img.embeddings + size_t(i - img.token_offset) * embd;
+                uint16_t *dst = embd_dst + size_t(i - first) * embd;
+                for (u32 d = 0; d < embd; ++d) dst[d] = bf16_rne(src[d]);
+            }
+        }
+    }
+
+    std::span<const float> prefill_multimodal(std::span<const u32> ids, std::span<const ImageSpan> images,
+                                              u32 prefix, const CheckCancel &check) {
+        if (images.empty()) {
+            mrope_active = false;
+            mrope_delta = 0;
+            active_images = {};
+            active_mrope.clear();
+            return prefill(ids, prefix, check);
+        }
+        if (!vision.loaded()) throw std::runtime_error("Model bundle has no vision weights");
+        u32 next_pos = 0;
+        active_mrope = compute_mrope_positions(ids.size(), images, &next_pos);
+        mrope_delta = int32_t(next_pos) - int32_t(ids.size());
+        active_images = images;
+        mrope_active = true;
+        struct Clear {
+            Impl &self;
+            ~Clear() {
+                self.mrope_active = false;
+                self.active_images = {};
+            }
+        } clear{*this};
+        return prefill(ids, prefix, check);
     }
 
     std::span<const float> prefill(std::span<const u32> ids, u32 prefix, const CheckCancel &check) {
@@ -2577,6 +2669,7 @@ struct VkEngine::Impl : Compute {
             } else {
                 std::memcpy(dense + dense_size, src, (end - first) * embd_bytes);
             }
+            stage_multimodal_chunk(first, end);
             if (step + 2 < plan.size()) queue_read(slot, plan[step + 1].first, plan[step + 2].first);
             for (auto buffer : *pass) submit(buffer);
             account(true, end == total);
@@ -2589,6 +2682,7 @@ struct VkEngine::Impl : Compute {
     void reset() {
         route_prefetcher.reset();
         pending_rows = 0;
+        mrope_delta = 0;
         tokens.clear();
         mirror_valid = false;
         have_logits = false;
@@ -2697,6 +2791,12 @@ void VkEngine::commit_verified(u32 accepted) { impl_->commit_verified(accepted);
 std::span<const float> VkEngine::prefill(std::span<const u32> ids, u32 start, const CheckCancel &check) {
     return impl_->prefill(ids, start, check);
 }
+std::span<const float> VkEngine::prefill_multimodal(std::span<const u32> ids, std::span<const ImageSpan> images,
+                                                    u32 start, const CheckCancel &check) {
+    return impl_->prefill_multimodal(ids, images, start, check);
+}
+bool VkEngine::supports_vision() const { return impl_->vision.loaded(); }
+std::vector<float> VkEngine::encode_image(const PreparedImage &img) { return impl_->vision.encode(img); }
 std::span<const float> VkEngine::decode(std::span<const u32> ids) { return impl_->decode(ids); }
 u32 VkEngine::greedy_token() const {
     if (!impl_->have_logits) throw std::logic_error("No current logits");

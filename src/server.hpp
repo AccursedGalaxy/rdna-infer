@@ -45,6 +45,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::mutex owner_;
     uint64_t request_seq_ = 0, call_seq_ = 0;
+    VisionEmbeddingCache vision_cache_;
     struct TurnEnd {
         size_t rendered, generated;
     };

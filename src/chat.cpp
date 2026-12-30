@@ -169,6 +169,34 @@ public:
         control("<|im_end|>");
         text("\n");
     }
+    void image(const ChatImagePart &img, std::vector<ImageSpan> *spans) {
+        control("<|vision_start|>");
+        const size_t start = flush();
+        auto pad = tokenizer.encode("<|image_pad|>", true);
+        if (pad.size() != 1) throw std::invalid_argument("Tokenizer is missing <|image_pad|> special token");
+        ids.insert(ids.end(), img.n_tokens, pad[0]);
+        if (spans) {
+            spans->push_back(ImageSpan{
+                uint32_t(start), img.n_tokens, img.grid_w, img.grid_h, img.key_hash, nullptr,
+            });
+        }
+        control("<|vision_end|>");
+    }
+    void text_with_images(std::string_view content, std::span<const ChatImagePart> imgs,
+                          std::vector<ImageSpan> *spans) {
+        if (imgs.empty()) {
+            text(content);
+            return;
+        }
+        size_t pos = 0;
+        for (const auto &img : imgs) {
+            const size_t at = std::min(img.text_offset, content.size());
+            if (at > pos) text(content.substr(pos, at - pos));
+            image(img, spans);
+            pos = at;
+        }
+        if (pos < content.size()) text(content.substr(pos));
+    }
 };
 
 const Value *parameter_type(std::span<const ToolSpec> tools, std::string_view name, std::string_view key) {
@@ -302,7 +330,9 @@ std::vector<uint32_t> tokenize_reply(const Tokenizer &tokenizer, const ChatMessa
 }
 
 std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const ChatMessage> messages,
-                                    std::span<const ToolSpec> tools, const ChatRequest &options, size_t *system_tokens) {
+                                    std::span<const ToolSpec> tools, const ChatRequest &options, size_t *system_tokens,
+                                    std::vector<ImageSpan> *image_spans) {
+    if (image_spans) image_spans->clear();
     Prompt p(tokenizer);
     auto effort = options.effort();
     if (options.format == "nemochonk") {
@@ -417,7 +447,11 @@ std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const 
         }
         if (msg.role == "system" || msg.role == "developer" || msg.role == "user") {
             p.start(msg.role == "developer" ? "system" : msg.role);
-            p.text(qwen35 ? trim(msg.content) : std::string_view(msg.content));
+            if (!msg.images.empty()) {
+                p.text_with_images(msg.content, msg.images, image_spans);
+            } else {
+                p.text(qwen35 ? trim(msg.content) : std::string_view(msg.content));
+            }
         } else if (msg.role == "assistant") {
             p.start("assistant");
             const bool include = !qwen35 || options.preserve_thinking || i > last_user;

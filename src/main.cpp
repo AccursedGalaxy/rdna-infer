@@ -1,4 +1,5 @@
 #include "chat.hpp"
+#include "image.hpp"
 #include "phase2_capture.hpp"
 #include "prefix_cache.hpp"
 #include "spec_decode.hpp"
@@ -25,6 +26,8 @@ struct Options {
     uint32_t max_tokens = 512, steps = 1;
     std::optional<std::string> prompt;
     std::string system;
+    std::vector<fs::path> images;
+    std::string image_detail = "auto";
     fs::path parity, compare, prefill_reference;
     bool decode_from_checkpoint = false;
 };
@@ -109,6 +112,10 @@ Options parse(int argc, char **argv) {
             o.prompt = next();
         else if (arg == "--system")
             o.system = next();
+        else if (arg == "--image")
+            o.images.emplace_back(next());
+        else if (arg == "--image-detail")
+            o.image_detail = next();
         else if (arg == "-i" || arg == "--interactive")
             o.interactive = true;
         else if (arg == "--max-tokens")
@@ -347,6 +354,7 @@ void generate(Engine &engine, const Options &o) {
     Tokens ids;
     auto append = [&](const Tokens &part) { ids.insert(ids.end(), part.begin(), part.end()); };
     auto prompt = o.prompt;
+    bool images_consumed = false;
     do {
         if (!prompt) {
             std::cerr << "> " << std::flush;
@@ -355,7 +363,10 @@ void generate(Engine &engine, const Options &o) {
             if (line.empty()) continue;
             prompt = std::move(line);
         }
+        std::vector<ImageSpan> image_spans;
+        std::vector<std::vector<float>> image_embds;
         if (o.raw) {
+            if (!o.images.empty()) throw std::invalid_argument("--image cannot be combined with --raw");
             if (ids.empty()) {
                 if (m.add_bos_token && m.bos_token_id >= 0) ids.push_back(m.bos_token_id);
                 if (!o.system.empty()) append(tokenizer.encode(o.system + "\n"));
@@ -364,10 +375,51 @@ void generate(Engine &engine, const Options &o) {
         } else {
             std::vector<ChatMessage> messages;
             if (ids.empty() && !o.system.empty()) messages.push_back({"system", o.system});
-            messages.push_back({"user", *prompt});
+            ChatMessage user_msg{"user", *prompt};
+            if (!images_consumed && !o.images.empty()) {
+                if (!engine.supports_vision())
+                    throw std::runtime_error("Model bundle has no vision weights (pack mmproj with tools/pack_slab.py --mmproj-only)");
+                VisionPreprocConfig vcfg{};
+                if (m.vision_params) {
+                    const auto &vp = *m.vision_params;
+                    if (auto p = vp.find("patch_size"); p && p->is<int64_t>()) vcfg.patch_size = uint32_t(p->get<int64_t>());
+                    if (auto p = vp.find("spatial_merge_size"); p && p->is<int64_t>())
+                        vcfg.spatial_merge = uint32_t(p->get<int64_t>());
+                    if (auto p = vp.find("image_min_pixels"); p && p->is<int64_t>())
+                        vcfg.min_pixels = uint64_t(p->get<int64_t>());
+                    if (auto p = vp.find("image_max_pixels"); p && p->is<int64_t>())
+                        vcfg.max_pixels = uint64_t(p->get<int64_t>());
+                }
+                vcfg = vision_budget(vcfg, o.image_detail);
+                for (const auto &img_path : o.images) {
+                    std::ifstream raw_in(img_path, std::ios::binary | std::ios::ate);
+                    if (!raw_in) throw std::runtime_error("Cannot open image: " + img_path.string());
+                    auto sz = raw_in.tellg();
+                    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+                    raw_in.seekg(0);
+                    raw_in.read(reinterpret_cast<char *>(raw.data()), sz);
+                    auto rgb = decode_image_bytes(raw);
+                    auto prep = prepare_qwen_image(rgb, raw, vcfg);
+                    user_msg.images.push_back(ChatImagePart{0, prep.n_tokens, prep.grid_w, prep.grid_h, prep.key_hash});
+                    auto t0 = std::chrono::steady_clock::now();
+                    image_embds.push_back(engine.encode_image(prep));
+                    if (o.stats) {
+                        double vit_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - t0)
+                                            .count();
+                        std::cerr << "vision_img=" << prep.width << "x" << prep.height
+                                  << " grid=" << prep.grid_w << "x" << prep.grid_h
+                                  << " patches=" << prep.n_patches << " vis_tokens=" << prep.n_tokens
+                                  << " vit_ms=" << vit_ms << '\n';
+                    }
+                }
+                images_consumed = true;
+            }
+            messages.push_back(std::move(user_msg));
             auto chat = o.chat;
             if (!m.chat_format.empty()) chat.format = m.chat_format;
-            auto turn = tokenize_chat(tokenizer, messages, {}, chat);
+            auto turn = tokenize_chat(tokenizer, messages, {}, chat, nullptr, &image_spans);
+            for (size_t i = 0; i < image_spans.size(); ++i) image_spans[i].embeddings = image_embds[i].data();
             if (ids.empty())
                 ids = std::move(turn);
             else {
@@ -382,7 +434,8 @@ void generate(Engine &engine, const Options &o) {
         }
         prompt.reset();
         auto before = engine.stats();
-        auto logits = cache.prefill(engine, ids);
+        auto logits = image_spans.empty() ? cache.prefill(engine, ids)
+                                          : engine.prefill_multimodal(ids, image_spans, 0);
         StreamingDecoder decoder(tokenizer);
         decode_tokens(engine, ids, logits, o.sampling, rng, o.max_tokens, o.config.spec_max_k, false,
                       [] { return std::optional<uint32_t>{}; },
@@ -408,6 +461,7 @@ for packing and optional thermal-guard usage (scripts/safe_gpu_run.sh).
 
 run
   -p, --prompt TEXT   -i, --interactive   --system TEXT   --raw
+  --image FILE (repeatable)   --image-detail low|auto|high
   --max-tokens N   --top-p F   --top-k N   --min-p F   --seed N
   --repeat-penalty F   --repeat-last-n N
   --parity-tokens FILE   --steps N   --compare-ckpt DIR

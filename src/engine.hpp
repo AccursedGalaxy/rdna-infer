@@ -1,6 +1,8 @@
 #pragma once
 
+#include "image.hpp"
 #include "manifest.hpp"
+#include "vision_cache.hpp"
 
 #include <functional>
 #include <memory>
@@ -56,6 +58,16 @@ public:
     // Logits remain valid until the next state-changing operation.
     virtual std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos,
                                            const CheckCancel &check = {}) = 0;
+    virtual std::span<const float> prefill_multimodal(std::span<const uint32_t> full_tokens,
+                                                      std::span<const ImageSpan> images, uint32_t start_pos,
+                                                      const CheckCancel &check = {}) {
+        if (images.empty()) return prefill(full_tokens, start_pos, check);
+        throw std::runtime_error("Loaded engine does not support multimodal image inputs");
+    }
+    virtual bool supports_vision() const { return false; }
+    virtual std::vector<float> encode_image(const PreparedImage &) {
+        throw std::runtime_error("Loaded engine does not support vision encoding");
+    }
     virtual std::span<const float> decode(std::span<const uint32_t> full_tokens) = 0;
     virtual bool supports_spec_verify() const { return false; }
     virtual DraftMode draft_mode() const { return DraftMode::ngram; }

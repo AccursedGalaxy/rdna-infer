@@ -13,6 +13,11 @@ public:
     uint32_t current_pos() const override;
     std::span<const float> prefill(std::span<const uint32_t> full_tokens, uint32_t start_pos,
                                    const CheckCancel &check = {}) override;
+    std::span<const float> prefill_multimodal(std::span<const uint32_t> full_tokens,
+                                              std::span<const ImageSpan> images, uint32_t start_pos,
+                                              const CheckCancel &check = {}) override;
+    bool supports_vision() const override;
+    std::vector<float> encode_image(const PreparedImage &img) override;
     std::span<const float> decode(std::span<const uint32_t> full_tokens) override;
     bool supports_spec_verify() const override;
     std::span<const float> verify_draft(std::span<const uint32_t> full_tokens, uint32_t draft_count) override;

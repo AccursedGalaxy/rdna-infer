@@ -1,6 +1,7 @@
 #include "server.hpp"
 
 #include "chat.hpp"
+#include "image.hpp"
 #include "spec_decode.hpp"
 
 #include <arpa/inet.h>
@@ -33,7 +34,7 @@ struct BadRequest {
     const char *status = "400 Bad Request";
 };
 
-constexpr size_t max_body = 16 << 20;
+constexpr size_t max_body = 64 << 20;
 constexpr size_t max_headers = 64 << 10;
 
 bool is_loopback(std::string_view host) {
@@ -233,20 +234,87 @@ const Value *field(const Value &v, std::string_view key) {
     return p && !p->is<std::nullptr_t>() ? p : nullptr;
 }
 
-std::string content(const Value &msg) {
-    auto v = field(msg, "content");
-    if (!v) return {};
-    if (v->is<std::string>()) return v->get<std::string>();
+struct ParsedContent {
     std::string text;
-    for (auto &part : v->get<Array>()) {
-        if (part.at("type") != "text") throw BadRequest{"Only text parts are supported"};
-        text += part.at("text").get<std::string>();
-    }
-    return text;
+    std::vector<ChatImagePart> images;
+    std::vector<PreparedImage> prepared;
+};
+
+VisionPreprocConfig preproc_from_manifest(const ModelManifest &manifest) {
+    VisionPreprocConfig cfg{};
+    if (!manifest.vision_params) return cfg;
+    const auto &vp = *manifest.vision_params;
+    auto u32 = [&](std::string_view k, uint32_t def) {
+        auto p = vp.find(k);
+        return (p && p->is<int64_t>() && p->get<int64_t>() > 0) ? uint32_t(p->get<int64_t>()) : def;
+    };
+    auto u64 = [&](std::string_view k, uint64_t def) {
+        auto p = vp.find(k);
+        return (p && p->is<int64_t>() && p->get<int64_t>() > 0) ? uint64_t(p->get<int64_t>()) : def;
+    };
+    cfg.patch_size = u32("patch_size", 16);
+    cfg.spatial_merge = u32("spatial_merge_size", 2);
+    cfg.min_pixels = u64("image_min_pixels", 65536);
+    cfg.max_pixels = u64("image_max_pixels", 1048576);
+    auto vec3 = [&](std::string_view k, std::array<float, 3> def) {
+        auto p = vp.find(k);
+        if (!p || !p->is<Array>() || p->get<Array>().size() != 3) return def;
+        const auto &a = p->get<Array>();
+        for (size_t i = 0; i < 3; ++i)
+            def[i] = a[i].is<double>() ? float(a[i].get<double>()) : float(a[i].get<int64_t>());
+        return def;
+    };
+    cfg.mean = vec3("image_mean", cfg.mean);
+    cfg.std = vec3("image_std", cfg.std);
+    return cfg;
 }
 
-ChatMessage message(const Value &v) {
-    ChatMessage m{v.at("role").get<std::string>(), content(v)};
+ParsedContent parse_content(const Value &msg, const VisionPreprocConfig &base_cfg, bool vision_enabled) {
+    ParsedContent out;
+    auto v = field(msg, "content");
+    if (!v) return out;
+    if (v->is<std::string>()) {
+        out.text = v->get<std::string>();
+        return out;
+    }
+    for (auto &part : v->get<Array>()) {
+        const auto &type = part.at("type").get<std::string>();
+        if (type == "text") {
+            out.text += part.at("text").get<std::string>();
+        } else if (type == "image_url") {
+            if (!vision_enabled)
+                throw BadRequest{"Model bundle has no vision weights (pack mmproj with tools/pack_slab.py --mmproj-only)"};
+            const auto &iu = part.at("image_url");
+            std::string url;
+            std::string detail = "auto";
+            if (iu.is<std::string>()) {
+                url = iu.get<std::string>();
+            } else {
+                url = iu.at("url").get<std::string>();
+                if (auto d = field(iu, "detail")) detail = d->get<std::string>();
+            }
+            auto raw = decode_image_data_uri(url);
+            auto rgb = decode_image_bytes(raw);
+            auto prep = prepare_qwen_image(rgb, raw, vision_budget(base_cfg, detail));
+            out.images.push_back(ChatImagePart{
+                out.text.size(), prep.n_tokens, prep.grid_w, prep.grid_h, prep.key_hash,
+            });
+            out.prepared.push_back(std::move(prep));
+        } else {
+            throw BadRequest{"Unsupported content part type: " + type};
+        }
+    }
+    return out;
+}
+
+ChatMessage message(const Value &v, const VisionPreprocConfig &base_cfg, bool vision_enabled,
+                    std::vector<PreparedImage> *prepared_out = nullptr) {
+    auto parsed = parse_content(v, base_cfg, vision_enabled);
+    ChatMessage m{v.at("role").get<std::string>(), std::move(parsed.text)};
+    m.images = std::move(parsed.images);
+    if (prepared_out) {
+        for (auto &p : parsed.prepared) prepared_out->push_back(std::move(p));
+    }
     if (m.role == "assistant") {
         auto reasoning = field(v, "reasoning_content");
         if (!reasoning) reasoning = field(v, "reasoning");
@@ -309,17 +377,19 @@ struct Completion {
     SamplingParams sampling;
     std::vector<ToolSpec> tools;
     Tokens prompt, response_prefix;
+    std::vector<ImageSpan> images;
+    std::vector<PreparedImage> prepared_images;
     uint32_t limit;
     bool stream = false, include_usage = false;
 };
 
 Completion parse_completion(std::string_view body, const ServerConfig &config, const Tokenizer &tokenizer,
-                            uint32_t context, std::string_view chat_format) {
+                            uint32_t context, const ModelManifest &manifest, bool vision_enabled) {
     try {
         auto v = json::parse(body);
         Completion r;
         r.chat = thinking(v, config, r.alias);
-        if (!chat_format.empty()) r.chat.format = std::string(chat_format);
+        if (!manifest.chat_format.empty()) r.chat.format = manifest.chat_format;
         r.chat.effort();
         if (auto p = field(v, "stream")) r.stream = p->get<bool>();
         if (auto opts = field(v, "stream_options")) {
@@ -366,8 +436,10 @@ Completion parse_completion(std::string_view body, const ServerConfig &config, c
         int64_t limit = max ? max->get<int64_t>() : 2048;
         if (limit <= 0) throw BadRequest{"Token limit must be positive"};
 
+        const auto base_cfg = preproc_from_manifest(manifest);
         std::vector<ChatMessage> messages;
-        for (auto &item : v.at("messages").get<Array>()) messages.push_back(message(item));
+        for (auto &item : v.at("messages").get<Array>())
+            messages.push_back(message(item, base_cfg, vision_enabled, &r.prepared_images));
         if (messages.empty()) throw BadRequest{"Expected at least one message"};
         if (auto tools = field(v, "tools")) {
             for (auto &item : tools->get<Array>()) {
@@ -378,7 +450,7 @@ Completion parse_completion(std::string_view body, const ServerConfig &config, c
                 r.tools.push_back({item});
             }
         }
-        r.prompt = tokenize_chat(tokenizer, messages, r.tools, r.chat, &r.system_tokens);
+        r.prompt = tokenize_chat(tokenizer, messages, r.tools, r.chat, &r.system_tokens, &r.images);
         if (r.prompt.size() >= context) throw BadRequest{"Prompt exceeds context"};
         if (auto p = field(v, "response_prefix")) {
             if (r.chat.effort() != "off" || !r.tools.empty())
@@ -673,7 +745,7 @@ void Server::handle(int fd) {
         if (req.method != "POST" || req.path != "/v1/chat/completions")
             throw BadRequest{"Unknown endpoint", "404 Not Found"};
 
-        auto r = parse_completion(req.body, config_, tokenizer_, context, m.chat_format);
+        auto r = parse_completion(req.body, config_, tokenizer_, context, m, engine_.supports_vision());
         std::lock_guard lock(owner_);
         if (stopping_) return;
         // The template normalizes whitespace and rewrites JSON tool calls as XML.
@@ -709,8 +781,29 @@ void Server::handle(int fd) {
         bool loop_broken = false;
         bool prefilled = false;
         try {
-            auto logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride, r.system_tokens,
-                                         [&] { conn.check(); });
+            std::span<const float> logits;
+            if (r.images.empty()) {
+                logits = cache_.prefill(engine_, ids, config_.prefix_checkpoint_stride, r.system_tokens,
+                                        [&] { conn.check(); });
+            } else {
+                // Encode any uncached images into host-RAM LRU cache and run multimodal prefill.
+                for (size_t idx = 0; idx < r.images.size(); ++idx) {
+                    auto &span = r.images[idx];
+                    const auto *hit = vision_cache_.find(span.key_hash);
+                    if (!hit) {
+                        auto emb = engine_.encode_image(r.prepared_images[idx]);
+                        const uint32_t embd_dim = span.n_tokens ? uint32_t(emb.size() / span.n_tokens) : 0;
+                        hit = vision_cache_.put(VisionEmbeddingCache::Entry{
+                            span.key_hash, span.grid_w, span.grid_h, span.n_tokens, embd_dim, std::move(emb),
+                        });
+                    }
+                    if (!hit) throw std::runtime_error("Image embedding exceeds vision cache capacity");
+                    span.embeddings = hit->data.data();
+                }
+                if (engine_.current_pos()) engine_.reset();
+                logits = engine_.prefill_multimodal(ids, r.images, 0, [&] { conn.check(); });
+                cache_.record_live(ids);
+            }
             prefilled = true;
             auto count = engine_.stats().prefill_tokens - before.prefill_tokens;
             cached = prompt - count;

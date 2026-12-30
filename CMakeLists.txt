@@ -22,8 +22,15 @@ find_path(URING_INCLUDE_DIR liburing.h REQUIRED)
 
 add_compile_options(-Wall -Wextra -Wpedantic -ffp-contract=off)
 find_package(Threads REQUIRED)
-add_library(rdna_core STATIC src/tokenizer.cpp src/chat.cpp src/server.cpp)
-target_link_libraries(rdna_core PUBLIC Threads::Threads)
+find_package(PNG REQUIRED)
+find_package(JPEG REQUIRED)
+find_library(WEBP_LIB webp)
+add_library(rdna_core STATIC src/tokenizer.cpp src/chat.cpp src/image.cpp src/server.cpp)
+target_link_libraries(rdna_core PUBLIC Threads::Threads PNG::PNG JPEG::JPEG)
+if(WEBP_LIB)
+    target_compile_definitions(rdna_core PRIVATE RDNA_HAVE_WEBP=1)
+    target_link_libraries(rdna_core PUBLIC ${WEBP_LIB})
+endif()
 target_include_directories(rdna_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(test_phase4_cpu tests/test_phase4_cpu.cpp)
 target_compile_definitions(test_phase4_cpu PRIVATE _GLIBCXX_ASSERTIONS)
@@ -137,18 +144,28 @@ add_custom_command(OUTPUT ${selection}
     COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/select.comp -o ${selection}
     COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${selection}
     DEPENDS shaders/select.comp shaders/slice.glsl VERBATIM)
+
+set(vision_shaders)
+foreach(vkernel vit_ops vit_attn vit_gemm)
+    set(vspv ${CMAKE_CURRENT_BINARY_DIR}/${vkernel}.spv)
+    add_custom_command(OUTPUT ${vspv}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -Werror ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${vkernel}.comp -o ${vspv}
+        COMMAND ${SPIRV_VAL} --target-env vulkan1.2 ${vspv}
+        DEPENDS shaders/${vkernel}.comp VERBATIM)
+    list(APPEND vision_shaders ${vspv})
+endforeach()
 add_executable(vk_qsa_stress probes/vk_qsa_stress.cpp ${selection} ${CMAKE_CURRENT_BINARY_DIR}/qsa.spv)
 target_link_libraries(vk_qsa_stress PRIVATE Vulkan::Vulkan)
 target_compile_definitions(vk_qsa_stress PRIVATE SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 
-add_library(rdna_engine STATIC src/vk_engine.cpp src/nano_engine.cpp ${engine_shaders} ${selection})
+add_library(rdna_engine STATIC src/vk_engine.cpp src/nano_engine.cpp ${engine_shaders} ${selection} ${vision_shaders})
 add_dependencies(rdna_engine expert_shader live_shader)
 target_include_directories(rdna_engine PRIVATE probes ${URING_INCLUDE_DIR})
 target_link_libraries(rdna_engine PUBLIC rdna_core PRIVATE Vulkan::Vulkan ${URING_LIB})
 add_executable(rdna-infer src/main.cpp)
 target_link_libraries(rdna-infer PRIVATE rdna_core rdna_engine Vulkan::Vulkan ${URING_LIB})
 install(TARGETS rdna-infer RUNTIME DESTINATION build)
-install(FILES ${engine_shaders} ${selection} DESTINATION build)
+install(FILES ${engine_shaders} ${selection} ${vision_shaders} DESTINATION build)
 install(PROGRAMS scripts/safe_gpu_run.sh scripts/opencode_rdna.py DESTINATION scripts)
 install(FILES tools/pack_slab.py tools/benchmark_receipt.py DESTINATION tools)
 install(FILES LICENSE README.md STATUS.md DESTINATION .)

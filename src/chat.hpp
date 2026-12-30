@@ -2,6 +2,7 @@
 
 #include "json.hpp"
 #include "tokenizer.hpp"
+#include "vision_cache.hpp"
 
 #include <optional>
 
@@ -16,11 +17,20 @@ struct ToolCall {
     json::Value arguments = json::Value::Object{};
 };
 
+struct ChatImagePart {
+    size_t text_offset = 0; // Byte offset inside ChatMessage::content where this image appears.
+    uint32_t n_tokens = 0;
+    uint32_t grid_w = 0;
+    uint32_t grid_h = 0;
+    std::array<uint8_t, 32> key_hash{};
+};
+
 struct ChatMessage {
     std::string role, content;
     std::string reasoning_content{};
     std::vector<ToolCall> tool_calls{};
     std::string tool_call_id{};
+    std::vector<ChatImagePart> images{};
 };
 
 struct ChatRequest {
@@ -33,7 +43,8 @@ struct ChatRequest {
 
 std::vector<uint32_t> tokenize_chat(const Tokenizer &tokenizer, std::span<const ChatMessage> messages,
                                     std::span<const ToolSpec> tools = {}, const ChatRequest &options = {},
-                                    size_t *system_tokens = nullptr);
+                                    size_t *system_tokens = nullptr,
+                                    std::vector<ImageSpan> *image_spans = nullptr);
 
 // Assistant history after the generation prompt, including the turn terminator.
 std::vector<uint32_t> tokenize_reply(const Tokenizer &, const ChatMessage &, const ChatRequest &);

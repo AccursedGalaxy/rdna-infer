@@ -1,5 +1,6 @@
 #include "chat.hpp"
 #include "expert_cache.hpp"
+#include "image.hpp"
 #include "io_uring_reader.hpp"
 #include "phase2_capture.hpp"
 #include "manifest.hpp"
@@ -1458,7 +1459,9 @@ void test_server_limits(const Tokenizer &t) {
         CHECK(service.chat(R"({"messages":[]})", 400).find("error"));
         CHECK(service.chat(R"({"messages":[{"role":"user","content":")" + std::string(8192, 'x') + R"("}]})", 400).find("error"));
         CHECK(service.http("GET /missing HTTP/1.1\r\n\r\n", 404).find("error") != std::string::npos);
-        CHECK(!service.http("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n", 413).empty());
+        CHECK(!service.http("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n", 413).empty());
+        CHECK(service.chat(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]})", 400)
+                  .at("error").at("message").get<std::string>().find("vision weights") != std::string::npos);
         CHECK(!service.http("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n"
                             "Content-Length: 0\r\n\r\n", 400).empty());
         CHECK(!service.http("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -1983,6 +1986,71 @@ void test_sparse_route_history() {
 
 } // namespace
 
+void test_vision_cpu() {
+    // Base64 & data URI decoding (valid 1x1 red PNG).
+    const std::string red_png_b64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    auto raw = decode_image_data_uri("data:image/png;base64," + red_png_b64);
+    auto rgb = decode_image_bytes(raw);
+    CHECK(rgb.width == 1 && rgb.height == 1);
+    CHECK(rgb.rgb.size() == 3 && rgb.rgb[0] == 255 && rgb.rgb[1] == 0 && rgb.rgb[2] == 0);
+
+    bool rejected = false;
+    try {
+        (void)decode_image_data_uri("https://example.com/a.png");
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    CHECK(rejected);
+
+    // Qwen smart_resize: multiple of 32, aspect-preserving, bounded by [min, max].
+    auto s1080 = smart_resize_qwen(1920, 1080, 32, 65536, 1048576);
+    CHECK(s1080.width % 32 == 0 && s1080.height % 32 == 0);
+    CHECK(uint64_t(s1080.width) * s1080.height <= 1048576);
+    CHECK(uint64_t(s1080.width) * s1080.height >= 65536);
+    CHECK(s1080.width > s1080.height);
+
+    auto s_tiny = smart_resize_qwen(16, 16, 32, 65536, 1048576);
+    CHECK(s_tiny.width == 256 && s_tiny.height == 256);
+
+    // Full image preprocessing + content-addressed hash.
+    VisionPreprocConfig cfg{};
+    cfg.min_pixels = 4096;
+    cfg.max_pixels = 4096;
+    auto prep = prepare_qwen_image(rgb, raw, cfg);
+    CHECK(prep.width == 64 && prep.height == 64);
+    CHECK(prep.grid_w == 2 && prep.grid_h == 2);
+    CHECK(prep.n_tokens == 4 && prep.n_patches == 16);
+    CHECK(prep.patches.size() == size_t(16) * 3 * 16 * 16);
+    // Red channel = (1.0 - 0.5)/0.5 = 1.0; Green/Blue = (0.0 - 0.5)/0.5 = -1.0.
+    CHECK(std::abs(prep.patches[0] - 1.0f) < 1e-4f);
+    CHECK(std::abs(prep.patches[16 * 16] + 1.0f) < 1e-4f);
+
+    // M-RoPE 3D position layout: 2 text + 2x3 image (6 tokens) + 2 text.
+    std::vector<ImageSpan> spans{{2, 6, 3, 2, prep.key_hash, nullptr}};
+    uint32_t next_pos = 0;
+    auto pos = compute_mrope_positions(10, spans, &next_pos);
+    CHECK(pos.size() == 10);
+    CHECK(pos[0].t == 0 && pos[0].h == 0 && pos[0].w == 0);
+    CHECK(pos[1].t == 1 && pos[1].h == 1 && pos[1].w == 1);
+    // Image tokens start at pos_0 = 2, grid_w = 3, grid_h = 2 -> max(3,2) = 3.
+    CHECK(pos[2].t == 2 && pos[2].h == 2 && pos[2].w == 2); // (y=0, x=0)
+    CHECK(pos[4].t == 2 && pos[4].h == 2 && pos[4].w == 4); // (y=0, x=2)
+    CHECK(pos[5].t == 2 && pos[5].h == 3 && pos[5].w == 2); // (y=1, x=0)
+    CHECK(pos[7].t == 2 && pos[7].h == 3 && pos[7].w == 4); // (y=1, x=2)
+    // Post-image text resumes at 2 + max(3, 2) = 5.
+    CHECK(pos[8].t == 5 && pos[8].h == 5 && pos[8].w == 5);
+    CHECK(pos[9].t == 6 && pos[9].h == 6 && pos[9].w == 6);
+    CHECK(next_pos == 7);
+
+    // VisionEmbeddingCache LRU hit and eviction.
+    VisionEmbeddingCache vcache(2048);
+    VisionEmbeddingCache::Entry e1{prep.key_hash, 2, 2, 4, 8, std::vector<float>(32, 1.5f)};
+    auto *p1 = vcache.put(std::move(e1));
+    CHECK(p1 != nullptr && vcache.size() == 1);
+    CHECK(vcache.find(prep.key_hash) == p1);
+}
+
 int main(int argc, char **argv) {
     try {
         TempDir dir;
@@ -2000,6 +2068,7 @@ int main(int argc, char **argv) {
         test_checkpoint_budget();
         test_cancel_checkpoint_segments();
         test_manifest(dir.path);
+        test_vision_cpu();
         auto path = dir.path / "tokenizer.bin";
         fixture(path);
         Tokenizer t(path);

@@ -1,0 +1,113 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Bidirectional FlashAttention-2 for Vision Transformers (Wave32 & Wave64 safe).
+// Natively supports head_dim = 64, 72 (Qwen3.5/Qwen4), and 128 (Pixtral) with zero spills.
+// Dispatch: x = ceil(n_pos / 2), y = n_head, z = 1 (2 queries per 64-thread workgroup).
+layout(local_size_x = 64) in;
+
+layout(binding = 1, std430) buffer Act { float v[]; };
+
+layout(push_constant) uniform Args {
+    uint dst;     // output float offset [n_pos, n_head * d_head]
+    uint qkv;     // fused QKV float offset [n_pos, 3 * n_head * d_head]
+    uint n_pos;   // number of visual patches
+    uint n_head;  // attention head count (e.g., 16)
+    uint d_head;  // head dimension (<= 128, e.g., 72 or 128)
+    uint scale_u; // floatBitsToUint(1.0 / sqrt(d_head))
+} p;
+
+const uint TILE_K = 32u;
+const uint MAX_D = 128u;
+
+shared float16_t kTile[TILE_K][MAX_D];
+shared float16_t vTile[TILE_K][MAX_D];
+
+// Reduce across a 32-lane half-group; works identically on Wave32 and Wave64.
+float reduce32(float x) {
+    x += subgroupShuffleXor(x, 16u);
+    x += subgroupShuffleXor(x, 8u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 1u);
+    return x;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x; // 0..63
+    uint sub = lid >> 5u;              // 0 or 1 (explicit 32-lane half-group)
+    uint lane = lid & 31u;             // 0..31
+    uint q_pos = gl_WorkGroupID.x * 2u + sub;
+    uint head = gl_WorkGroupID.y;
+
+    uint embd = p.n_head * p.d_head;
+    uint qkv_stride = 3u * embd;
+    float scale = uintBitsToFloat(p.scale_u);
+    const float log2e = 1.4426950408889634;
+
+    float q_reg[4];
+    float o_reg[4];
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        uint d = lane + 32u * c;
+        q_reg[c] = (q_pos < p.n_pos && d < p.d_head)
+                       ? v[p.qkv + q_pos * qkv_stride + head * p.d_head + d] * scale
+                       : 0.0;
+        o_reg[c] = 0.0;
+    }
+
+    float m_i = -1e30;
+    float l_i = 0.0;
+
+    for (uint k_base = 0u; k_base < p.n_pos; k_base += TILE_K) {
+        uint k_count = min(TILE_K, p.n_pos - k_base);
+
+        // Cooperatively load K and V tile into LDS across all 64 threads.
+        for (uint idx = lid; idx < TILE_K * p.d_head; idx += 64u) {
+            uint tk = idx / p.d_head;
+            uint td = idx % p.d_head;
+            if (tk < k_count) {
+                uint base = p.qkv + (k_base + tk) * qkv_stride + head * p.d_head + td;
+                kTile[tk][td] = float16_t(v[base + embd]);
+                vTile[tk][td] = float16_t(v[base + 2u * embd]);
+            } else {
+                kTile[tk][td] = float16_t(0.0);
+                vTile[tk][td] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        if (q_pos < p.n_pos) {
+            for (uint tk = 0u; tk < k_count; ++tk) {
+                float dot = 0.0;
+                [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                    uint d = lane + 32u * c;
+                    if (d < p.d_head) dot = fma(q_reg[c], float(kTile[tk][d]), dot);
+                }
+                float score = reduce32(dot);
+
+                float m_new = max(m_i, score);
+                float alpha = exp2((m_i - m_new) * log2e);
+                float beta = exp2((score - m_new) * log2e);
+                l_i = fma(l_i, alpha, beta);
+                m_i = m_new;
+
+                [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                    uint d = lane + 32u * c;
+                    if (d < p.d_head) o_reg[c] = fma(o_reg[c], alpha, beta * float(vTile[tk][d]));
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (q_pos < p.n_pos) {
+        float inv_l = l_i > 0.0 ? (1.0 / l_i) : 0.0;
+        uint out_base = p.dst + q_pos * embd + head * p.d_head;
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            uint d = lane + 32u * c;
+            if (d < p.d_head) v[out_base + d] = o_reg[c] * inv_l;
+        }
+    }
+}

@@ -1,0 +1,146 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint op = 0;
+layout(local_size_x = 64) in;
+
+layout(binding = 0, std430) readonly buffer Weights { uint w[]; };
+layout(binding = 1, std430) buffer Act { float v[]; };
+
+layout(push_constant) uniform Args {
+    uint dst;   // output float offset
+    uint x;     // input float offset
+    uint y;     // second input or weight byte offset
+    uint z;     // bias byte offset (or extra offset)
+    uint a;     // dim / n_head / grid_w
+    uint b;     // count / head_dim / grid_h
+    uint c;     // stride / n_pos / pos_table_side
+    uint d;     // eps bits / freq_base bits / merge_size
+} p;
+
+shared float partials[4];
+
+float weight_f32(uint byte_off, uint idx) {
+    return uintBitsToFloat(w[byte_off / 4u + idx]);
+}
+
+float reduce_sum(float val) {
+    float s = subgroupAdd(val);
+    if (gl_SubgroupInvocationID == 0u) partials[gl_SubgroupID] = s;
+    barrier();
+    float total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += partials[i];
+    barrier();
+    return total;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if (op == 0u) {
+        // LayerNorm: one workgroup per token row [dim = p.a].
+        uint dim = p.a;
+        uint row_src = p.x + wg * dim;
+        uint row_dst = p.dst + wg * dim;
+        float sum = 0.0;
+        for (uint i = lane; i < dim; i += 64u) sum += v[row_src + i];
+        float mean = reduce_sum(sum) / float(dim);
+
+        float var_sum = 0.0;
+        for (uint i = lane; i < dim; i += 64u) {
+            float diff = v[row_src + i] - mean;
+            var_sum = fma(diff, diff, var_sum);
+        }
+        float inv_std = inversesqrt(reduce_sum(var_sum) / float(dim) + uintBitsToFloat(p.d));
+        for (uint i = lane; i < dim; i += 64u) {
+            float val = (v[row_src + i] - mean) * inv_std;
+            v[row_dst + i] = fma(val, weight_f32(p.y, i), weight_f32(p.z, i));
+        }
+    } else if (op == 1u) {
+        // 2D Vision RoPE in-place on Q and K inside fused QKV [n_pos, 3, n_head, head_dim].
+        // Dispatch: x = n_pos, y = 2 * n_head (0..n_head-1 = Q, n_head..2*n_head-1 = K).
+        uint pos = gl_WorkGroupID.x;
+        uint h_idx = gl_WorkGroupID.y;
+        uint n_head = p.a;
+        uint d_head = p.b;
+        uint half_d = d_head / 2u;
+        uint quarter_d = d_head / 4u;
+        if (lane >= half_d) return;
+
+        // Reconstruct (y, x) patch coordinates in 2x2 merge order (ty, tx, dy, dx).
+        uint pw = p.c; // merged grid_w
+        uint merge = p.d;
+        uint m2 = merge * merge;
+        uint block = pos / m2;
+        uint local = pos % m2;
+        uint py = (block / pw) * merge + (local / merge);
+        uint px = (block % pw) * merge + (local % merge);
+
+        bool is_x = lane >= quarter_d;
+        uint pair = is_x ? (lane - quarter_d) : lane;
+        float coord = float(is_x ? px : py);
+        float inv_freq = pow(10000.0, -2.0 * float(pair) / float(half_d));
+        float theta = coord * inv_freq;
+        float c = cos(theta), s = sin(theta);
+
+        uint embd = n_head * d_head;
+        uint qk_sel = h_idx / n_head; // 0 = Q, 1 = K
+        uint h = h_idx % n_head;
+        uint base = p.x + pos * (3u * embd) + qk_sel * embd + h * d_head;
+        float x0 = v[base + lane];
+        float x1 = v[base + lane + half_d];
+        v[base + lane] = x0 * c - x1 * s;
+        v[base + lane + half_d] = x0 * s + x1 * c;
+    } else if (op == 2u) {
+        // GELU-tanh in-place over p.a floats.
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx >= p.a) return;
+        float x = v[p.x + idx];
+        const float k = 0.7978845608028654; // sqrt(2 / pi)
+        float inner = k * (x + 0.044715 * x * x * x);
+        v[p.dst + idx] = 0.5 * x * (1.0 + tanh(inner));
+    } else if (op == 3u) {
+        // Residual add: dst[i] = x[i] + y[i] over p.a floats.
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx >= p.a) return;
+        v[p.dst + idx] = v[p.x + idx] + v[p.y + idx];
+    } else if (op == 4u) {
+        // Bilinear position_embeddings interpolation (align_corners=true) + add to patch embeddings.
+        // Dispatch: x = n_pos, local_size_x = 64.
+        uint pos = wg;
+        uint embd = p.a;
+        uint gw = p.b;      // merged grid_w
+        uint gh = p.c;      // merged grid_h
+        uint side = p.d;    // sqrt(pos_embd_count)
+        uint raw_w = gw * 2u;
+        uint raw_h = gh * 2u;
+
+        uint block = pos / 4u;
+        uint local = pos % 4u;
+        uint py = (block / gw) * 2u + (local / 2u);
+        uint px = (block % gw) * 2u + (local % 2u);
+
+        float fy = raw_h > 1u ? float(py) * float(side - 1u) / float(raw_h - 1u) : 0.0;
+        float fx = raw_w > 1u ? float(px) * float(side - 1u) / float(raw_w - 1u) : 0.0;
+        uint y0 = uint(floor(fy)), x0 = uint(floor(fx));
+        uint y1 = min(y0 + 1u, side - 1u), x1 = min(x0 + 1u, side - 1u);
+        float wy = fy - float(y0), wx = fx - float(x0);
+        float w00 = (1.0 - wy) * (1.0 - wx);
+        float w01 = (1.0 - wy) * wx;
+        float w10 = wy * (1.0 - wx);
+        float w11 = wy * wx;
+
+        uint o00 = (y0 * side + x0) * embd;
+        uint o01 = (y0 * side + x1) * embd;
+        uint o10 = (y1 * side + x0) * embd;
+        uint o11 = (y1 * side + x1) * embd;
+        uint dst_row = p.dst + pos * embd;
+        for (uint i = lane; i < embd; i += 64u) {
+            float pe = w00 * weight_f32(p.y, o00 + i) + w01 * weight_f32(p.y, o01 + i) +
+                       w10 * weight_f32(p.y, o10 + i) + w11 * weight_f32(p.y, o11 + i);
+            v[dst_row + i] = v[p.x + pos * embd + i] + weight_f32(p.z, i) + pe;
+        }
+    }
+}

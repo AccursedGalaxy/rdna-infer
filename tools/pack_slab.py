@@ -78,6 +78,15 @@ def export_metadata(reader, source, directory, verify_only=False):
         manifest.update(chat_format="nemochonk", tool_format="", stop_token_ids=[eos])
     elif (directory / "mtp.tsv").is_file():
         manifest["mtp_index"] = "mtp.tsv"
+    if (directory / "vision.tsv").is_file() and (directory / "manifest.json").is_file():
+        try:
+            existing = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+            if "vision_index" in existing:
+                manifest["vision_index"] = existing["vision_index"]
+            if "vision_params" in existing:
+                manifest["vision_params"] = existing["vision_params"]
+        except (OSError, ValueError):
+            pass
 
     # Stage both files on the same filesystem before replacing existing metadata.
     with TemporaryDirectory(dir=directory) as tmp:
@@ -445,6 +454,193 @@ def slice_pack(reader, lookup, directory, verify_only, full=False, mtp=False, re
             dst.write(content)
 
 
+def _as_f32_array(tensor):
+    import numpy as np
+
+    ttype = int(tensor.tensor_type)
+    raw = np.asarray(tensor.data)
+    if ttype == 0:  # F32
+        return raw.view("<f4").astype(np.float32, copy=False)
+    if ttype == 1:  # F16
+        return raw.view("<f2").astype(np.float32)
+    if ttype == 30:  # BF16
+        u32 = raw.view("<u2").astype(np.uint32) << 16
+        return u32.view("<f4")
+    raise ValueError(f"Unsupported vision tensor type {ttype} for {tensor.name}")
+
+
+def _to_f16_bytes(tensor):
+    import numpy as np
+
+    arr = _as_f32_array(tensor)
+    return arr.astype("<f2").tobytes()
+
+
+def vision_pack(reader, directory, verify_only=False):
+    """Pack a Qwen3-VL / Qwen3.5 / Qwen4 mmproj GGUF into vision.slab + vision.tsv."""
+    import numpy as np
+
+    def field(key, default=None):
+        return reader.fields[key].contents() if key in reader.fields else default
+
+    arch = field("general.architecture")
+    if arch != "clip":
+        raise ValueError(f"Expected clip mmproj architecture, got {arch!r}")
+    proj_type = field("clip.vision.projector_type") or field("clip.projector_type")
+    if proj_type not in ("qwen3vl_merger", "qwen2.5vl_merger", "qwen2vl_merger"):
+        raise ValueError(f"Unsupported vision projector_type {proj_type!r}")
+
+    n_layers = int(field("clip.vision.block_count"))
+    hidden = int(field("clip.vision.embedding_length"))
+    ffn_dim = int(field("clip.vision.feed_forward_length"))
+    n_heads = int(field("clip.vision.attention.head_count"))
+    head_dim = int(field("clip.vision.attention.head_dim", hidden // n_heads))
+    patch_size = int(field("clip.vision.patch_size", 16))
+    merge_size = int(field("clip.vision.spatial_merge_size", 2))
+    proj_dim = int(field("clip.vision.projection_dim"))
+    eps = float(field("clip.vision.attention.layer_norm_epsilon", 1e-6))
+    image_mean = [float(x) for x in field("clip.vision.image_mean", [0.5, 0.5, 0.5])]
+    image_std = [float(x) for x in field("clip.vision.image_std", [0.5, 0.5, 0.5])]
+    min_pixels = int(field("clip.vision.image_min_pixels", 65536))
+    max_pixels = int(field("clip.vision.image_max_pixels", 16777216))
+    if merge_size != 2 or head_dim * n_heads != hidden:
+        raise ValueError(f"Unsupported vision geometry: hidden={hidden} heads={n_heads} head_dim={head_dim} merge={merge_size}")
+
+    tensors = {t.name: t for t in reader.tensors}
+    entries = []
+    offset = 0
+    slab_path = directory / "vision.slab"
+    chunks = []
+
+    def add_raw(name, payload, rows, stride, qtype):
+        nonlocal offset
+        pad = (-offset) & 4095
+        if pad:
+            chunks.append(bytes(pad))
+            offset += pad
+        digest = hashlib.sha256(payload).hexdigest()
+        line = f"{name} vision {offset} {len(payload)} {rows} {stride} {digest} {qtype}"
+        entries.append(line)
+        chunks.append(payload)
+        offset += len(payload)
+
+    def add_f32(name, tensor):
+        arr = np.ascontiguousarray(_as_f32_array(tensor), dtype="<f4")
+        rows = int(arr.shape[0]) if arr.ndim > 1 else 1
+        stride = arr.nbytes // rows
+        add_raw(name, arr.tobytes(), rows, stride, 0)
+
+    def add_weight(name, tensor):
+        # Store 2D linear weights in F16 (type 1) or preserve native Q8_0 (type 8).
+        ttype = int(tensor.tensor_type)
+        dims = tensor_shape(tensor)
+        rows = int(dims[-1]) if len(dims) > 1 else 1
+        if ttype == 8:  # Q8_0
+            raw = bytes(tensor.data)
+            add_raw(name, raw, rows, len(raw) // rows, 8)
+        else:
+            raw = _to_f16_bytes(tensor)
+            add_raw(name, raw, rows, len(raw) // rows, 1)
+
+    # Pre-sum still-image temporal patch kernels: W_still = patch_embd_0 + patch_embd_1.
+    p0 = _as_f32_array(tensors["v.patch_embd.weight"])
+    if "v.patch_embd.weight.1" in tensors:
+        p1 = _as_f32_array(tensors["v.patch_embd.weight.1"])
+        p_still = np.ascontiguousarray(p0 + p1, dtype="<f4")
+    else:
+        p_still = np.ascontiguousarray(p0, dtype="<f4")
+    patch_rows = int(p_still.shape[-1]) if p_still.ndim >= 2 else hidden
+    # Pack patch kernel as [out_dim, in_dim] F32 for single-pass patch projection.
+    p_flat = p_still.reshape(hidden, -1) if p_still.size == hidden * 3 * patch_size * patch_size else p_still.reshape(patch_rows, -1)
+    add_raw("v.patch_embd_still.weight", np.ascontiguousarray(p_flat, dtype="<f4").tobytes(),
+            int(p_flat.shape[0]), int(p_flat.shape[1]) * 4, 0)
+    add_f32("v.patch_embd.bias", tensors["v.patch_embd.bias"])
+    add_f32("v.position_embd.weight", tensors["v.position_embd.weight"])
+    if "v.pre_ln.weight" in tensors:
+        add_f32("v.pre_ln.weight", tensors["v.pre_ln.weight"])
+        add_f32("v.pre_ln.bias", tensors["v.pre_ln.bias"])
+
+    deepstack_layers = []
+    for l in range(n_layers):
+        p = f"v.blk.{l}."
+        add_f32(p + "ln1.weight", tensors[p + "ln1.weight"])
+        add_f32(p + "ln1.bias", tensors[p + "ln1.bias"])
+        add_weight(p + "attn_qkv.weight", tensors[p + "attn_qkv.weight"])
+        add_f32(p + "attn_qkv.bias", tensors[p + "attn_qkv.bias"])
+        add_weight(p + "attn_out.weight", tensors[p + "attn_out.weight"])
+        add_f32(p + "attn_out.bias", tensors[p + "attn_out.bias"])
+        add_f32(p + "ln2.weight", tensors[p + "ln2.weight"])
+        add_f32(p + "ln2.bias", tensors[p + "ln2.bias"])
+        add_weight(p + "ffn_up.weight", tensors[p + "ffn_up.weight"])
+        add_f32(p + "ffn_up.bias", tensors[p + "ffn_up.bias"])
+        add_weight(p + "ffn_down.weight", tensors[p + "ffn_down.weight"])
+        add_f32(p + "ffn_down.bias", tensors[p + "ffn_down.bias"])
+        ds = f"v.deepstack.{l}."
+        if ds + "norm.weight" in tensors:
+            deepstack_layers.append(l)
+            add_f32(ds + "norm.weight", tensors[ds + "norm.weight"])
+            add_f32(ds + "norm.bias", tensors[ds + "norm.bias"])
+            add_weight(ds + "fc1.weight", tensors[ds + "fc1.weight"])
+            add_f32(ds + "fc1.bias", tensors[ds + "fc1.bias"])
+            add_weight(ds + "fc2.weight", tensors[ds + "fc2.weight"])
+            add_f32(ds + "fc2.bias", tensors[ds + "fc2.bias"])
+
+    if "v.post_ln.weight" in tensors:
+        add_f32("v.post_ln.weight", tensors["v.post_ln.weight"])
+        add_f32("v.post_ln.bias", tensors["v.post_ln.bias"])
+    add_weight("mm.0.weight", tensors["mm.0.weight"])
+    add_f32("mm.0.bias", tensors["mm.0.bias"])
+    add_weight("mm.2.weight", tensors["mm.2.weight"])
+    add_f32("mm.2.bias", tensors["mm.2.bias"])
+
+    pos_embd_rows = int(_as_f32_array(tensors["v.position_embd.weight"]).size // hidden)
+    vision_params = {
+        "projector_type": proj_type,
+        "block_count": n_layers,
+        "embedding_length": hidden,
+        "feed_forward_length": ffn_dim,
+        "attention.head_count": n_heads,
+        "attention.head_dim": head_dim,
+        "patch_size": patch_size,
+        "spatial_merge_size": merge_size,
+        "projection_dim": proj_dim,
+        "layer_norm_epsilon": eps,
+        "image_mean": image_mean,
+        "image_std": image_std,
+        "image_min_pixels": min_pixels,
+        "image_max_pixels": max_pixels,
+        "position_embd_count": pos_embd_rows,
+        "deepstack_layers": deepstack_layers,
+    }
+
+    tsv_content = "\n".join(entries) + "\n"
+    tsv_path = directory / "vision.tsv"
+    if verify_only:
+        if not slab_path.is_file() or not tsv_path.is_file():
+            raise ValueError("Missing vision.slab or vision.tsv")
+        if tsv_path.read_text(encoding="utf-8") != tsv_content:
+            raise ValueError("vision.tsv differs")
+        actual = slab_path.read_bytes()
+        expected = b"".join(chunks)
+        if actual != expected:
+            raise ValueError("vision.slab differs")
+        return vision_params
+
+    with slab_path.open("wb") as dst:
+        for chunk in chunks:
+            dst.write(chunk)
+    tsv_path.write_text(tsv_content, encoding="utf-8")
+
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["vision_index"] = "vision.tsv"
+        manifest["vision_params"] = vision_params
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+                                 encoding="utf-8")
+    return vision_params
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
         epilog="Packing requires gguf and numpy. Without a mode, only the layer 0 and 37 probe files are packed.")
@@ -455,6 +651,7 @@ def parse_args():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--meta-only", action="store_true", help="Export only manifest and tokenizer")
     mode.add_argument("--mtp-only", action="store_true", help="Pack only the Block 40 sidecar")
+    mode.add_argument("--mmproj-only", action="store_true", help="Pack a Qwen3-VL/3.5/4 mmproj GGUF into vision.slab")
     mode.add_argument("--slice-lookup", type=Path, help="Pack layers 0–3, lookup and projection")
     mode.add_argument("--full", action="store_true", help="Pack all decode layers and head (no PLE lookup)")
     mode.add_argument("--full-lookup", type=Path, metavar="LOOKUP", help="Pack all decode layers with the n-gram lookup GGUF")
@@ -485,6 +682,10 @@ def main(args):
 
     reader = gguf.GGUFReader(args.gguf)
     arch = reader.fields["general.architecture"].contents()
+    if args.mmproj_only:
+        args.directory.mkdir(parents=True, exist_ok=True)
+        vision_pack(reader, args.directory, args.verify_only)
+        return
     if args.second_shard:
         if arch != "nemochonk" or not args.full or any(p.suffix != ".gguf" for p in (args.gguf, args.second_shard)):
             raise ValueError("Two shards require --full and two Nano GGUFs")

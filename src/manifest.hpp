@@ -14,10 +14,14 @@ struct ModelManifest {
     uint32_t format_version, context_length, vocab_size;
     std::string name, arch, tokenizer_file, slabs_index, chat_format, tool_format;
     std::optional<std::string> mtp_index;
+    std::optional<std::string> vision_index;
+    std::optional<json::Value> vision_params;
     int32_t bos_token_id, eos_token_id, pad_token_id;
     bool add_bos_token, add_eos_token;
     std::vector<uint32_t> stop_token_ids;
     json::Value arch_params;
+
+    bool has_vision() const { return vision_index.has_value() && vision_params.has_value(); }
 
     uint32_t dimension(std::string_view key) const {
         auto value = arch_params.find(key);
@@ -122,6 +126,9 @@ struct ModelManifest {
         m.chat_format = str("chat_format");
         m.tool_format = str("tool_format");
         if (root.find("mtp_index")) m.mtp_index = str("mtp_index");
+        if (root.find("vision_index")) m.vision_index = str("vision_index");
+        if (auto vp = root.find("vision_params"); vp && vp->is<json::Value::Object>())
+            m.vision_params = *vp;
         auto id = [&](const json::Value &value, int min) {
             auto n = value.get<int64_t>();
             if (n < min || n >= m.vocab_size || !std::in_range<int32_t>(n))

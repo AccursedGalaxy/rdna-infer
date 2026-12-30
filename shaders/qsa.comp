@@ -429,13 +429,21 @@ void main() {
 #endif
     uint lane = gl_SubgroupInvocationID, i = gl_GlobalInvocationID.x;
     uint row = gl_WorkGroupID.x;
-    if (op == 0) { // Text positions are equal across the three RoPE sections.
+    if (op == 0) { // 1D RoPE (mode&2 == 0) or Qwen3-VL/3.5/4 interleaved 3D M-RoPE (mode&2 != 0).
 #ifdef PREFILL
         if (p.g==3 && (positions+3)%4!=0) return;
 #endif
         uint k = i%p.a, j = k%32;
         if (k < 32) {
-            precise float theta = float(positions-1)*pow(uintBitsToFloat(p.b),float(j));
+            uint pos_val = positions - 1u;
+            if ((mode & 2u) != 0u) {
+                // p.e holds float-packed uvec3(t, h, w) per token; p.d packs sections s0|(s1<<8)|(s2<<16).
+                uint s1 = (p.d >> 8u) & 255u;
+                uint s2 = (p.d >> 16u) & 255u;
+                uint axis = (j % 3u == 1u && j < 3u * s1) ? 1u : ((j % 3u == 2u && j < 3u * s2) ? 2u : 0u);
+                pos_val = floatBitsToUint(v[p.e + 3u * tokenIndex + axis]);
+            }
+            precise float theta = float(pos_val)*pow(uintBitsToFloat(p.b),float(j));
             float x = v[p.x+i], y = v[p.x+i+32];
             float c = cos(theta), s = sin(theta);
             // Keep the first product rounded and the subtraction fused.
