@@ -1,23 +1,16 @@
 # rdna-infer
 
-**One 16 GB RX 6800 XT and 32 GB of system RAM** ran Mistral 5 Nano (`NemoChonk-Nano-95B`, 53.4 GB `UD-Q4_K_XL` MXFP4) at **41.7 to 43.7 tokens/s** warm decode (up to **2.89x** vs `llama.cpp`), `NemoChonk-Nano-95B` (`UD-IQ2_XXS`) at **59.7 to 75.1 tokens/s**, Qwen3.5-122B (`IQ2_XXS`) at **24.1 tokens/s**, and Swift-35B (`IQ3_XXS`) at **102.3 tokens/s**. Pure Vulkan on Mesa RADV, with no ROCm or kernel boot tweaks.
+`rdna-infer` is a personal lab inference engine built and tuned for one Linux machine: an AMD RX 6800 XT (`gfx1030`, 16 GB VRAM), Ryzen 7 5800X, 32 GB of system RAM, and an NVMe SSD running Mesa RADV. It is not a general-purpose runtime and is not tested on other GPUs. If you are looking for general Vulkan shader and inference speedups for your own hardware, see `vk-evolve` instead.
+
+On this single 16 GB RX 6800 XT and 32 GB RAM setup, it runs Mistral 5 Nano (`NemoChonk-Nano-95B`, 53.4 GB `UD-Q4_K_XL` MXFP4) at **41.7 to 43.7 tokens/s** warm decode (up to **2.89x** vs `llama.cpp`), `NemoChonk-Nano-95B` (`UD-IQ2_XXS`) at **59.7 to 75.1 tokens/s**, Qwen3.5-122B (`IQ2_XXS`) at **24.1 tokens/s**, and Swift-35B (`IQ3_XXS`) at **102.3 tokens/s**. Everything runs on pure Vulkan (Mesa RADV) with no ROCm and no kernel boot tweaks.
 
 For models larger than host RAM, a three-tier VRAM/RAM/NVMe cache uses segmented LRU (SLRU) in VRAM, async `io_uring` streaming and zero GPU-to-host eviction traffic (`d2h=0`). On NemoChonk Nano, pre-attention shortcut routing transfers exact experts over PCIe while the mixer computes, paired with native MXFP4 kernels and the model's optional Block 40 MTP draft head.
 
 [![Vulkan decode speed on one RX 6800 XT, in tokens per second. NemoChonk Nano 95B UD-Q4_K_XL reached 43.7 with rdna-infer and 17.3 with llama.cpp. NemoChonk Nano 95B UD-IQ2_XXS reached 75.1 and 47.6. Swift 35B reached 102.3 and 33.6. Qwen3.5 122B reached 24.1 and 12.1.](docs/decode-speed.png)](docs/BENCHMARKS.md)
 
-| Hardware | Memory | Status |
-| --- | --- | --- |
-| RX 6800 XT (RDNA 2) | 16 GB VRAM + 32 GB RAM + NVMe | Verified on one Linux machine |
-| Other RDNA 2, RDNA 3 and RDNA 4 cards | Minimums unknown | Unverified · [Testers wanted in issue #1](https://github.com/AccursedGalaxy/rdna-infer/issues/1) |
-
 The [122B coding chat](benchmarks/receipts/qwen35-122b-chat.json) started with 4,407 tokens in a 16K context. The [Swift OpenCode bug fix](benchmarks/receipts/swift-opencode.json) used a 262K limit. Each bar is a median across turns. See [benchmark methods](docs/BENCHMARKS.md#reading-the-chart), [receipt coverage](benchmarks/README.md) and [how the cache works](docs/ARCHITECTURE.md).
 
-**Give your coding agent this prompt**
-
-> Set up https://github.com/AccursedGalaxy/rdna-infer on this machine. Follow [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md), check my hardware, build and run the CPU tests. Ask before installing packages or downloading weights. If the GPU is compatible, help me run a short prompt.
-
-You can build and run the offline tests on Linux without a GPU. Inference requires AMD Mesa RADV.
+You can build and run the offline CPU tests on Linux without a GPU. Inference targets AMD Mesa RADV on `gfx1030`.
 
 ## Benchmarks
 
@@ -49,26 +42,9 @@ See the [three-turn code-edit results](docs/BENCHMARKS.md#3-adaptive-k-n-gram-se
 
 ## Quick start
 
-### 1a. Install the Linux x86_64 build
+### 1. Build from source
 
-Download `rdna-infer-linux-x86_64.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/AccursedGalaxy/rdna-infer/releases/latest) (v0.2.0+).
-
-Use an empty directory on an AVX2-capable Linux host. The release targets Ubuntu 24.04 or newer and current Arch and Fedora. It needs the Vulkan loader, a recent Mesa RADV driver, liburing 2, glibc and the standard C++ runtime. The compiled SPIR-V files ship beside the executable. Keep them together when moving the directory.
-
-```sh
-base=https://github.com/AccursedGalaxy/rdna-infer/releases/latest/download && curl -fsSL "$base/rdna-infer-linux-x86_64.tar.gz" -o rdna-infer-linux-x86_64.tar.gz && curl -fsSL "$base/SHA256SUMS" -o SHA256SUMS && sha256sum -c SHA256SUMS && tar -xzf rdna-infer-linux-x86_64.tar.gz && cd rdna-infer-linux-x86_64
-```
-
-With a compatible packed model, set `BUNDLE` to its directory. [Check the GPU](docs/AGENT_SETUP.md#check-the-gpu-before-packing) first and install the Khronos validation layer for this check. For a GGUF, go to step 2.
-
-```sh
-./build/rdna-infer run "$BUNDLE" --ctx 4096 --chunk 512 --vram-reserve-mb 2500 \
-  -p "Write a C function that returns the larger of two integers." --max-tokens 64 --no-think --stats --validate
-```
-
-### 1b. Build from source instead
-
-Use a full Git clone for the benchmark tests. You need Linux, CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, `liburing`, `libpng`, and `libjpeg` development files (plus optional `libwebp`), `glslc`, `spirv-val` and Python 3. See the [setup guide](docs/AGENT_SETUP.md) for shader tool versions and driver checks.
+You need Linux, CMake 3.20+, a C++20 compiler, Make or Ninja, Vulkan headers and loader, Mesa RADV, `liburing`, `libpng`, and `libjpeg` development files (plus optional `libwebp`), `glslc`, `spirv-val`, and Python 3.
 
 ```sh
 git clone https://github.com/AccursedGalaxy/rdna-infer.git
@@ -82,7 +58,7 @@ python3 tools/pack_slab.py --help
 
 ### 2. Pack a GGUF bundle once
 
-Check [GPU compatibility](docs/AGENT_SETUP.md#check-the-gpu-before-packing) before packing. Install `gguf` and `numpy` in a Python virtual environment. Set `MODEL` to the GGUF path and `BUNDLE` to a new directory. Choose one command.
+Install `gguf` and `numpy` in a Python virtual environment. Set `MODEL` to the GGUF path and `BUNDLE` to a new directory. Choose one command.
 
 ```sh
 # nemochonk (NemoChonk-Nano-95B UD-IQ2_XXS, single GGUF)
@@ -147,21 +123,19 @@ The engine uses the Vulkan C API directly. It needs no `ggml`, runtime GGUF load
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical deep-dive and dataflow diagram.
 
-## Roadmap
+## Scope and focus
 
-1. **More model architectures:** Add popular open-weight MoE families beyond `qwen4exp`, `qwen35moe` and `nemochonk`.
-2. **Broader GPU support (community-tested):** Verify RDNA3 and RDNA4 hosts and add a Wave32 fallback in `qsa.comp` for NVIDIA and Intel Vulkan drivers as testers with those GPUs come online.
+For now, `rdna-infer` is a personal lab engine tuned for this RX 6800 XT (16 GB VRAM, 32 GB RAM, NVMe) host. Development focuses on the models and daily coding workflows used on this machine. Multi-GPU portability, other vendors, and general-audience packaging are deferred. It may broaden later; for general Vulkan speedups, see `vk-evolve`.
 
 ## Documentation
 
-- [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) — agent-assisted setup runbook for Linux + AMD RADV hosts
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — technical deep-dive (3-tier cache, dual-horizon prefetch, self-speculation, shaders)
-- [docs/VISION_PLAN.md](docs/VISION_PLAN.md) — native Vulkan ViT (`qwen3vl_merger`), 3D M-RoPE, and transient-VRAM streaming design
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark tables, methodology, and Terminal-Bench 2.1 breakdown
-- [docs/daily-coding.md](docs/daily-coding.md) — 122B daily coding notes, GPU ownership rules, and competitor limits
-- [docs/FRONTIER_122B_PLAN.md](docs/FRONTIER_122B_PLAN.md) — original 122B 3-tier design plan (Phases A–E implemented on `main`)
-- [docs/repo-bench.md](docs/repo-bench.md) — repository patch pilot harness
-- [STATUS.md](STATUS.md) — current state, roadmap, and milestone ledger
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): technical overview (3-tier cache, dual-horizon prefetch, self-speculation, shaders)
+- [docs/VISION_PLAN.md](docs/VISION_PLAN.md): native Vulkan ViT (`qwen3vl_merger`), 3D M-RoPE, and transient-VRAM streaming design
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): full benchmark tables, methodology, and Terminal-Bench 2.1 breakdown
+- [docs/daily-coding.md](docs/daily-coding.md): 122B daily coding notes, GPU ownership rules, and competitor limits
+- [docs/FRONTIER_122B_PLAN.md](docs/FRONTIER_122B_PLAN.md): original 122B 3-tier design plan (Phases A–E implemented on `main`)
+- [docs/repo-bench.md](docs/repo-bench.md): repository patch pilot harness
+- [STATUS.md](STATUS.md): current state, focus, and milestone ledger
 
 ## License
 
